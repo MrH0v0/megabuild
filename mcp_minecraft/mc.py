@@ -1,0 +1,767 @@
+"""Core: local Minecraft dedicated server, RCON client, world-file reader, preview renders.
+
+Everything is auto-detected; override with environment variables:
+  MC_DIR         .minecraft folder              (default: OS standard location)
+  MC_VERSION     game version to run, e.g. 26.3 (default: newest installed release)
+  JAVA           path to java / java.exe        (default: launcher's bundled runtime)
+  MC_SERVER_DIR  where the server lives         (default: <repo>/mcserver)
+"""
+import glob, io, json, math, os, platform, re, secrets, shutil, socket, struct, subprocess, sys, time, zipfile
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+import nbt  # noqa: E402
+from blockcolors import color  # noqa: E402
+
+OS = {'Windows': 'windows', 'Darwin': 'osx'}.get(platform.system(), 'linux')
+
+
+def _default_mc_dir():
+    if OS == 'windows':
+        return os.path.join(os.environ.get('APPDATA', ''), '.minecraft')
+    if OS == 'osx':
+        return os.path.expanduser('~/Library/Application Support/minecraft')
+    return os.path.expanduser('~/.minecraft')
+
+
+MC = os.environ.get('MC_DIR') or _default_mc_dir()
+SAVES = os.path.join(MC, 'saves')
+SERVER_DIR = os.environ.get('MC_SERVER_DIR') or os.path.join(ROOT, 'mcserver')
+MAPS_DIR = os.path.join(ROOT, 'maps')          # bundled maps (.zip) that ship with the repo
+GAME_PORT = 25565
+RCON_PORT = 25575
+EXPORT_MARKER = '.mcp_export'
+
+
+class SetupError(Exception):
+    pass
+
+
+def installed_versions():
+    """Vanilla versions with jar+json present, newest first: [(id, type, releaseTime)]."""
+    out = []
+    vdir = os.path.join(MC, 'versions')
+    if not os.path.isdir(vdir):
+        return out
+    for v in os.listdir(vdir):
+        j = os.path.join(vdir, v, v + '.json')
+        if not (os.path.exists(j) and os.path.exists(os.path.join(vdir, v, v + '.jar'))):
+            continue
+        try:
+            d = json.load(open(j, encoding='utf-8'))
+        except Exception:
+            continue
+        if d.get('inheritsFrom') or d.get('mainClass', '') != 'net.minecraft.client.main.Main':
+            continue  # modded / OptiFine / Fabric profiles
+        out.append((v, d.get('type', ''), d.get('releaseTime', '')))
+    out.sort(key=lambda t: t[2], reverse=True)
+    return out
+
+
+def pick_version():
+    v = os.environ.get('MC_VERSION')
+    if v:
+        return v
+    vs = installed_versions()
+    rel = [x for x in vs if x[1] == 'release']
+    if rel:
+        return rel[0][0]
+    if vs:
+        return vs[0][0]
+    return None
+
+
+VERSION = pick_version()
+
+
+def version_json():
+    if not VERSION:
+        raise SetupError(f'No Minecraft version found in {MC}\\versions. Launch the game version you want once '
+                         f'from the Minecraft Launcher, or set MC_DIR / MC_VERSION.')
+    p = os.path.join(MC, 'versions', VERSION, VERSION + '.json')
+    if not os.path.exists(p):
+        raise SetupError(f'Version {VERSION} is not installed in {MC}. Launch it once from the Minecraft Launcher.')
+    return json.load(open(p, encoding='utf-8'))
+
+
+def _java_major(java):
+    try:
+        out = subprocess.run([java, '-version'], capture_output=True, text=True, timeout=20).stderr
+        m = re.search(r'version "(\d+)(?:\.(\d+))?', out)
+        if m:
+            major = int(m.group(1))
+            return int(m.group(2)) if major == 1 else major
+    except Exception:
+        pass
+    return 0
+
+
+def find_java():
+    if os.environ.get('JAVA'):
+        return os.environ['JAVA']
+    d = version_json()
+    comp = d.get('javaVersion', {}).get('component', 'java-runtime-delta')
+    need = d.get('javaVersion', {}).get('majorVersion', 21)
+    exe = 'java.exe' if OS == 'windows' else 'java'
+    roots = [os.path.join(MC, 'runtime')]
+    if OS == 'windows':
+        la = os.environ.get('LOCALAPPDATA', '')
+        roots += [os.path.join(la, 'Packages', 'Microsoft.4297127D64EC6_8wekyb3d8bbwe', 'LocalCache', 'Local', 'runtime'),
+                  r'C:\Program Files (x86)\Minecraft Launcher\runtime',
+                  r'C:\Program Files\Minecraft Launcher\runtime',
+                  os.path.join(la, 'Programs', 'Minecraft Launcher', 'runtime')]
+    for r in roots:
+        hits = glob.glob(os.path.join(r, comp, '**', 'bin', exe), recursive=True)
+        if hits:
+            return sorted(hits, key=len)[0]
+    sys_java = shutil.which('java')
+    if sys_java and _java_major(sys_java) >= need:
+        return sys_java
+    raise SetupError(f'Java {need} not found. Launch Minecraft {VERSION} once from the official launcher '
+                     f'(it downloads the right Java), or install Java {need} and/or set JAVA=path\\to\\java.')
+
+
+# ====================================================================== RCON
+class RconError(Exception):
+    pass
+
+
+class Rcon:
+    """Minecraft RCON (Source RCON protocol). Incoming command max ~1446 bytes."""
+
+    def __init__(self, host, port, password, timeout=10):
+        self.s = socket.create_connection((host, port), timeout=timeout)
+        self.s.settimeout(timeout)
+        self.next_id = 1
+        rid = self._send(3, password)
+        pid, _, _ = self._recv()
+        if pid == -1 or pid != rid:
+            raise RconError('RCON auth failed')
+
+    def _send(self, typ, body):
+        rid = self.next_id
+        self.next_id += 1
+        data = struct.pack('<ii', rid, typ) + body.encode('utf-8') + b'\x00\x00'
+        self.s.sendall(struct.pack('<i', len(data)) + data)
+        return rid
+
+    def _read(self, n):
+        buf = b''
+        while len(buf) < n:
+            chunk = self.s.recv(n - len(buf))
+            if not chunk:
+                raise RconError('connection closed')
+            buf += chunk
+        return buf
+
+    def _recv(self):
+        (ln,) = struct.unpack('<i', self._read(4))
+        data = self._read(ln)
+        rid, typ = struct.unpack('<ii', data[:8])
+        return rid, typ, data[8:-2].decode('utf-8', 'replace')
+
+    def command(self, cmd):
+        if len(cmd.encode('utf-8')) > 1440:
+            raise RconError('command too long for RCON (max ~1440 bytes); split it or use a datapack function')
+        # Minecraft reads one packet per socket read, so never pipeline packets.
+        # Long outputs come split into 4096-byte packets; a shorter packet is the last one.
+        rid = self._send(2, cmd)
+        out = []
+        try:
+            while True:
+                pid, _, body = self._recv()
+                if pid != rid:
+                    continue
+                out.append(body)
+                if len(body.encode('utf-8')) < 4096:
+                    break
+                self.s.settimeout(0.5)   # a full packet: maybe more follow
+        except socket.timeout:
+            if not out:
+                raise
+        finally:
+            self.s.settimeout(10)
+        return ''.join(out)
+
+    def close(self):
+        try:
+            self.s.close()
+        except OSError:
+            pass
+
+
+# ====================================================================== server management
+def _props_path():
+    return os.path.join(SERVER_DIR, 'server.properties')
+
+
+def read_props():
+    p = {}
+    if os.path.exists(_props_path()):
+        for line in open(_props_path(), encoding='utf-8'):
+            line = line.strip()
+            if line and not line.startswith('#') and '=' in line:
+                k, v = line.split('=', 1)
+                p[k] = v
+    return p
+
+
+def write_props(p):
+    with open(_props_path(), 'w', encoding='utf-8') as f:
+        f.write('#Minecraft server properties (managed by mcp_minecraft)\n')
+        for k, v in p.items():
+            f.write(f'{k}={v}\n')
+
+
+def ensure_server_dir():
+    os.makedirs(SERVER_DIR, exist_ok=True)
+    eula = os.path.join(SERVER_DIR, 'eula.txt')
+    if not os.path.exists(eula):
+        # Same Minecraft EULA the user accepted for the game (https://aka.ms/MinecraftEULA)
+        open(eula, 'w').write('eula=true\n')
+    p = read_props()
+    defaults = {
+        'level-name': 'world',
+        'server-ip': '127.0.0.1',          # only this computer can connect
+        'server-port': str(GAME_PORT),
+        'online-mode': 'false',
+        'enable-rcon': 'true',
+        'rcon.port': str(RCON_PORT),
+        'gamemode': 'creative',
+        'difficulty': 'peaceful',
+        'spawn-protection': '0',
+        'view-distance': '12',
+        'simulation-distance': '6',
+        'motd': 'MCP build server',
+        'level-type': 'minecraft\\:flat',
+        'generator-settings': '{"layers"\\:[{"block"\\:"minecraft\\:air","height"\\:1}],"biome"\\:"minecraft\\:the_void","features"\\:false,"lakes"\\:false,"structure_overrides"\\:[]}',
+        'generate-structures': 'false',
+        'op-permission-level': '4',
+    }
+    for k, v in defaults.items():
+        p.setdefault(k, v)
+    p['enable-rcon'] = 'true'
+    if not p.get('rcon.password'):
+        p['rcon.password'] = secrets.token_hex(12)
+    write_props(p)
+    return p
+
+
+def world_dir():
+    return os.path.join(SERVER_DIR, read_props().get('level-name', 'world'))
+
+
+def classpath():
+    """The client jar contains the dedicated server; reuse the launcher's downloaded libraries."""
+    d = version_json()
+    cp = []
+    missing = 0
+    for lib in d['libraries']:
+        rules = lib.get('rules')
+        if rules:
+            ok = False
+            for r in rules:
+                osn = r.get('os', {}).get('name')
+                if osn is None or osn == OS:
+                    ok = r['action'] == 'allow'
+            if not ok:
+                continue
+        art = lib.get('downloads', {}).get('artifact')
+        if art:
+            path = os.path.join(MC, 'libraries', art['path'])
+            if os.path.exists(path):
+                cp.append(path)
+            else:
+                missing += 1
+    if missing > 5:
+        raise SetupError(f'{missing} libraries of {VERSION} are missing. Launch {VERSION} once from the launcher.')
+    cp.append(os.path.join(MC, 'versions', VERSION, VERSION + '.jar'))
+    return os.pathsep.join(cp)
+
+
+def rcon():
+    p = read_props()
+    return Rcon('127.0.0.1', int(p.get('rcon.port', RCON_PORT)), p.get('rcon.password', ''))
+
+
+def is_running():
+    try:
+        r = rcon()
+        r.close()
+        return True
+    except (OSError, RconError):
+        return False
+
+
+def cmd(command):
+    r = rcon()
+    try:
+        return r.command(command.lstrip('/'))
+    finally:
+        r.close()
+
+
+def cmds(commands):
+    r = rcon()
+    out = []
+    try:
+        for c in commands:
+            c = c.strip()
+            if not c or c.startswith('#'):
+                continue
+            out.append((c, r.command(c.lstrip('/'))))
+    finally:
+        r.close()
+    return out
+
+
+class loaded_area:
+    """Temporarily force-load the chunks of one or more XZ boxes (needed when no player is nearby)."""
+
+    def __init__(self, *boxes):
+        self.areas = []
+        for (x1, z1, x2, z2) in boxes:
+            x1, x2 = sorted((x1, x2)); z1, z2 = sorted((z1, z2))
+            cx1, cx2, cz1, cz2 = x1 >> 4, x2 >> 4, z1 >> 4, z2 >> 4
+            for a in range(cx1, cx2 + 1, 16):          # <=256 chunks per forceload command
+                for b in range(cz1, cz2 + 1, 16):
+                    self.areas.append((a, b, min(a + 15, cx2), min(b + 15, cz2)))
+
+    def __enter__(self):
+        r = rcon()
+        try:
+            already = r.command('forceload query')
+            self.prev = set(re.findall(r'\[(-?\d+), (-?\d+)\]', already))
+            for (a, b, c, d) in self.areas:
+                r.command(f'forceload add {a * 16} {b * 16} {c * 16 + 15} {d * 16 + 15}')
+            t0 = time.time()
+            pending = [(cx, cz) for (a, b, c, d) in self.areas for cx in range(a, c + 1) for cz in range(b, d + 1)]
+            while pending and time.time() - t0 < 30:
+                pending = [(cx, cz) for (cx, cz) in pending
+                           if 'passed' not in r.command(f'execute if loaded {cx * 16} 0 {cz * 16}').lower()]
+                if pending:
+                    time.sleep(0.2)
+        finally:
+            r.close()
+        return self
+
+    def __exit__(self, *exc):
+        r = rcon()
+        try:
+            for (a, b, c, d) in self.areas:
+                for cx in range(a, c + 1):
+                    for cz in range(b, d + 1):
+                        if (str(cx), str(cz)) not in self.prev:
+                            r.command(f'forceload remove {cx * 16} {cz * 16}')
+        finally:
+            r.close()
+
+
+def log_tail(n=60, contains=None):
+    path = os.path.join(SERVER_DIR, 'logs', 'latest.log')
+    if not os.path.exists(path):
+        return []
+    with open(path, encoding='utf-8', errors='replace') as f:
+        lines = f.read().splitlines()
+    if contains:
+        lines = [l for l in lines if contains.lower() in l.lower()]
+    return lines[-n:]
+
+
+def bundled_maps():
+    if not os.path.isdir(MAPS_DIR):
+        return []
+    return sorted(f[:-4] for f in os.listdir(MAPS_DIR) if f.lower().endswith('.zip'))
+
+
+def import_world(name):
+    """Copy a world into the server: a folder in .minecraft/saves, or a bundled map from maps/<name>.zip."""
+    src = os.path.join(SAVES, name)
+    zpath = os.path.join(MAPS_DIR, name + '.zip')
+    if not os.path.isdir(src) and not os.path.exists(zpath):
+        raise FileNotFoundError(f'no world "{name}" in {SAVES} or {MAPS_DIR}')
+    if is_running():
+        raise RuntimeError('stop the server first')
+    ensure_server_dir()
+    dst = world_dir()
+    if os.path.exists(dst):
+        bdir = os.path.join(SERVER_DIR, 'backups')
+        os.makedirs(bdir, exist_ok=True)
+        shutil.move(dst, os.path.join(bdir, 'world-' + time.strftime('%Y%m%d-%H%M%S')))
+    if os.path.isdir(src):
+        shutil.copytree(src, dst, ignore=shutil.ignore_patterns('session.lock'))
+    else:
+        tmp = dst + '.unzip'
+        shutil.rmtree(tmp, ignore_errors=True)
+        with zipfile.ZipFile(zpath) as z:
+            for m in z.namelist():  # refuse paths escaping the folder
+                if m.startswith('/') or '..' in m.replace('\\', '/').split('/'):
+                    raise ValueError(f'unsafe path in zip: {m}')
+            z.extractall(tmp)
+        lvl = glob.glob(os.path.join(tmp, '**', 'level.dat'), recursive=True)
+        if not lvl:
+            raise ValueError('zip has no level.dat')
+        shutil.move(os.path.dirname(sorted(lvl, key=len)[0]), dst)
+        shutil.rmtree(tmp, ignore_errors=True)
+    return dst
+
+
+def start(world=None, wait=180):
+    if is_running():
+        return 'already running'
+    java = find_java()
+    cp = classpath()
+    ensure_server_dir()
+    if world:
+        import_world(world)
+    elif not os.path.exists(world_dir()) and bundled_maps():
+        import_world(bundled_maps()[0])
+    kw = {}
+    if OS == 'windows':
+        kw['creationflags'] = 0x08000000 | 0x00000200  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+    else:
+        kw['start_new_session'] = True
+    proc = subprocess.Popen([java, '-Xms1G', '-Xmx4G', '-cp', cp, 'net.minecraft.server.Main', '--nogui'],
+                            cwd=SERVER_DIR, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, **kw)
+    t0 = time.time()
+    while time.time() - t0 < wait:
+        if proc.poll() is not None:
+            raise RuntimeError('server exited:\n' + '\n'.join(log_tail(30)))
+        if is_running():
+            return f'started in {time.time() - t0:.0f}s (pid {proc.pid})'
+        time.sleep(1)
+    raise TimeoutError('server did not come up:\n' + '\n'.join(log_tail(30)))
+
+
+def stop(wait=60):
+    if not is_running():
+        return 'not running'
+    try:
+        cmd('stop')
+    except (OSError, RconError):
+        pass
+    t0 = time.time()
+    while time.time() - t0 < wait:
+        if not is_running():
+            time.sleep(2)
+            return 'stopped'
+        time.sleep(1)
+    return 'stop requested, still shutting down'
+
+
+def export_world(save_name, overwrite=False):
+    if is_running():
+        cmd('save-all flush')
+        time.sleep(1)
+    src = world_dir()
+    if not os.path.isdir(src):
+        raise FileNotFoundError('server has no world yet')
+    dst = os.path.join(SAVES, save_name)
+    if os.path.exists(dst):
+        if overwrite and os.path.exists(os.path.join(dst, EXPORT_MARKER)):
+            shutil.rmtree(dst)
+        else:
+            k = 2
+            while os.path.exists(f'{dst} ({k})'):
+                k += 1
+            dst = f'{dst} ({k})'
+    shutil.copytree(src, dst, ignore=shutil.ignore_patterns('session.lock'))
+    open(os.path.join(dst, EXPORT_MARKER), 'w').write('exported by mcp_minecraft\n')
+    try:
+        name, d = nbt.load_file(os.path.join(dst, 'level.dat'))
+        d['Data']['LevelName'] = nbt.String(os.path.basename(dst))
+        nbt.save_file(os.path.join(dst, 'level.dat'), d, name)
+    except Exception:
+        pass
+    return dst
+
+
+# ====================================================================== players
+NUM = r'(-?\d+(?:\.\d+)?(?:[eE]-?\d+)?)[dfDF]?'
+
+
+def players():
+    out = cmd('list')
+    m = re.search(r'online:\s*(.*)$', out)
+    if not m or not m.group(1).strip():
+        return []
+    return [p.strip() for p in m.group(1).split(',') if p.strip()]
+
+
+def entity_floats(name, path):
+    out = cmd(f'data get entity {name} {path}')
+    return [float(x) for x in re.findall(NUM, out.split(':', 1)[-1])]
+
+
+def player_info(name=None, look=True):
+    names = players()
+    if not names:
+        return {'online': []}
+    name = name or names[0]
+    pos = entity_floats(name, 'Pos')
+    rot = entity_floats(name, 'Rotation')
+    dim = cmd(f'data get entity {name} Dimension')
+    gm = cmd(f'data get entity {name} playerGameType')
+    info = {'online': names, 'player': name,
+            'pos': [round(v, 2) for v in pos], 'block_pos': [math.floor(v) for v in pos],
+            'yaw': round(rot[0], 1) if rot else None, 'pitch': round(rot[1], 1) if len(rot) > 1 else None,
+            'facing': facing(rot[0]) if rot else None,
+            'dimension': dim.split(':', 1)[-1].strip().strip('"'), 'gamemode_raw': gm.split(':', 1)[-1].strip()}
+    if look and len(pos) == 3 and len(rot) == 2:
+        cmd('save-all flush')
+        time.sleep(0.4)
+        hit = raycast(WorldReader(), pos[0], pos[1] + 1.62, pos[2], rot[0], rot[1])
+        info['looking_at'] = hit
+    return info
+
+
+def facing(yaw):
+    yaw = (yaw % 360 + 360) % 360
+    return ['south (+Z)', 'west (-X)', 'north (-Z)', 'east (+X)'][int((yaw + 45) // 90) % 4]
+
+
+def raycast(wr, x, y, z, yaw, pitch, maxd=96):
+    ry, rp = math.radians(yaw), math.radians(pitch)
+    dx, dy, dz = -math.sin(ry) * math.cos(rp), -math.sin(rp), math.cos(ry) * math.cos(rp)
+    last = None
+    t = 0.0
+    while t < maxd:
+        bx, by, bz = math.floor(x + dx * t), math.floor(y + dy * t), math.floor(z + dz * t)
+        if (bx, by, bz) != last:
+            n = wr.block(bx, by, bz)
+            if n and not n.startswith('minecraft:air') and not n.startswith('minecraft:cave_air'):
+                return {'block': n, 'pos': [bx, by, bz], 'distance': round(t, 1),
+                        'place_pos': list(last) if last else None}
+            last = (bx, by, bz)
+        t += 0.05
+    return None
+
+
+# ====================================================================== world reader
+def _entry_name(e):
+    if isinstance(e, str):
+        return e
+    if '' in e and len(e) == 1:
+        return _entry_name(e[''])
+    name = e.get('Name') or e.get('id') or 'minecraft:air'
+    props = e.get('Properties') or e.get('properties')
+    if props:
+        name += '[' + ','.join(f'{k}={v}' for k, v in sorted(props.items())) + ']'
+    return name
+
+
+class WorldReader:
+    """Reads blocks straight from the server's region files (call save-all flush first)."""
+
+    def __init__(self, wdir=None, dimension='minecraft/overworld'):
+        self.wdir = wdir or world_dir()
+        self.rdir = os.path.join(self.wdir, 'dimensions', *dimension.split('/'), 'region')
+        self.chunks = {}
+
+    def chunk(self, cx, cz):
+        key = (cx, cz)
+        if key in self.chunks:
+            return self.chunks[key]
+        path = os.path.join(self.rdir, f'r.{cx >> 5}.{cz >> 5}.mca')
+        res = None
+        if os.path.exists(path):
+            try:
+                c = nbt.read_chunk(path, cx & 31, cz & 31)
+            except Exception:
+                c = None
+            if c is not None:
+                ymin = c.get('yPos', -4) * 16
+                secs = {}
+                for s in c.get('sections', []):
+                    bs = s.get('block_states')
+                    if not bs:
+                        continue
+                    pal = [_entry_name(e) for e in bs['palette']]
+                    if 'data' not in bs:
+                        arr = np.zeros(4096, np.int32)
+                    else:
+                        bits = max(4, math.ceil(math.log2(len(pal))))
+                        vpl = 64 // bits
+                        longs = np.array(bs['data'], np.int64).view(np.uint64)
+                        arr = ((longs[:, None] >> (np.arange(vpl, dtype=np.uint64) * np.uint64(bits)))
+                               & np.uint64((1 << bits) - 1)).reshape(-1)[:4096].astype(np.int32)
+                    secs[int(s['Y'])] = (arr.reshape(16, 16, 16), pal)  # [y, z, x]
+                res = (ymin, secs)
+        self.chunks[key] = res
+        return res
+
+    def block(self, x, y, z):
+        c = self.chunk(x >> 4, z >> 4)
+        if c is None:
+            return None
+        sec = c[1].get(y >> 4)
+        if sec is None:
+            return 'minecraft:air'
+        arr, pal = sec
+        return pal[arr[y & 15, z & 15, x & 15]]
+
+    def box(self, x1, y1, z1, x2, y2, z2):
+        """-> (ids[x,y,z] int32, palette list)."""
+        x1, x2 = sorted((x1, x2)); y1, y2 = sorted((y1, y2)); z1, z2 = sorted((z1, z2))
+        out = np.zeros((x2 - x1 + 1, y2 - y1 + 1, z2 - z1 + 1), np.int32)
+        gpal = ['minecraft:air']
+        gidx = {'minecraft:air': 0}
+        for cx in range(x1 >> 4, (x2 >> 4) + 1):
+            for cz in range(z1 >> 4, (z2 >> 4) + 1):
+                c = self.chunk(cx, cz)
+                if c is None:
+                    continue
+                for sy, (arr, pal) in c[1].items():
+                    ys0, ys1 = sy * 16, sy * 16 + 15
+                    if ys1 < y1 or ys0 > y2:
+                        continue
+                    remap = np.array([gidx.setdefault(p, len(gidx)) for p in pal], np.int32)
+                    for p in pal:
+                        if p not in gpal:
+                            gpal.append(p)
+                    # region of overlap
+                    ax0, ax1 = max(x1, cx * 16), min(x2, cx * 16 + 15)
+                    az0, az1 = max(z1, cz * 16), min(z2, cz * 16 + 15)
+                    ay0, ay1 = max(y1, ys0), min(y2, ys1)
+                    blk = arr[ay0 - ys0:ay1 - ys0 + 1, az0 - cz * 16:az1 - cz * 16 + 1, ax0 - cx * 16:ax1 - cx * 16 + 1]
+                    out[ax0 - x1:ax1 - x1 + 1, ay0 - y1:ay1 - y1 + 1, az0 - z1:az1 - z1 + 1] = \
+                        remap[blk].transpose(2, 0, 1)
+        gpal = sorted(gidx, key=gidx.get)
+        return out, gpal
+
+
+def describe_box(x1, y1, z1, x2, y2, z2, mode='summary', limit=400):
+    if is_running():
+        cmd('save-all flush')
+        time.sleep(0.4)
+    a, pal = WorldReader().box(x1, y1, z1, x2, y2, z2)
+    x1, x2 = sorted((x1, x2)); y1, y2 = sorted((y1, y2)); z1, z2 = sorted((z1, z2))
+    u, c = np.unique(a, return_counts=True)
+    counts = {pal[i]: int(n) for i, n in sorted(zip(u, c), key=lambda t: -t[1])}
+    if mode == 'summary':
+        nz = np.argwhere(a != 0)
+        bb = None
+        if len(nz):
+            lo, hi = nz.min(0), nz.max(0)
+            bb = [int(lo[0] + x1), int(lo[1] + y1), int(lo[2] + z1), int(hi[0] + x1), int(hi[1] + y1), int(hi[2] + z1)]
+        return {'size': list(a.shape), 'counts': counts, 'non_air_bounds': bb}
+    if mode == 'list':
+        nz = np.argwhere(a != 0)
+        items = [[int(x + x1), int(y + y1), int(z + z1), pal[a[x, y, z]]] for x, y, z in nz[:limit]]
+        return {'total_non_air': int(len(nz)), 'shown': len(items), 'blocks': items}
+    if mode == 'layers':
+        syms = '#@%&*+=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
+        used = [i for i in u if i != 0]
+        legend = {int(i): syms[k % len(syms)] for k, i in enumerate(used)}
+        layers = {}
+        for yy in range(a.shape[1]):
+            sl = a[:, yy, :]
+            if not sl.any():
+                continue
+            rows = []
+            for zz in range(sl.shape[1]):
+                rows.append(''.join(legend.get(int(v), '.') if v else '.' for v in sl[:, zz]))
+            layers[str(yy + y1)] = rows
+        return {'note': f'rows = z from {z1} to {z2}, columns = x from {x1} to {x2}; "." = air',
+                'legend': {legend[i]: pal[i] for i in legend}, 'layers': layers}
+    raise ValueError('mode must be summary | list | layers')
+
+
+# ====================================================================== rendering
+def render(x1, y1, z1, x2, y2, z2, view='iso', rotation=0, max_px=1400):
+    if is_running():
+        cmd('save-all flush')
+        time.sleep(0.4)
+    from PIL import Image
+    a, pal = WorldReader().box(x1, y1, z1, x2, y2, z2)
+    cols = np.array([color(p) if i else (0, 0, 0) for i, p in enumerate(pal)], np.float32)
+    passthru = np.array([('air' in p or 'void' in p) for p in pal])
+    if view == 'top':
+        nz = ~passthru[a]
+        h = a.shape[1]
+        ys = np.where(nz.any(1), h - 1 - np.argmax(nz[:, ::-1, :], axis=1), -1)
+        ids = np.take_along_axis(a, np.clip(ys, 0, None)[:, None, :], 1)[:, 0, :]
+        img = cols[ids]
+        gx = np.zeros(ys.shape, np.float32); gx[1:, :] = ys[1:, :] - ys[:-1, :]
+        gz = np.zeros(ys.shape, np.float32); gz[:, 1:] = ys[:, 1:] - ys[:, :-1]
+        shade = np.clip(1 + 0.08 * (gx + gz), 0.6, 1.3)
+        img = img * shade[..., None]
+        img[ys < 0] = (25, 35, 60)
+        im = Image.fromarray(np.clip(img, 0, 255).astype(np.uint8).transpose(1, 0, 2))
+    else:
+        sub = np.rot90(a, rotation % 4, axes=(0, 2)) if rotation % 4 else a
+        w, h, d = sub.shape
+        nz = ~passthru[sub]
+        exp = nz.copy()
+        if min(w, h, d) > 2:
+            inner = nz[1:-1, 1:-1, 1:-1] & nz[2:, 1:-1, 1:-1] & nz[1:-1, 2:, 1:-1] & nz[1:-1, 1:-1, 2:]
+            exp[1:-1, 1:-1, 1:-1] &= ~inner
+        X, Y, Z = np.nonzero(exp)
+        ids = sub[X, Y, Z]
+        above = np.ones(len(X), bool)
+        m = Y < h - 1
+        above[m] = passthru[sub[X[m], Y[m] + 1, Z[m]]]
+        c = cols[ids] * np.where(above, 1.0, 0.72)[:, None]
+        sx = (X - Z) * 2 + 2 * d
+        sy = (X + Z) - 2 * Y + 2 * h
+        order = np.argsort(X + Z + Y * 1.0001)
+        Wi, Hi = 2 * (w + d) + 4, (w + d) + 2 * h + 4
+        grad = np.linspace(0, 1, Hi)[:, None, None]
+        img = np.ones((Hi, Wi, 3), np.float32) * np.array([150, 190, 235]) * (1 - grad) + np.array([225, 235, 245]) * grad
+        for oy in (0, 1):
+            for ox in (0, 1):
+                img[sy[order] + oy, sx[order] + ox] = c[order]
+        im = Image.fromarray(np.clip(img, 0, 255).astype(np.uint8))
+        bb = Image.fromarray((np.abs(img - img[0:1, 0:1]).sum(2) > 30).astype(np.uint8) * 255).getbbox()
+        if bb:
+            im = im.crop((max(bb[0] - 10, 0), max(bb[1] - 10, 0), min(bb[2] + 10, im.width), min(bb[3] + 10, im.height)))
+    k = max(1, min(4, int(max_px / max(im.size))))
+    if k > 1:
+        im = im.resize((im.width * k, im.height * k), Image.NEAREST)
+    if max(im.size) > max_px:
+        s = max_px / max(im.size)
+        im = im.resize((int(im.width * s), int(im.height * s)), Image.LANCZOS)
+    bio = io.BytesIO()
+    im.save(bio, 'PNG')
+    path = os.path.join(SERVER_DIR, 'renders')
+    os.makedirs(path, exist_ok=True)
+    fn = os.path.join(path, time.strftime('render-%Y%m%d-%H%M%S.png'))
+    im.save(fn)
+    return bio.getvalue(), fn
+
+
+# ====================================================================== datapacks
+PACK_FORMAT = None
+
+
+def pack_format():
+    global PACK_FORMAT
+    if PACK_FORMAT is None:
+        z = zipfile.ZipFile(os.path.join(MC, 'versions', VERSION, VERSION + '.jar'))
+        PACK_FORMAT = json.loads(z.read('version.json'))['pack_version']['data_major']
+    return PACK_FORMAT
+
+
+def datapack_write(pack, rel_path, content):
+    """Write data/<...> file into world/datapacks/<pack>/ ; creates pack.mcmeta."""
+    rel_path = rel_path.replace('\\', '/').lstrip('/')
+    if '..' in rel_path.split('/'):
+        raise ValueError('bad path')
+    root = os.path.join(world_dir(), 'datapacks', pack)
+    os.makedirs(root, exist_ok=True)
+    meta = os.path.join(root, 'pack.mcmeta')
+    if not os.path.exists(meta):
+        pf = pack_format()
+        json.dump({'pack': {'description': f'{pack} (mcp_minecraft)', 'min_format': pf, 'max_format': pf}},
+                  open(meta, 'w', encoding='utf-8'), indent=2)
+    if not rel_path.startswith('data/'):
+        rel_path = 'data/' + rel_path
+    full = os.path.join(root, *rel_path.split('/'))
+    os.makedirs(os.path.dirname(full), exist_ok=True)
+    with open(full, 'w', encoding='utf-8', newline='\n') as f:
+        f.write(content)
+    return full

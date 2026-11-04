@@ -1,0 +1,353 @@
+"""Minecraft MCP server (stdio, no dependencies).
+
+Controls a local Minecraft 26.3 dedicated server through RCON and reads the world files directly.
+Run by an MCP client (Claude Code): python mcp_server.py
+"""
+import base64, json, sys, time, traceback, os
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import mc  # noqa: E402
+
+PROTOCOL = '2025-06-18'
+TOOLS = {}
+
+
+def tool(name, description, props=None, required=()):
+    def deco(fn):
+        TOOLS[name] = dict(fn=fn, spec={
+            'name': name, 'description': description,
+            'inputSchema': {'type': 'object', 'properties': props or {}, 'required': list(required)}})
+        return fn
+    return deco
+
+
+INT = {'type': 'integer'}
+BOX = {k: INT for k in ('x1', 'y1', 'z1', 'x2', 'y2', 'z2')}
+BOXREQ = ('x1', 'y1', 'z1', 'x2', 'y2', 'z2')
+
+
+def text(s):
+    if not isinstance(s, str):
+        s = json.dumps(s, ensure_ascii=False, indent=1)
+    return [{'type': 'text', 'text': s}]
+
+
+# ---------------------------------------------------------------- server
+@tool('server_start', 'Start the local Minecraft server (same version as the installed game, see server_status). '
+      'The player joins it from the game: Multiplayer -> Direct Connection -> localhost. If "world" is given '
+      '(a folder in .minecraft/saves or a bundled map from world_list), it is copied in first and the current '
+      'server world is backed up. On the very first start the first bundled map is loaded, else an empty void world.',
+      {'world': {'type': 'string', 'description': 'World to load (optional)'}})
+def t_start(world=None):
+    r = mc.start(world)
+    return text(f'{r}. Join in Minecraft {mc.VERSION}: Multiplayer -> Direct Connection -> localhost')
+
+
+@tool('server_stop', 'Save and stop the local Minecraft server.')
+def t_stop():
+    return text(mc.stop())
+
+
+@tool('server_status', 'Is the server running, who is online, which game version / Java are used, setup problems.')
+def t_status():
+    info = {'running': mc.is_running(), 'version': mc.VERSION, 'minecraft_dir': mc.MC, 'server_dir': mc.SERVER_DIR}
+    if info['running']:
+        info.update(players=mc.players(), world_dir=mc.world_dir(), address='localhost')
+    else:
+        try:
+            info['java'] = mc.find_java()
+            mc.classpath()
+            info['setup'] = 'ok'
+        except mc.SetupError as e:
+            info['setup'] = f'problem: {e}'
+    return text(info)
+
+
+@tool('server_log', 'Last lines of the server log (logs/latest.log). Use "contains" to filter (e.g. "<" for chat).',
+      {'lines': INT, 'contains': {'type': 'string'}})
+def t_log(lines=60, contains=None):
+    return text('\n'.join(mc.log_tail(lines, contains)) or '(empty)')
+
+
+# ---------------------------------------------------------------- commands
+@tool('run_command', 'Run one server command via RCON (without the leading slash is fine) and return its output. '
+      'Max ~1440 bytes per command. Examples: "time set day", "tp Steve 0 104 12", "give @a diamond 3".',
+      {'command': {'type': 'string'}}, ('command',))
+def t_cmd(command):
+    out = mc.cmd(command)
+    return text(out if out else '(no output)')
+
+
+@tool('run_commands', 'Run many commands in order over one RCON connection. Returns each output.',
+      {'commands': {'type': 'array', 'items': {'type': 'string'}}}, ('commands',))
+def t_cmds(commands):
+    res = mc.cmds(commands)
+    lines = [f'> {c}\n{o}' if o else f'> {c}' for c, o in res]
+    return text('\n'.join(lines))
+
+
+def _split(x1, y1, z1, x2, y2, z2, limit=32768):
+    x1, x2 = sorted((x1, x2)); y1, y2 = sorted((y1, y2)); z1, z2 = sorted((z1, z2))
+    vol = (x2 - x1 + 1) * (y2 - y1 + 1) * (z2 - z1 + 1)
+    if vol <= limit:
+        return [(x1, y1, z1, x2, y2, z2)]
+    dims = [(x2 - x1, 0), (y2 - y1, 1), (z2 - z1, 2)]
+    _, ax = max(dims)
+    lo, hi = [x1, y1, z1], [x2, y2, z2]
+    mid = (lo[ax] + hi[ax]) // 2
+    a_hi = hi[:]; a_hi[ax] = mid
+    b_lo = lo[:]; b_lo[ax] = mid + 1
+    return _split(*lo, *a_hi, limit) + _split(*b_lo, *hi, limit)
+
+
+@tool('fill', 'Fill a box with a block (any size: big boxes are split automatically). '
+      'mode: replace (default) | keep (only air) | destroy | hollow (walls + air inside) | outline (walls only). '
+      '"replace_only" limits replace to one block type, e.g. "minecraft:stone". '
+      'Block can have states, e.g. "oak_stairs[facing=north]".',
+      dict(BOX, block={'type': 'string'}, mode={'type': 'string'}, replace_only={'type': 'string'}),
+      BOXREQ + ('block',))
+def t_fill(x1, y1, z1, x2, y2, z2, block, mode='replace', replace_only=None):
+    x1, x2 = sorted((x1, x2)); y1, y2 = sorted((y1, y2)); z1, z2 = sorted((z1, z2))
+    commands = []
+
+    def add(box, m='replace', flt=None):
+        for b in _split(*box):
+            c = f'fill {b[0]} {b[1]} {b[2]} {b[3]} {b[4]} {b[5]} {block if m != "air" else "air"}'
+            if m == 'air':
+                pass
+            elif flt and m == 'replace':
+                c += f' replace {flt}'
+            elif m != 'replace':
+                c += f' {m}'
+            commands.append(c)
+
+    if mode in ('hollow', 'outline'):
+        if mode == 'hollow' and x2 - x1 > 1 and y2 - y1 > 1 and z2 - z1 > 1:
+            add((x1 + 1, y1 + 1, z1 + 1, x2 - 1, y2 - 1, z2 - 1), 'air')
+        faces = [(x1, y1, z1, x1, y2, z2), (x2, y1, z1, x2, y2, z2), (x1, y1, z1, x2, y1, z2),
+                 (x1, y2, z1, x2, y2, z2), (x1, y1, z1, x2, y2, z1), (x1, y1, z2, x2, y2, z2)]
+        for f in faces:
+            add(f)
+    else:
+        add((x1, y1, z1, x2, y2, z2), mode, replace_only)
+    with mc.loaded_area((x1, z1, x2, z2)):
+        res = mc.cmds(commands)
+    total = 0
+    errors = []
+    for c, o in res:
+        import re
+        m = re.search(r'(\d+)\s+block', o)
+        if m:
+            total += int(m.group(1))
+        elif o and 'No blocks' not in o:
+            errors.append(f'{c}: {o}')
+    msg = f'{len(commands)} fill command(s), ~{total} blocks changed'
+    if errors:
+        msg += '\nproblems:\n' + '\n'.join(errors[:10])
+    return text(msg)
+
+
+@tool('place_blocks', 'Place a list of single blocks: [[x,y,z,"block"], ...]. Uses setblock. '
+      'Good for details (lanterns, stairs with facing, flowers).',
+      {'blocks': {'type': 'array', 'items': {'type': 'array'}},
+       'mode': {'type': 'string', 'description': 'replace | keep | destroy'}}, ('blocks',))
+def t_place(blocks, mode='replace'):
+    commands = [f'setblock {int(b[0])} {int(b[1])} {int(b[2])} {b[3]}' + ('' if mode == 'replace' else f' {mode}')
+                for b in blocks]
+    chunks = {(int(b[0]) >> 4, int(b[2]) >> 4) for b in blocks}
+    with mc.loaded_area(*[(cx * 16, cz * 16, cx * 16 + 15, cz * 16 + 15) for cx, cz in chunks]):
+        res = mc.cmds(commands)
+    bad = [f'{c}: {o}' for c, o in res if o and 'Changed the block' not in o]
+    return text(f'{len(commands) - len(bad)}/{len(commands)} placed' + ('\n' + '\n'.join(bad[:15]) if bad else ''))
+
+
+@tool('clone', 'Copy a box to another place (destination = its lowest corner). Big boxes split automatically.',
+      dict(BOX, dx=INT, dy=INT, dz=INT, mode={'type': 'string', 'description': 'replace | masked (skip air) | move'}),
+      BOXREQ + ('dx', 'dy', 'dz'))
+def t_clone(x1, y1, z1, x2, y2, z2, dx, dy, dz, mode='replace'):
+    x1, x2 = sorted((x1, x2)); y1, y2 = sorted((y1, y2)); z1, z2 = sorted((z1, z2))
+    commands = []
+    for b in _split(x1, y1, z1, x2, y2, z2):
+        tx, ty, tz = dx + b[0] - x1, dy + b[1] - y1, dz + b[2] - z1
+        if mode == 'masked':
+            suffix = ' masked'
+        elif mode == 'move':
+            suffix = ' replace move'
+        else:
+            suffix = ''
+        commands.append(f'clone {b[0]} {b[1]} {b[2]} {b[3]} {b[4]} {b[5]} {tx} {ty} {tz}{suffix}')
+    with mc.loaded_area((x1, z1, x2, z2), (dx, dz, dx + x2 - x1, dz + z2 - z1)):
+        res = mc.cmds(commands)
+    return text('\n'.join(o for _, o in res))
+
+
+# ---------------------------------------------------------------- reading
+@tool('get_blocks', 'Read blocks in a box from the world files (server is saved first). '
+      'mode: summary (block counts + bounds, default) | layers (ASCII map per Y level) | list (coords of non-air blocks).',
+      dict(BOX, mode={'type': 'string'}, limit=INT), BOXREQ)
+def t_get(x1, y1, z1, x2, y2, z2, mode='summary', limit=400):
+    vol = (abs(x2 - x1) + 1) * (abs(y2 - y1) + 1) * (abs(z2 - z1) + 1)
+    if mode == 'layers' and vol > 40000:
+        return text('layers mode is limited to ~40k blocks; use a smaller box or summary mode')
+    if vol > 8_000_000:
+        return text('box too large (max 8M blocks)')
+    return text(mc.describe_box(x1, y1, z1, x2, y2, z2, mode, limit))
+
+
+@tool('get_block', 'Block (with states) at one position.', {'x': INT, 'y': INT, 'z': INT}, ('x', 'y', 'z'))
+def t_get1(x, y, z):
+    if mc.is_running():
+        mc.cmd('save-all flush')
+        time.sleep(0.3)
+    return text(mc.WorldReader().block(x, y, z) or 'not generated')
+
+
+@tool('render', 'Render a picture of a box from the world files so you can SEE the build. '
+      'view: iso (isometric, default) | top (map). rotation 0-3 turns the iso camera by 90°. Returns a PNG.',
+      dict(BOX, view={'type': 'string'}, rotation=INT), BOXREQ)
+def t_render(x1, y1, z1, x2, y2, z2, view='iso', rotation=0):
+    vol = (abs(x2 - x1) + 1) * (abs(y2 - y1) + 1) * (abs(z2 - z1) + 1)
+    if vol > 40_000_000:
+        return text('box too large to render (max 40M blocks)')
+    png, path = mc.render(x1, y1, z1, x2, y2, z2, view, rotation)
+    return [{'type': 'image', 'data': base64.b64encode(png).decode(), 'mimeType': 'image/png'},
+            {'type': 'text', 'text': f'saved: {path}'}]
+
+
+# ---------------------------------------------------------------- players & chat
+@tool('player_info', 'Where a player is: position, facing, dimension, and the block they are looking at '
+      '(plus the free spot in front of it, "place_pos"). Use it for "build here" / "this thing" requests.',
+      {'name': {'type': 'string'}})
+def t_player(name=None):
+    return text(mc.player_info(name))
+
+
+@tool('read_chat', 'Recent chat messages from players (from the server log).', {'lines': INT})
+def t_chat(lines=20):
+    msgs = [l for l in mc.log_tail(2000) if '<' in l and '>' in l and 'Server thread' in l]
+    return text('\n'.join(msgs[-lines:]) or '(no chat yet)')
+
+
+@tool('say', 'Send a chat message to everyone in the game (shown as [Claude]).',
+      {'message': {'type': 'string'}}, ('message',))
+def t_say(message):
+    comp = json.dumps([{'text': '[Claude] ', 'color': 'light_purple'}, {'text': message, 'color': 'white'}],
+                      ensure_ascii=True)
+    mc.cmd(f'tellraw @a {comp}')
+    return text('sent')
+
+
+# ---------------------------------------------------------------- worlds & datapacks
+@tool('world_list', 'List singleplayer worlds in .minecraft/saves and maps bundled with this repo (maps/*.zip).')
+def t_worlds():
+    out = [f'[bundled map] {m}' for m in mc.bundled_maps()]
+    for n in sorted(os.listdir(mc.SAVES)):
+        p = os.path.join(mc.SAVES, n, 'level.dat')
+        if os.path.exists(p):
+            try:
+                _, d = mc.nbt.load_file(p)
+                v = d['Data'].get('Version', {}).get('Name', '?')
+            except Exception:
+                v = '?'
+            out.append(f'{n}  (version {v})')
+    return text('\n'.join(out))
+
+
+@tool('world_import', 'Copy a world into the server: a singleplayer save from .minecraft/saves or a bundled map '
+      '(server must be stopped; the current server world is backed up to mcserver/backups).',
+      {'save_name': {'type': 'string'}}, ('save_name',))
+def t_import(save_name):
+    return text('imported to ' + mc.import_world(save_name))
+
+
+@tool('world_export', 'Copy the server world into .minecraft/saves so it can be opened in singleplayer and '
+      'uploaded to Realms (Realms -> Configure -> Replace world). Never overwrites the user\'s own worlds: '
+      'overwrite=true only replaces a folder previously exported by this tool; otherwise a "(2)" copy is made.',
+      {'save_name': {'type': 'string'}, 'overwrite': {'type': 'boolean'}}, ('save_name',))
+def t_export(save_name, overwrite=False):
+    return text('exported to ' + mc.export_world(save_name, overwrite))
+
+
+@tool('datapack_write', 'Write a file into a datapack of the server world (for minigame logic). '
+      'path is relative to data/, e.g. "game/function/start.mcfunction" or '
+      '"minecraft/tags/function/tick.json". pack.mcmeta is created automatically. Runs /reload after writing '
+      'unless reload=false.',
+      {'pack': {'type': 'string'}, 'path': {'type': 'string'}, 'content': {'type': 'string'},
+       'reload': {'type': 'boolean'}}, ('pack', 'path', 'content'))
+def t_dp(pack, path, content, reload=True):
+    full = mc.datapack_write(pack, path, content)
+    msg = f'wrote {full}'
+    if reload and mc.is_running():
+        mc.cmd('reload')
+        time.sleep(1.5)
+        errs = [l for l in mc.log_tail(40) if 'ERROR' in l or 'Failed' in l or "Couldn't" in l]
+        msg += '\nreloaded' + ('\nlog errors:\n' + '\n'.join(errs[-10:]) if errs else ' (no errors in log)')
+    return text(msg)
+
+
+# ---------------------------------------------------------------- JSON-RPC loop
+def send(msg):
+    sys.stdout.buffer.write((json.dumps(msg, ensure_ascii=False) + '\n').encode('utf-8'))
+    sys.stdout.buffer.flush()
+
+
+def handle(req):
+    method = req.get('method')
+    rid = req.get('id')
+    params = req.get('params') or {}
+    if method == 'initialize':
+        return {'protocolVersion': params.get('protocolVersion', PROTOCOL),
+                'capabilities': {'tools': {}},
+                'serverInfo': {'name': 'minecraft', 'version': '1.0.0'},
+                'instructions': ('Controls a LOCAL Minecraft Java server (not Realms). Start it with server_start; '
+                                 'the user joins via Multiplayer -> Direct Connection -> localhost. Use player_info to '
+                                 'find where the user is, fill/place_blocks to build, render to look at the result, '
+                                 'world_export to hand the map back for Realms upload.')}
+    if method == 'tools/list':
+        return {'tools': [t['spec'] for t in TOOLS.values()]}
+    if method == 'tools/call':
+        name = params.get('name')
+        args = params.get('arguments') or {}
+        t = TOOLS.get(name)
+        if not t:
+            raise KeyError(f'unknown tool {name}')
+        try:
+            return {'content': t['fn'](**args), 'isError': False}
+        except mc.SetupError as e:
+            return {'content': text(f'Setup problem: {e}'), 'isError': True}
+        except (mc.RconError, ConnectionRefusedError, OSError) as e:
+            hint = '' if mc.is_running() else ' (server is not running - call server_start)'
+            return {'content': text(f'{type(e).__name__}: {e}{hint}'), 'isError': True}
+        except Exception as e:
+            return {'content': text(f'{type(e).__name__}: {e}\n{traceback.format_exc(limit=3)}'), 'isError': True}
+    if method == 'ping':
+        return {}
+    if rid is None:
+        return None  # notification
+    raise NotImplementedError(method)
+
+
+def main():
+    for raw in sys.stdin.buffer:
+        line = raw.decode('utf-8', 'replace').strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        rid = req.get('id')
+        try:
+            res = handle(req)
+            if rid is not None and res is not None:
+                send({'jsonrpc': '2.0', 'id': rid, 'result': res})
+        except NotImplementedError as e:
+            if rid is not None:
+                send({'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32601, 'message': f'method not found: {e}'}})
+        except Exception as e:
+            if rid is not None:
+                send({'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32603, 'message': str(e)}})
+
+
+if __name__ == '__main__':
+    main()

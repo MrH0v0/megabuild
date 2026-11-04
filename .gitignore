@@ -1,0 +1,12 @@
+# local Minecraft server (world, logs, RCON password)
+mcserver/
+
+# map generator outputs
+mapgen/preview_blocks.npy
+mapgen/preview_palette.txt
+mapgen/meta.json
+
+__pycache__/
+*.pyc
+.venv/
+.claude/settings.local.json

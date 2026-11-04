@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "minecraft": {
+      "command": "python",
+      "args": ["mcp_minecraft/mcp_server.py"],
+      "env": {
+        "PYTHONIOENCODING": "utf-8"
+      }
+    }
+  }
+}
