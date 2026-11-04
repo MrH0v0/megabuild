@@ -1,5 +1,9 @@
-"""Build the final 26.3 world: generate -> server upgrade/light/entities -> patch level.dat -> copy to saves."""
-import json, os, shutil, sys, subprocess
+"""Build the final map: generate -> server upgrades it, computes light, lets liquids settle -> maps/sky-gardens.zip.
+
+Usage: python mapgen/finalize.py <work_dir> [--to-saves]   (--to-saves also copies it to .minecraft/saves
+under a new name; an existing world is never overwritten)
+"""
+import json, os, shutil, sys, subprocess, zipfile
 import numpy as np
 from PIL import Image
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'mcp_minecraft'))
@@ -9,7 +13,9 @@ import server  # noqa: E402
 HERE = os.path.dirname(os.path.abspath(__file__))
 SP = sys.argv[1]                      # work dir
 WORLD_NAME = 'Небесные Сады'
-SAVES = os.path.expandvars(r'%APPDATA%\.minecraft\saves')
+import mc  # noqa: E402
+SAVES = mc.SAVES
+ROOT = os.path.dirname(HERE)
 
 srv = os.path.join(SP, 'final_srv')
 if os.path.exists(srv):
@@ -74,7 +80,7 @@ cmds += ['time set 1000', 'weather clear', f'setworldspawn {sx} {sy} {sz} 180 0'
 for x0 in (-160, 0):
     for z0 in (-160, 0):
         cmds.append(f'forceload add {x0} {z0} {x0 + 159} {z0 + 159}')
-cmds.append('WAIT 20')
+cmds.append('WAIT 45')   # light + liquids settle (waterfalls take ~15 s to fall)
 cmds.append(text_display(0.5, P + 9.5, 7.5, 'Небесные Сады', 'gold', scale=3.2))
 cmds.append(text_display(0.5, P + 7.7, 7.5, 'добро пожаловать', 'white', scale=1.3, bold=False))
 for (x, y, z, (label, color)) in meta['labels']:
@@ -105,18 +111,30 @@ if os.path.exists(pl):
 
 # 4) icon
 try:
-    im = Image.open(os.path.join(SP, 'prev', 'iso_all.png')).convert('RGB')
+    im = Image.open(os.path.join(ROOT, 'docs', 'hero.png')).convert('RGB')
     w, h = im.size
-    c = im.crop((int(w * 0.30), int(h * 0.28), int(w * 0.75), int(h * 0.70)))
+    c = im.crop((int(w * 0.36), int(h * 0.18), int(w * 0.64), int(h * 0.62)))
     s = min(c.size)
     c = c.crop(((c.width - s) // 2, (c.height - s) // 2, (c.width - s) // 2 + s, (c.height - s) // 2 + s))
     c.resize((64, 64), Image.LANCZOS).save(os.path.join(srv, 'world', 'icon.png'))
 except Exception as e:
     print('icon failed', e)
 
-# 5) copy to saves
-dst = os.path.join(SAVES, WORLD_NAME)
-if os.path.exists(dst):
-    shutil.rmtree(dst)
-shutil.copytree(os.path.join(srv, 'world'), dst)
-print('== copied to', dst)
+# 5) pack into maps/sky-gardens.zip
+out = os.path.join(ROOT, 'maps', 'sky-gardens.zip')
+with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+    wroot = os.path.join(srv, 'world')
+    for base, dirs, files in os.walk(wroot):
+        for f in files:
+            full = os.path.join(base, f)
+            z.write(full, os.path.join('sky-gardens', os.path.relpath(full, wroot)))
+print('== packed', out, os.path.getsize(out) // 1024, 'KB')
+
+if '--to-saves' in sys.argv:
+    dst = os.path.join(SAVES, WORLD_NAME)
+    k = 2
+    while os.path.exists(dst):
+        dst = os.path.join(SAVES, f'{WORLD_NAME} ({k})')
+        k += 1
+    shutil.copytree(os.path.join(srv, 'world'), dst)
+    print('== copied to', dst)

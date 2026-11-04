@@ -1619,6 +1619,25 @@ for bx in range(SIZE // 4):
         bc[bx, bz] = W.biomes.index(BIOME_OF[best['theme']])
 W.biome_cols = bc
 
+# ------------------------------------------------------------------ let liquids flow
+# Blocks written straight into region files have no scheduled ticks, so water/lava next to air would
+# stand still as "cubes" forever. Schedule a fluid tick for every liquid that touches air; the server
+# lets them settle naturally while finalize.py keeps the chunks loaded.
+print('fluid ticks...')
+air = W.a == 0
+for liquid in ('water', 'lava'):
+    ids_ = [i for i, n in enumerate(W.palette) if n.split('[')[0] == f'minecraft:{liquid}']
+    isl = np.isin(W.a, ids_)
+    touch = np.zeros_like(isl)
+    touch[1:, :, :] |= air[:-1, :, :]
+    touch[:-1, :, :] |= air[1:, :, :]
+    touch[:, :, 1:] |= air[:, :, :-1]
+    touch[:, :, :-1] |= air[:, :, 1:]
+    touch[:, 1:, :] |= air[:, :-1, :]
+    for ix, iy, iz in np.argwhere(isl & touch):
+        W.fluid_ticks.append((int(ix) + X0, int(iy) + W.ymin, int(iz) + Z0, f'minecraft:{liquid}'))
+print('  scheduled', len(W.fluid_ticks), 'fluid ticks')
+
 # ------------------------------------------------------------------ export
 SPAWN = (0, P + 1, 12)
 LABEL_TEXT = {

@@ -3,7 +3,7 @@ import os, sys, zipfile, tempfile
 from PIL import Image, ImageDraw, ImageFont
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(HERE, '..', 'mcp_minecraft'))
 import isorender as R  # noqa: E402
 
 
