@@ -228,6 +228,7 @@ def ensure_server_dir():
         'server-ip': '127.0.0.1',          # only this computer can connect
         'server-port': str(GAME_PORT),
         'online-mode': 'false',
+        'white-list': 'false',             # 26.x enables it by default; the server is localhost-only anyway
         'enable-rcon': 'true',
         'rcon.port': str(RCON_PORT),
         'gamemode': 'creative',
