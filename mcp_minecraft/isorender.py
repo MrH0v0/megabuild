@@ -1,12 +1,12 @@
 """Textured isometric renderer for Minecraft worlds (uses block textures from the installed game jar).
 
-Used to make the README images. Textures are read from your own game install, not shipped.
+Used by the render tool and for the README images. Textures are read from your own game install, not shipped.
 """
 import io, math, os, re, sys, zipfile
 import numpy as np
 from PIL import Image
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'mcp_minecraft'))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mc  # noqa: E402
 from blockcolors import color as flat_color  # noqa: E402
 

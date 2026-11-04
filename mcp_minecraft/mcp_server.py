@@ -108,6 +108,7 @@ def _split(x1, y1, z1, x2, y2, z2, limit=32768):
       BOXREQ + ('block',))
 def t_fill(x1, y1, z1, x2, y2, z2, block, mode='replace', replace_only=None):
     x1, x2 = sorted((x1, x2)); y1, y2 = sorted((y1, y2)); z1, z2 = sorted((z1, z2))
+    block = mc.normalize_block(block)
     commands = []
 
     def add(box, m='replace', flt=None):
@@ -130,8 +131,15 @@ def t_fill(x1, y1, z1, x2, y2, z2, block, mode='replace', replace_only=None):
             add(f)
     else:
         add((x1, y1, z1, x2, y2, z2), mode, replace_only)
+    fixed = 0
     with mc.loaded_area((x1, z1, x2, z2)):
         res = mc.cmds(commands)
+        vol = (x2 - x1 + 1) * (y2 - y1 + 1) * (z2 - z1 + 1)
+        if mc.family(block) and vol <= 8192:
+            shell = mode in ('hollow', 'outline')
+            pos = [(x, y, z) for x in range(x1, x2 + 1) for y in range(y1, y2 + 1) for z in range(z1, z2 + 1)
+                   if not shell or x in (x1, x2) or y in (y1, y2) or z in (z1, z2)]
+            fixed = mc.fix_connections(pos)
     total = 0
     errors = []
     for c, o in res:
@@ -142,23 +150,51 @@ def t_fill(x1, y1, z1, x2, y2, z2, block, mode='replace', replace_only=None):
         elif o and 'No blocks' not in o:
             errors.append(f'{c}: {o}')
     msg = f'{len(commands)} fill command(s), ~{total} blocks changed'
+    if fixed:
+        msg += f', {fixed} fence/wall/pane connections fixed'
     if errors:
         msg += '\nproblems:\n' + '\n'.join(errors[:10])
     return text(msg)
 
 
 @tool('place_blocks', 'Place a list of single blocks: [[x,y,z,"block"], ...]. Uses setblock. '
-      'Good for details (lanterns, stairs with facing, flowers).',
+      'Good for details (lanterns, stairs with facing, flowers). Fences/walls/panes are connected automatically, '
+      'leaves get persistent=true unless given.',
       {'blocks': {'type': 'array', 'items': {'type': 'array'}},
        'mode': {'type': 'string', 'description': 'replace | keep | destroy'}}, ('blocks',))
 def t_place(blocks, mode='replace'):
-    commands = [f'setblock {int(b[0])} {int(b[1])} {int(b[2])} {b[3]}' + ('' if mode == 'replace' else f' {mode}')
-                for b in blocks]
-    chunks = {(int(b[0]) >> 4, int(b[2]) >> 4) for b in blocks}
+    blocks = [[int(b[0]), int(b[1]), int(b[2]), mc.normalize_block(str(b[3]))] for b in blocks]
+    commands = [f'setblock {b[0]} {b[1]} {b[2]} {b[3]}' + ('' if mode == 'replace' else f' {mode}') for b in blocks]
+    chunks = {(b[0] >> 4, b[2] >> 4) for b in blocks}
     with mc.loaded_area(*[(cx * 16, cz * 16, cx * 16 + 15, cz * 16 + 15) for cx, cz in chunks]):
         res = mc.cmds(commands)
+        fixed = mc.fix_connections([(b[0], b[1], b[2]) for b in blocks if mc.family(b[3])])
     bad = [f'{c}: {o}' for c, o in res if o and 'Changed the block' not in o]
-    return text(f'{len(commands) - len(bad)}/{len(commands)} placed' + ('\n' + '\n'.join(bad[:15]) if bad else ''))
+    msg = f'{len(commands) - len(bad)}/{len(commands)} placed'
+    if fixed:
+        msg += f', {fixed} fence/wall/pane connections fixed'
+    return text(msg + ('\n' + '\n'.join(bad[:15]) if bad else ''))
+
+
+@tool('build_layers', 'Build a whole structure in one call, drawn as ASCII layers. '
+      'layers: list of layers from BOTTOM to TOP; each layer is a list of strings (rows along +Z, characters along +X). '
+      'legend maps each character to a block (states allowed). "." and " " are air = leave what is there '
+      '(map a character to "air" to carve). x,y,z = position of the first character of the bottom layer '
+      '(lowest, north-west corner). Fences/walls/panes connect automatically; leaves become persistent. '
+      'Example: legend {"#":"stone_bricks","D":"oak_door[half=lower,facing=south]","G":"glass_pane"}, '
+      'layers [["###","###"],["#D#","#.#"]]. For huge procedural builds write a script with mc.place_array instead.',
+      {'x': INT, 'y': INT, 'z': INT, 'legend': {'type': 'object', 'additionalProperties': {'type': 'string'}},
+       'layers': {'type': 'array', 'items': {'type': 'array', 'items': {'type': 'string'}}}},
+      ('x', 'y', 'z', 'legend', 'layers'))
+def t_layers(x, y, z, legend, layers):
+    ids, pal = mc.layers_to_array(legend, layers)
+    r = mc.place_array(x, y, z, ids, pal)
+    sx, sy, sz = ids.shape
+    msg = (f'built {sx}x{sy}x{sz} (x*y*z) at {x},{y},{z} with {r["commands"]} commands in {r["seconds"]}s'
+           + (f', {r["connections_fixed"]} connections fixed' if r['connections_fixed'] else ''))
+    if r['error_count']:
+        msg += f'\n{r["error_count"]} problems:\n' + '\n'.join(r['errors'])
+    return text(msg)
 
 
 @tool('clone', 'Copy a box to another place (destination = its lowest corner). Big boxes split automatically.',
@@ -203,13 +239,14 @@ def t_get1(x, y, z):
 
 
 @tool('render', 'Render a picture of a box from the world files so you can SEE the build. '
-      'view: iso (isometric, default) | top (map). rotation 0-3 turns the iso camera by 90°. Returns a PNG.',
-      dict(BOX, view={'type': 'string'}, rotation=INT), BOXREQ)
-def t_render(x1, y1, z1, x2, y2, z2, view='iso', rotation=0):
+      'view: iso (isometric, default) | top (map). rotation 0-3 turns the iso camera by 90°. '
+      'style: textured (real block textures from the installed game, default) | flat (fast colours). Returns a PNG.',
+      dict(BOX, view={'type': 'string'}, rotation=INT, style={'type': 'string'}), BOXREQ)
+def t_render(x1, y1, z1, x2, y2, z2, view='iso', rotation=0, style='textured'):
     vol = (abs(x2 - x1) + 1) * (abs(y2 - y1) + 1) * (abs(z2 - z1) + 1)
     if vol > 40_000_000:
         return text('box too large to render (max 40M blocks)')
-    png, path = mc.render(x1, y1, z1, x2, y2, z2, view, rotation)
+    png, path = mc.render(x1, y1, z1, x2, y2, z2, view, rotation, style=style)
     return [{'type': 'image', 'data': base64.b64encode(png).decode(), 'mimeType': 'image/png'},
             {'type': 'text', 'text': f'saved: {path}'}]
 

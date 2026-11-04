@@ -16,11 +16,36 @@ controlled directly: build here, then `world_export` and the user uploads it to 
 
 ## Building
 
-- Prefer `fill` for volumes (auto-splits >32768 blocks, loads chunks itself) and `place_blocks` for
-  details. Block states use brackets: `oak_stairs[facing=north,half=bottom]`,
-  `lantern[hanging=true]`, leaves with `[persistent=true]` so they never decay.
-- After building, check with `render` (iso or top view) and/or `get_blocks` (mode `layers` for small
-  areas). Fix what looks wrong before reporting success.
+Pick the tool by size:
+
+| What | Tool |
+|---|---|
+| boxes, floors, walls, clearing | `fill` (any size; auto-split, chunks auto-loaded) |
+| a whole building / statue / arena (up to ~40 blocks wide) | `build_layers` — draw it as ASCII layers + legend, one call |
+| details: lanterns, stairs with facing, flowers | `place_blocks` |
+| organic terrain, islands, forests, anything procedural or huge | a Python script with `mc.place_array` (see below) |
+
+- Block states use brackets: `oak_stairs[facing=north,half=bottom]`, `lantern[hanging=true]`.
+  Leaves automatically get `persistent=true`; fences/walls/panes are connected automatically.
+- Liquids placed by commands flow for real; place water/lava sources where flowing is fine.
+- After building, look at it with `render` (textured isometric by default; `rotation` 0-3 to see
+  other sides) and/or `get_blocks`. Fix what looks wrong before reporting success.
+
+### Big procedural builds (Claude Code / Codex: you have a shell)
+
+Write a generator script and send the result to the live server — thousands of blocks per second,
+and organic shapes look as good as the bundled map:
+
+```python
+import sys; sys.path.insert(0, 'mcp_minecraft'); import mc
+import numpy as np
+ids = np.zeros((sx, sy, sz), int)          # [x, y, z] indices into palette, 0 = air (kept as is)
+palette = ['air', 'stone', 'grass_block', 'oak_leaves']
+mc.place_array(x0, y0, z0, ids, palette)   # lowest corner; runs become /fill, chunks auto-loaded
+```
+
+See `examples/floating_island.py` (noise island + tree, placed in front of the player). Use the
+`render` tool afterwards. The server must be running (`server_start`).
 - Before big destructive edits (`fill ... air` over existing builds), say what will be removed and
   ask. `clone` a backup first if unsure.
 - RCON commands are limited to ~1440 bytes; split long commands or put logic in a datapack function.
@@ -40,8 +65,11 @@ controlled directly: build here, then `world_export` and the user uploads it to 
 
 ## Repo layout
 
-- `mcp_minecraft/` MCP server (`mcp_server.py` tools, `mc.py` core). Deps: numpy, Pillow.
-- `mapgen/` procedural generator of the bundled map "Sky Gardens" (`maps/sky-gardens.zip`).
-- `docs/` images for the README (`docs/make_images.py` regenerates them).
+- `mcp_minecraft/` MCP server (`mcp_server.py` tools, `mc.py` core incl. `place_array`,
+  `isorender.py` textured renderer). Deps: numpy, Pillow.
+- `examples/` scripts for big builds on the live server.
+- `mapgen/` offline generator of the bundled map "Sky Gardens" (`python mapgen/finalize.py <workdir>`
+  rebuilds `maps/sky-gardens.zip`).
+- `docs/` images for the README (`docs/make_images.py`, `docs/make_demo.py` regenerate them).
 - `tests/` unit tests (`python -m pytest`), no Minecraft needed.
 - `mcserver/` local server state, git-ignored. Contains the RCON password: never commit or print it.

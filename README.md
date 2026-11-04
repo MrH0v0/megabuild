@@ -27,7 +27,8 @@ It can also **write minigames as datapacks** and hot-reload them while you play,
 back to you for **Realms**.
 
 - 🧱 **Builds fast** — server commands via RCON, thousands of blocks per call (not a bot placing blocks one by one)
-- 👀 **Sees the world** — reads blocks straight from the world files and renders previews so the AI can check its work
+- 👀 **Sees the world** — reads blocks from the world files and renders textured previews so the AI can check its work
+- 🏗️ **Whole buildings in one call** — draw it as ASCII layers (`build_layers`); huge procedural terrain via scripts
 - 🎯 **Knows where you look** — "put it *here*" works: position, facing and the block under your crosshair
 - 🎮 **Writes minigames** — datapack functions with `/reload`, errors read back from the log
 - 🌍 **Realms-ready** — export the world to singleplayer, upload to Realms
@@ -137,15 +138,32 @@ On macOS/Linux use `python3` if `python` is not found (also in `.mcp.json`).
 | `server_start` · `server_stop` · `server_status` | run the local server; status also diagnoses setup (version, Java) |
 | `run_command` · `run_commands` | any server command |
 | `fill` | fill a box of any size (auto-split, chunks auto-loaded); `hollow` / `outline` / `keep` / `replace` |
+| `build_layers` | a whole structure in one call, drawn as ASCII layers + legend |
 | `place_blocks` | individual blocks with states (`oak_stairs[facing=north]`, `lantern[hanging=true]`…) |
 | `clone` | copy a build |
 | `get_blocks` · `get_block` | read blocks: summary, ASCII layers, or a list |
-| `render` | isometric or top-down PNG of an area — the AI's eyes |
+| `render` | textured isometric (or top-down) PNG of an area — the AI's eyes |
 | `player_info` | position, facing, dimension and the block under the crosshair |
 | `read_chat` · `say` | in-game chat |
 | `world_list` · `world_import` · `world_export` | move worlds between singleplayer, bundled maps and the server |
 | `datapack_write` | write datapack files and `/reload` — minigame logic, live |
 | `server_log` | server log |
+
+Fences, walls and panes are connected automatically and leaves never decay unless asked to.
+
+## Big procedural builds
+
+Tool calls are perfect for buildings. For organic terrain — islands, mountains, forests — an agent with a
+shell (Claude Code, Codex) writes a generator script and streams the result to the live server with
+`mc.place_array`: runs of blocks become `/fill`, so thousands of blocks land in about a second.
+
+```python
+import sys; sys.path.insert(0, 'mcp_minecraft'); import mc
+mc.place_array(x0, y0, z0, ids, ['air', 'stone', 'grass_block', 'oak_leaves'])  # ids: numpy [x, y, z]
+```
+
+Try it: `python examples/floating_island.py` drops a floating island with a tree in front of you.
+The bundled map itself was made the same way, offline — see [`mapgen/`](mapgen/README.md).
 
 ## Troubleshooting
 
@@ -177,7 +195,9 @@ game versions. Server commands are instant and work on the newest version.
 ## Project layout
 
 ```
-mcp_minecraft/   the MCP server: mcp_server.py (tools), mc.py (server, RCON, world reader, renderer)
+mcp_minecraft/   the MCP server: mcp_server.py (tools), mc.py (server, RCON, world reader, place_array),
+                 isorender.py (textured renderer)
+examples/        scripts for big builds on the live server
 maps/            bundled maps (.zip), listed by world_list
 mapgen/          procedural generator of Sky Gardens (numpy) — see mapgen/README.md
 docs/            README images; make_images.py / make_demo.py regenerate them

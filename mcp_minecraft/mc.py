@@ -672,7 +672,7 @@ def describe_box(x1, y1, z1, x2, y2, z2, mode='summary', limit=400):
 
 
 # ====================================================================== rendering
-def render(x1, y1, z1, x2, y2, z2, view='iso', rotation=0, max_px=1400):
+def render(x1, y1, z1, x2, y2, z2, view='iso', rotation=0, max_px=1400, style='textured'):
     if is_running():
         cmd('save-all flush')
         time.sleep(0.4)
@@ -680,6 +680,12 @@ def render(x1, y1, z1, x2, y2, z2, view='iso', rotation=0, max_px=1400):
     a, pal = WorldReader().box(x1, y1, z1, x2, y2, z2)
     cols = np.array([color(p) if i else (0, 0, 0) for i, p in enumerate(pal)], np.float32)
     passthru = np.array([('air' in p or 'void' in p) for p in pal])
+    if view == 'iso' and style == 'textured':
+        try:
+            import isorender  # noqa: F401  (needs the game jar for textures)
+            isorender.Textures()
+        except Exception:
+            style = 'flat'
     if view == 'top':
         nz = ~passthru[a]
         h = a.shape[1]
@@ -692,6 +698,11 @@ def render(x1, y1, z1, x2, y2, z2, view='iso', rotation=0, max_px=1400):
         img = img * shade[..., None]
         img[ys < 0] = (25, 35, 60)
         im = Image.fromarray(np.clip(img, 0, 255).astype(np.uint8).transpose(1, 0, 2))
+    elif style == 'textured':
+        import isorender
+        w_, h_, d_ = a.shape
+        scale = max(2, min(16, int(max_px / max(1, w_ + d_))))
+        im = isorender.render(a, pal, a=scale, rotation=rotation % 4).convert('RGB')
     else:
         sub = np.rot90(a, rotation % 4, axes=(0, 2)) if rotation % 4 else a
         w, h, d = sub.shape
@@ -765,3 +776,173 @@ def datapack_write(pack, rel_path, content):
     with open(full, 'w', encoding='utf-8', newline='\n') as f:
         f.write(content)
     return full
+
+
+# ====================================================================== building helpers
+_NONFULL = ('air', 'slab', 'stairs', 'fence', 'wall', 'pane', 'iron_bars', 'lantern', 'chain', 'grass', 'flower',
+            'petals', 'torch', 'carpet', 'snow', 'water', 'lava', 'vine', 'roots', 'button', 'door', 'sapling', 'bush',
+            'tulip', 'poppy', 'dandelion', 'daisy', 'bluet', 'allium', 'orchid', 'lily', 'cane', 'cactus', 'dripstone',
+            'amethyst_cluster', 'bud', 'cocoa', 'litter', 'lichen', 'fern', 'rose', 'peony', 'lilac', 'cornflower',
+            'sign', 'banner', 'bed', 'rail', 'ladder', 'pressure_plate', 'lever', 'head', 'skull', 'pot', 'candle',
+            'campfire', 'chest', 'anvil', 'bell', 'scaffolding', 'mushroom', 'kelp', 'seagrass', 'coral', 'pickle',
+            'rod', 'web', 'repeater', 'comparator', 'redstone_wire', 'tripwire', 'frame')
+_ALWAYS_FULL = ('grass_block', 'snow_block', 'mushroom_block', 'mushroom_stem', 'moss_block')
+
+
+def split_state(state):
+    s = state.replace('minecraft:', '')
+    if '[' in s:
+        base, p = s[:-1].split('[', 1)
+        props = dict(kv.split('=', 1) for kv in p.split(',') if '=' in kv)
+    else:
+        base, props = s, {}
+    return base, props
+
+
+def join_state(base, props):
+    return base + ('[' + ','.join(f'{k}={v}' for k, v in props.items()) + ']' if props else '')
+
+
+def family(state):
+    base = split_state(state)[0]
+    if base.endswith('_fence'):
+        return 'fence'
+    if base.endswith('_wall') and not any(w in base for w in ('wall_torch', 'wall_sign', 'wall_banner', 'wall_head',
+                                                                'wall_skull', 'wall_fan', 'wall_hanging')):
+        return 'wall'
+    if base.endswith('_pane') or base == 'iron_bars':
+        return 'pane'
+    return None
+
+
+def is_sturdy(state):
+    base = split_state(state)[0]
+    if base in _ALWAYS_FULL or base.endswith('_block') and 'snow' not in base and 'mushroom' not in base:
+        return True
+    return bool(base) and not any(w in base for w in _NONFULL)
+
+
+def connected_state(state, neighbours, above):
+    """Correct state for a fence / wall / pane from its N, E, S, W neighbours (like the game on placement)."""
+    base, props = split_state(state)
+    fam = family(state)
+    con = {}
+    for d in ('north', 'east', 'south', 'west'):
+        n = neighbours.get(d) or 'air'
+        nf = family(n)
+        nb = split_state(n)[0]
+        con[d] = (nf == fam or (fam in ('pane', 'wall') and nf in ('pane', 'wall'))
+                  or (fam in ('fence', 'wall') and nb.endswith('_fence_gate')) or is_sturdy(n))
+    wl = props.get('waterlogged', 'false')
+    if fam in ('fence', 'pane'):
+        p = {d: 'true' if con[d] else 'false' for d in ('east', 'north', 'south', 'west')}
+    else:
+        ab = above or 'air'
+        abase = split_state(ab)[0]
+        tall = is_sturdy(ab) or family(ab) == 'wall'
+        straight = ((con['north'] and con['south'] and not con['east'] and not con['west']) or
+                    (con['east'] and con['west'] and not con['north'] and not con['south']))
+        up = (not straight) or any(w in abase for w in ('lantern', 'torch', 'sign', 'banner', 'head', 'skull',
+                                                         'candle', 'rod', 'chain', 'fence', 'pane', 'bars'))
+        p = {d: ('tall' if tall else 'low') if con[d] else 'none' for d in ('east', 'north', 'south', 'west')}
+        p['up'] = 'true' if up else 'false'
+    p['waterlogged'] = wl
+    return join_state(base, p)
+
+
+def normalize_block(block):
+    """Leaves never decay unless told otherwise (persistent=true)."""
+    base, props = split_state(block)
+    if base.endswith('_leaves') and 'persistent' not in props:
+        props['persistent'] = 'true'
+        return join_state(base, props)
+    return block
+
+
+def fix_connections(positions):
+    """Recompute fence/wall/pane connections at these positions. /setblock and /fill don't do it for the
+    placed block itself, which leaves half-gaps in fences. Call inside loaded_area()."""
+    positions = list(dict.fromkeys(positions))
+    if not positions:
+        return 0
+    cmd('save-all flush')
+    time.sleep(0.4)
+    wr = WorldReader()
+    out = []
+    for (x, y, z) in positions:
+        cur = wr.block(x, y, z)
+        if not cur or not family(cur):
+            continue
+        nb = {'north': wr.block(x, y, z - 1), 'south': wr.block(x, y, z + 1),
+              'east': wr.block(x + 1, y, z), 'west': wr.block(x - 1, y, z)}
+        new = connected_state(cur, nb, wr.block(x, y + 1, z))
+        if split_state(new) != split_state(cur):
+            out.append(f'setblock {x} {y} {z} {new}')
+    if out:
+        cmds(out)
+    return len(out)
+
+
+def place_array(x0, y0, z0, ids, palette, skip_air=True, fix=True):
+    """Put a numpy block array ids[x, y, z] (indices into palette) on the LIVE server, lowest corner x0,y0,z0.
+
+    For scripts / procedural generators (run from Claude Code or Codex):
+        import sys; sys.path.insert(0, 'mcp_minecraft'); import mc
+        mc.place_array(10, 100, -20, ids, ['air', 'stone', 'oak_leaves'])
+    Runs of equal blocks along X become one /fill, chunks are loaded automatically, leaves are made
+    persistent and fences/walls/panes get connected. Air (index of 'air') is skipped when skip_air.
+    """
+    ids = np.asarray(ids)
+    pal = [normalize_block(p if ':' in p.split('[')[0] else 'minecraft:' + p) for p in palette]
+    air = {i for i, p in enumerate(pal) if split_state(p)[0] == 'air'}
+    sx, sy, sz = ids.shape
+    commands, conn = [], []
+    fam = [family(p) is not None for p in pal]
+    for y in range(sy):
+        for z in range(sz):
+            row = ids[:, y, z]
+            x = 0
+            while x < sx:
+                v = int(row[x])
+                e = x
+                while e + 1 < sx and row[e + 1] == v:
+                    e += 1
+                if not (skip_air and v in air):
+                    if e > x:
+                        commands.append(f'fill {x0 + x} {y0 + y} {z0 + z} {x0 + e} {y0 + y} {z0 + z} {pal[v]}')
+                    else:
+                        commands.append(f'setblock {x0 + x} {y0 + y} {z0 + z} {pal[v]}')
+                    if fam[v]:
+                        conn += [(x0 + k, y0 + y, z0 + z) for k in range(x, e + 1)]
+                x = e + 1
+    t0 = time.time()
+    with loaded_area((x0, z0, x0 + sx - 1, z0 + sz - 1)):
+        res = cmds(commands)
+        fixed = fix_connections(conn) if fix else 0
+    ok = re.compile(r'(Successfully filled|Changed the block|No blocks were filled|Could not set the block)')
+    bad = [f'{c}: {o}' for c, o in res if o and not ok.search(o)]
+    return {'commands': len(commands), 'connections_fixed': fixed, 'seconds': round(time.time() - t0, 1),
+            'error_count': len(bad), 'errors': bad[:10]}
+
+
+def layers_to_array(legend, layers):
+    """ASCII layers (bottom to top; each layer is a list of rows along +Z, characters along +X) -> (ids, palette).
+    '.' and ' ' are air (kept as is when placing)."""
+    pal = ['air']
+    idx = {' ': 0, '.': 0}
+    for ch, block in legend.items():
+        if len(ch) != 1:
+            raise ValueError(f'legend keys must be single characters, got {ch!r}')
+        idx[ch] = len(pal)
+        pal.append(block)
+    sy = len(layers)
+    sz = max(len(l) for l in layers)
+    sx = max(len(r) for l in layers for r in l)
+    ids = np.zeros((sx, sy, sz), np.int32)
+    for y, layer in enumerate(layers):
+        for z, row in enumerate(layer):
+            for x, ch in enumerate(row):
+                if ch not in idx:
+                    raise ValueError(f'character {ch!r} (layer {y}, row {z}) is not in the legend')
+                ids[x, y, z] = idx[ch]
+    return ids, pal

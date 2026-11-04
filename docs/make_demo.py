@@ -8,7 +8,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(HERE, '..', 'mcp_minecraft'))
 import isorender as R  # noqa: E402
 
 SRV_DIR = os.path.join(tempfile.gettempdir(), 'mcp-demo-server')
