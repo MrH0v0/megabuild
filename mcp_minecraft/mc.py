@@ -988,36 +988,50 @@ def render_view(x1, y1, z1, x2, y2, z2, view='iso', rotation=0, max_px=1400, sty
 
 
 # ====================================================================== datapacks
-PACK_FORMAT = None
+PACK_VERSIONS = None
 
 
-def pack_format():
-    global PACK_FORMAT
-    if PACK_FORMAT is None:
-        z = zipfile.ZipFile(os.path.join(MC, 'versions', VERSION, VERSION + '.jar'))
-        PACK_FORMAT = json.loads(z.read('version.json'))['pack_version']['data_major']
-    return PACK_FORMAT
+def pack_formats():
+    global PACK_VERSIONS
+    if PACK_VERSIONS is None:
+        jar = os.path.join(MC, 'versions', VERSION, VERSION + '.jar')
+        with zipfile.ZipFile(jar) as archive:
+            version = json.loads(archive.read('version.json'))['pack_version']
+        if 'data_major' in version:
+            pin = [version['data_major'], version.get('data_minor', 0)]
+            PACK_VERSIONS = {'min_format': pin, 'max_format': pin}
+        else:
+            PACK_VERSIONS = {'pack_format': version['data']}
+    return PACK_VERSIONS
 
 
 def datapack_write(pack, rel_path, content):
     """Write data/<...> file into world/datapacks/<pack>/ ; creates pack.mcmeta."""
-    rel_path = rel_path.replace('\\', '/').lstrip('/')
-    if '..' in rel_path.split('/'):
-        raise ValueError('bad path')
-    root = os.path.join(world_dir(), 'datapacks', pack)
-    os.makedirs(root, exist_ok=True)
-    meta = os.path.join(root, 'pack.mcmeta')
-    if not os.path.exists(meta):
-        pf = pack_format()
-        json.dump({'pack': {'description': f'{pack} (mcp_minecraft)', 'min_format': pf, 'max_format': pf}},
-                  open(meta, 'w', encoding='utf-8'), indent=2)
-    if not rel_path.startswith('data/'):
-        rel_path = 'data/' + rel_path
-    full = os.path.join(root, *rel_path.split('/'))
-    os.makedirs(os.path.dirname(full), exist_ok=True)
-    with open(full, 'w', encoding='utf-8', newline='\n') as f:
-        f.write(content)
-    return full
+    pack = worldfiles.leaf_name(pack, 'Pack name')
+    if not isinstance(rel_path, str) or not isinstance(content, str):
+        raise ValueError('The datapack path and content must both be strings')
+    pieces = rel_path.replace('\\', '/').removeprefix('data/').split('/')
+    for piece in pieces:
+        worldfiles.leaf_name(piece, 'Datapack path component')
+    encoded = content.encode('utf-8')
+    world = Path(world_dir())
+    target = world.joinpath('datapacks', pack, 'data', *pieces)
+    meta = world / 'datapacks' / pack / 'pack.mcmeta'
+    for path in (target, *target.parents):
+        if worldfiles.is_link(path):
+            raise ValueError(f'Linked datapack path is unavailable: {path}')
+        if path == world:
+            break
+    if worldfiles.is_link(meta):
+        raise ValueError(f'Linked datapack metadata is unavailable: {meta}')
+    metadata = None
+    if not meta.exists():
+        metadata = json.dumps({'pack': {'description': f'{pack} (mcp_minecraft)', **pack_formats()}}, indent=2)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if metadata is not None:
+        worldfiles.atomic_write(meta, metadata.encode('utf-8'))
+    worldfiles.atomic_write(target, encoded)
+    return str(target)
 
 
 # ====================================================================== building helpers

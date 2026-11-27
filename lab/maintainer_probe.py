@@ -10,6 +10,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import time
+from zipfile import ZipFile
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -92,7 +93,27 @@ def measure_rcon(mc):
     return report
 
 
-def run(java, jar, eula, source=ROOT, rcon_benchmark=False):
+def verify_datapack(mc):
+    import mcp_server
+
+    fixture_jar = Path(mc.MC, 'versions', VERSION, f'{VERSION}.jar')
+    fixture_jar.parent.mkdir(parents=True)
+    real_jar = INSTALL / 'minecraft' / 'versions' / VERSION / f'{VERSION}.jar'
+    with ZipFile(real_jar) as source, ZipFile(fixture_jar, mode='w') as fixture:
+        fixture.writestr('version.json', source.read('version.json'))
+    reply = mcp_server.t_dp('maintainer-probe', 'probe/function/ping.mcfunction',
+                            'data modify storage probe:audit value set value 17\n')[0]['text']
+    assert 'Reload requested' in reply, reply
+    for _ in range(40):
+        mc.cmd('function probe:ping')
+        result = mc.cmd('data get storage probe:audit value')
+        if result.endswith('17'):
+            return True
+        time.sleep(.25)
+    raise AssertionError('The generated datapack function did not execute')
+
+
+def run(java, jar, eula, source=ROOT, rcon_benchmark=False, datapack=False):
     EVIDENCE.mkdir(parents=True, exist_ok=True)
     assert 'eula=true' in eula.read_text(encoding='utf-8').splitlines(), 'Use an existing accepted EULA file'
     with TemporaryDirectory(prefix='vanilla-', dir=EVIDENCE) as directory:
@@ -125,6 +146,7 @@ def run(java, jar, eula, source=ROOT, rcon_benchmark=False):
                 verify(mc)
                 if rcon_benchmark:
                     print(json.dumps({'rcon': measure_rcon(mc)}))
+                datapack_ran = verify_datapack(mc) if datapack else None
                 assert mc.stop() == 'stopped'
                 assert process.wait(timeout=25) == 0
             finally:
@@ -158,7 +180,7 @@ def run(java, jar, eula, source=ROOT, rcon_benchmark=False):
         report = {'minecraft': VERSION, 'startup_seconds': startup, 'offline_copy_hashes': len(src_hashes),
                   'online_export_refused': True, 'java_lock_verified': True, 'export_source_unchanged': True,
                   'previous_world_preserved': True, 'roundtrip_block': 'minecraft:emerald_block',
-                  'array_fixture_blocks_verified': 3}
+                  'array_fixture_blocks_verified': 3, 'datapack_function_executed': datapack_ran}
         (EVIDENCE / 'vanilla-world.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
         print(json.dumps(report))
 
@@ -170,7 +192,8 @@ if __name__ == '__main__':
     parser.add_argument('--eula', type=Path, default=INSTALL / 'toolchain-audit/instance/server/eula.txt')
     parser.add_argument('--source', type=Path, default=ROOT)
     parser.add_argument('--rcon', action='store_true', help='Measure actual single- and multi-packet RCON replies')
+    parser.add_argument('--datapack', action='store_true', help='Load and execute a generated datapack function')
     args = parser.parse_args()
     if not args.java:
         parser.error('Supply the Java executable with --java')
-    run(args.java.resolve(), args.jar.resolve(), args.eula.resolve(), args.source.resolve(), args.rcon)
+    run(args.java.resolve(), args.jar.resolve(), args.eula.resolve(), args.source.resolve(), args.rcon, args.datapack)
