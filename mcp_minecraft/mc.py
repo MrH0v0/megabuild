@@ -807,6 +807,32 @@ class WorldReader:
             counts['minecraft:air'] += remaining
         return {'size': size, 'counts': dict(counts.most_common()), 'non_air_bounds': lo + hi if has_blocks else None}
 
+    def column_tops(self, x1, y1, z1, x2, y2, z2):
+        """Highest visible block in each column, with heights relative to y1."""
+        size = (x2 - x1 + 1, z2 - z1 + 1)
+        heights = np.full(size, -1, np.int32)
+        blocks = np.zeros(size, np.int32)
+        palette_index = {'minecraft:air': 0}
+        for (x, y, z), indices, palette in self._box_sections(x1, y1, z1, x2, y2, z2, retain_chunks=False):
+            visible = np.array([p.split('[', 1)[0].removeprefix('minecraft:') not in INVISIBLE for p in palette])
+            occupied = visible[indices]
+            any_visible = occupied.any(axis=1)
+            if not any_visible.any():
+                continue
+            width, height, depth = indices.shape
+            section_top = height - 1 - np.argmax(occupied[:, ::-1, :], axis=1)
+            column_y = y - y1 + section_top
+            area = np.s_[x - x1:x - x1 + width, z - z1:z - z1 + depth]
+            current = heights[area]
+            higher = any_visible & (column_y > current)
+            if not higher.any():
+                continue
+            local = np.take_along_axis(indices, section_top[:, None, :], axis=1)[:, 0, :]
+            remap = np.array([palette_index.setdefault(p, len(palette_index)) for p in palette], np.int32)
+            current[higher] = column_y[higher]
+            blocks[area][higher] = remap[local[higher]]
+        return heights, blocks, list(palette_index)
+
 
 def describe_box(x1, y1, z1, x2, y2, z2, mode='summary', limit=400):
     if mode not in ('summary', 'list', 'layers'):
@@ -898,7 +924,11 @@ def render_view(x1, y1, z1, x2, y2, z2, view='iso', rotation=0, max_px=1400, sty
         cmd('save-all flush')
         time.sleep(0.4)
     from PIL import Image
-    a, pal = WorldReader().box(x1, y1, z1, x2, y2, z2)
+    reader = WorldReader()
+    if view == 'top':
+        ys, ids, pal = reader.column_tops(x1, y1, z1, x2, y2, z2)
+    else:
+        a, pal = reader.box(x1, y1, z1, x2, y2, z2)
     cols = np.array([color(p) if i else (0, 0, 0) for i, p in enumerate(pal)], np.float32)
     passthru = np.array([p.split('[', 1)[0].removeprefix('minecraft:') in INVISIBLE for p in pal])
     requested_style = style
@@ -919,10 +949,6 @@ def render_view(x1, y1, z1, x2, y2, z2, view='iso', rotation=0, max_px=1400, sty
         im = perspective(a, pal, cols, passthru, (x1, y1, z1), camera, max_px)
         style = 'palette'
     elif view == 'top':
-        nz = ~passthru[a]
-        h = a.shape[1]
-        ys = np.where(nz.any(1), h - 1 - np.argmax(nz[:, ::-1, :], axis=1), -1)
-        ids = np.take_along_axis(a, np.clip(ys, 0, None)[:, None, :], 1)[:, 0, :]
         img = cols[ids]
         gx = np.zeros(ys.shape, np.float32); gx[1:, :] = ys[1:, :] - ys[:-1, :]
         gz = np.zeros(ys.shape, np.float32); gz[:, 1:] = ys[:, 1:] - ys[:, :-1]
