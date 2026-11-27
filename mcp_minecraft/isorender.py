@@ -160,10 +160,11 @@ def stair_slab_shape(name, props, rotation=0):
 
 
 class Sprites:
-    def __init__(self, a, rotation=0):
+    def __init__(self, a, rotation=0, *, textured=True):
         self.a = a                      # half-width of a block in pixels; sprite is 2a x 2a
         self.rotation = rotation
-        self.tx = Textures()
+        self.tx = Textures() if textured else None
+        self.textured = textured
         self.cache = {}
         n = 2 * a
         yy, xx = np.mgrid[0:n, 0:n]
@@ -266,6 +267,10 @@ class Sprites:
         name, p = parse(state)
         if name in ('air', 'cave_air', 'void_air', 'barrier', 'light', 'structure_void'):
             return None
+        if not self.textured:
+            texture = np.broadcast_to(np.array((*flat_color(state), 255), np.float32), (16, 16, 4))
+            cells = stair_slab_shape(name, p, self.rotation)
+            return self.steps(cells, texture, texture) if cells is not None else self.cube(texture, texture, texture)
         # liquids
         if name == 'water':
             t = T.get('water_still', WATER)
@@ -397,6 +402,108 @@ def render(ids, palette, a=8, sky=True, rotation=0, shadow=True):
         bg.alpha_composite(img)
         img = bg
     return img
+
+
+def _surface_points(sections, rotation):
+    """Find exposed blocks using local and adjacent section occupancy."""
+    palette = {'minecraft:air': 0}
+    sections_by_key = {}
+    for origin, ids, states in sections:
+        mapping = np.array([0 if parse(state)[0] in mc.INVISIBLE else palette.setdefault(state, len(palette))
+                            for state in states], np.int32)
+        if not mapping.any() or not mapping[ids].any():
+            continue
+        x, y, z = origin
+        w, _, d = ids.shape
+        u, v = ((x, z), (-z - d, x), (-x - w, -z - d), (z, -x - w))[rotation]
+        base = (u, y, v)
+        sections_by_key[tuple(value >> 4 for value in base)] = (base, np.rot90(ids, rotation, (0, 2)), mapping)
+
+    states = list(palette)
+    non_full = PLANT_WORDS + FLAT_WORDS + THIN_WORDS + (
+        'leaves', 'water', 'lava', 'slab', 'stairs', 'snow[', 'lantern', 'glass', 'dirt_path',
+    )
+    full = np.array([bool(index) and parse(state)[0] not in ('ice', 'slime_block', 'honey_block', 'cobweb')
+                     and not any(word in state for word in non_full) for index, state in enumerate(states)])
+    parts = []
+    for key, (origin, ids, mapping) in sections_by_key.items():
+        solids = full[mapping][ids]
+        hidden = solids.copy()
+        for axis in range(3):
+            neighboring = np.roll(solids, -1, axis)
+            next_key = tuple(value + (dim == axis) for dim, value in enumerate(key))
+            after = sections_by_key.get(next_key)
+            edge = tuple(-1 if dim == axis else slice(None) for dim in range(3))
+            if after is None:
+                neighboring[edge] = False
+            else:
+                _, adjacent, remap = after
+                first = tuple(0 if dim == axis else slice(None) for dim in range(3))
+                neighboring[edge] = full[remap][adjacent[first]]
+            hidden &= neighboring
+        coordinates = np.nonzero(~hidden & (mapping[ids] != 0))
+        if coordinates[0].size:
+            parts.append(np.column_stack([axis + start for axis, start in zip(coordinates, origin)]
+                                         + [mapping[ids[coordinates]]]))
+    points = np.concatenate(parts) if parts else np.empty((0, 4), np.int64)
+    return points, states
+
+
+def render_sparse(reader, bounds, max_px, rotation, style):
+    """Project saved sparse geometry onto one bounded raster."""
+    from worldview import composite_front
+
+    points, palette = _surface_points(reader.sections(*bounds), rotation)
+    w, h, d = (end - start + 1 for start, end in zip(bounds[:3], bounds[3:]))
+    scale = max(2, min(16, int(max_px / max(w + d, h + (w + d) / 2))))
+    if len(points):
+        x, y, z, material_ids = points.T
+        depth = x + z
+        u, v = x - z, depth / 2 - y
+        span = max(np.ptp(u), np.ptp(v)) + 10
+        if scale * span > min(3000, 2 * max_px):
+            scale = max_px / span
+    sprite_size = max(1, round(2 * scale))
+    try:
+        sprites = Sprites(max(2, math.ceil(scale)), rotation, textured=style == 'textured')
+    except (OSError, zipfile.BadZipFile):
+        style = 'flat'
+        sprites = Sprites(max(2, math.ceil(scale)), rotation, textured=False)
+    try:
+        if not len(points):
+            blank = (max(1, min(max_px, (w + d) * int(scale))),
+                     max(1, min(max_px, ((w + d) // 2 + h) * int(scale))))
+            return sky_gradient(blank).convert('RGB'), style
+
+        pad = math.ceil(4 * scale)
+        px = np.floor((u - u.min()) * scale).astype(int) + pad
+        py = np.floor((v - v.min()) * scale).astype(int) + pad
+        width, height = int(px.max()) + sprite_size + pad, int(py.max()) + sprite_size + pad
+        canvas = np.zeros((height, width, 4), np.float32)
+        canvas[..., 3] = 1.0
+        tiles = {}
+        for index in np.lexsort((x, y, depth))[::-1]:
+            left, top = px[index], py[index]
+            patch = canvas[top:top + sprite_size, left:left + sprite_size]
+            if not patch[..., 3].any():
+                continue
+            state = material_ids[index]
+            if state not in tiles:
+                rgba = sprites.get(palette[state]).copy()
+                if rgba.shape[:2] != (sprite_size, sprite_size):
+                    native = Image.fromarray(np.clip(rgba, 0, 255).astype(np.uint8))
+                    rgba = np.asarray(native.resize((sprite_size, sprite_size), Image.Resampling.BOX),
+                                      dtype=np.float32)
+                rgba[..., 3] /= 255
+                rgba[..., :3] *= rgba[..., 3:4]
+                tiles[state] = rgba
+            composite_front(patch, tiles[state])
+        gradient = np.linspace((112, 165, 235), (214, 231, 248), height, dtype=np.float32)
+        canvas[..., :3] += canvas[..., 3:4] * gradient[:, None, :]
+        return Image.fromarray(np.clip(canvas[..., :3], 0, 255).astype(np.uint8)), style
+    finally:
+        if sprites.tx is not None:
+            sprites.tx.z.close()
 
 
 def sky_gradient(size, top=(112, 165, 235), bottom=(214, 231, 248)):

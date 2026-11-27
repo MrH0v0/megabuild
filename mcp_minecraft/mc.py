@@ -1093,14 +1093,6 @@ def render_view(x1, y1, z1, x2, y2, z2, view='iso', rotation=0, max_px=1400, sty
         raise ValueError('camera is only used with view=perspective')
     x1, x2 = sorted((x1, x2)); y1, y2 = sorted((y1, y2)); z1, z2 = sorted((z1, z2))
     width, height, depth = x2 - x1 + 1, y2 - y1 + 1, z2 - z1 + 1
-    if view == 'iso' and width * height * depth > 40_000_000:
-        raise ValueError('box too large to render (max 40M blocks); split the bounds')
-    extent = max(width + depth, height + (width + depth) / 2)
-    scale = max(2, min(16, int(max_px / extent)))
-    # The final PNG limit does not bound the intermediate canvas on very thin boxes.
-    if view == 'iso' and ((width + depth + 2) * scale
-                          * ((width + depth) * scale // 2 + (height + 2) * scale) > 12_000_000):
-        raise ValueError('projected canvas too large; split the bounds or use a cardinal view')
     if view in ORTHO_VIEWS:
         horizontal = width if view in ('south', 'north') else depth
         if horizontal * height * 4 > 12_000_000:
@@ -1116,26 +1108,13 @@ def render_view(x1, y1, z1, x2, y2, z2, view='iso', rotation=0, max_px=1400, sty
         else:
             resources.enter_context(worldfiles.offline_world(Path(world_dir())))
         reader = WorldSnapshot(bounds, dimension)
-        return _render_snapshot(reader, bounds, view, rotation, max_px, style, camera, scale)
+        return _render_snapshot(reader, bounds, view, rotation, max_px, style, camera)
 
 
-def _render_snapshot(reader, bounds, view, rotation, max_px, style, camera, scale):
+def _render_snapshot(reader, bounds, view, rotation, max_px, style, camera):
     x1, y1, z1, x2, y2, z2 = bounds
     from PIL import Image
-    if view == 'top':
-        ys, ids, pal = reader.column_tops(x1, y1, z1, x2, y2, z2)
-    elif view == 'iso':
-        a, pal = reader.box(x1, y1, z1, x2, y2, z2)
-    if view in ('iso', 'top'):
-        cols = np.array([color(p) if i else (0, 0, 0) for i, p in enumerate(pal)], np.float32)
-        passthru = np.array([p.split('[', 1)[0].removeprefix('minecraft:') in INVISIBLE for p in pal])
     requested_style = style
-    if view == 'iso' and style == 'textured':
-        try:
-            import isorender  # noqa: F401  (needs the game jar for textures)
-            isorender.Textures()
-        except Exception:
-            style = 'flat'
     axes = None
     if view in ORTHO_VIEWS:
         from worldview import elevation
@@ -1160,6 +1139,8 @@ def _render_snapshot(reader, bounds, view, rotation, max_px, style, camera, scal
         reader._capture_unread()  # version remains usable for writes over the full requested bounds
         style = 'palette'
     elif view == 'top':
+        ys, ids, pal = reader.column_tops(x1, y1, z1, x2, y2, z2)
+        cols = np.array([color(p) if i else (0, 0, 0) for i, p in enumerate(pal)], np.float32)
         img = cols[ids]
         gx = np.zeros(ys.shape, np.float32); gx[1:, :] = ys[1:, :] - ys[:-1, :]
         gz = np.zeros(ys.shape, np.float32); gz[:, 1:] = ys[:, 1:] - ys[:, :-1]
@@ -1169,36 +1150,10 @@ def _render_snapshot(reader, bounds, view, rotation, max_px, style, camera, scal
         im = Image.fromarray(np.clip(img, 0, 255).astype(np.uint8).transpose(1, 0, 2))
         axes = {'right': '+X', 'up': '-Z'}
         style = 'palette'
-    elif style == 'textured':
-        import isorender
-        im = isorender.render(a, pal, a=scale, rotation=rotation % 4).convert('RGB')
     else:
-        sub = np.rot90(a, rotation % 4, axes=(0, 2)) if rotation % 4 else a
-        w, h, d = sub.shape
-        nz = ~passthru[sub]
-        exp = nz.copy()
-        if min(w, h, d) > 2:
-            inner = nz[1:-1, 1:-1, 1:-1] & nz[2:, 1:-1, 1:-1] & nz[1:-1, 2:, 1:-1] & nz[1:-1, 1:-1, 2:]
-            exp[1:-1, 1:-1, 1:-1] &= ~inner
-        X, Y, Z = np.nonzero(exp)
-        ids = sub[X, Y, Z]
-        above = np.ones(len(X), bool)
-        m = Y < h - 1
-        above[m] = passthru[sub[X[m], Y[m] + 1, Z[m]]]
-        c = cols[ids] * np.where(above, 1.0, 0.72)[:, None]
-        sx = (X - Z) * 2 + 2 * d
-        sy = (X + Z) - 2 * Y + 2 * h
-        order = np.argsort(X + Z + Y * 1.0001)
-        Wi, Hi = 2 * (w + d) + 4, (w + d) + 2 * h + 4
-        grad = np.linspace(0, 1, Hi)[:, None, None]
-        img = np.ones((Hi, Wi, 3), np.float32) * np.array([150, 190, 235]) * (1 - grad) + np.array([225, 235, 245]) * grad
-        for oy in (0, 1):
-            for ox in (0, 1):
-                img[sy[order] + oy, sx[order] + ox] = c[order]
-        im = Image.fromarray(np.clip(img, 0, 255).astype(np.uint8))
-        bb = Image.fromarray((np.abs(img - img[0:1, 0:1]).sum(2) > 30).astype(np.uint8) * 255).getbbox()
-        if bb:
-            im = im.crop((max(bb[0] - 10, 0), max(bb[1] - 10, 0), min(bb[2] + 10, im.width), min(bb[3] + 10, im.height)))
+        from isorender import render_sparse
+
+        im, style = render_sparse(reader, bounds, max_px, rotation % 4, style)
     k = 1 if view == 'perspective' else max(1, min(4, int(max_px / max(im.size))))
     if k > 1:
         im = im.resize((im.width * k, im.height * k), Image.NEAREST)

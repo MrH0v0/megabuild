@@ -82,18 +82,11 @@ def test_uniform_sections_share_indexes_without_sharing_palette(tmp_path, monkey
 def test_isometric_scale_accounts_for_projected_height(tmp_path, monkeypatch):
     monkeypatch.setattr(mc, 'SERVER_DIR', str(tmp_path))
     monkeypatch.setattr(mc, 'is_running', lambda: False)
-    monkeypatch.setattr(isorender, 'Textures', lambda: None)
-    monkeypatch.setattr(mc.WorldReader, 'box',
-                        lambda *args: (np.zeros((2, 2096, 2), np.int32), ['minecraft:air']))
-    scales = []
-
-    def render(ids, palette, a, rotation):
-        scales.append(a)
-        return Image.new('RGB', (20, 50))
-
-    monkeypatch.setattr(isorender, 'render', render)
-    mc.render(0, -64, 0, 1, 2031, 1)
-    assert scales == [2]
+    _uniform_chunks(tmp_path, {(0, 0): 'minecraft:gold_block'})
+    raw, _, info = mc.render_view(0, -64, 0, 1, 2031, 1, style='flat', max_px=64)
+    assert max(info['pixels']) <= 64
+    with Image.open(io.BytesIO(raw)) as image:
+        assert (np.asarray(image) == (240, 200, 60)).all(axis=2).any()
 
 
 def test_top_render_distinguishes_redstone_blocks_from_stone(tmp_path, monkeypatch):
@@ -289,9 +282,42 @@ def test_top_columns_combine_sections_without_hiding_blocks_under_light(monkeypa
     assert [palette[i] for i in ids[:, 0]] == ['minecraft:stone', 'minecraft:gold_block']
 
 
-def test_extreme_thin_iso_render_is_rejected_before_capture():
-    with pytest.raises(ValueError, match='projected canvas too large'):
-        mc.render(0, 64, 0, 99_999, 64, 0)
+def test_widely_separated_isometric_sections_fit_one_bounded_image(tmp_path, monkeypatch):
+    monkeypatch.setattr(mc, 'SERVER_DIR', str(tmp_path))
+    monkeypatch.setattr(mc, 'is_running', lambda: False)
+
+    def sections(self, *bounds):
+        for x in (0, 99_999):
+            yield (x, 64, 0), np.zeros((1, 1, 1), np.int32), ['minecraft:gold_block']
+
+    monkeypatch.setattr(mc.WorldReader, 'sections', sections)
+    raw, _, info = mc.render_view(0, 64, 0, 99_999, 64, 0, style='flat', max_px=128)
+    assert max(info['pixels']) <= 128
+    with Image.open(io.BytesIO(raw)) as image:
+        pixels = np.asarray(image)
+        assert (pixels[..., 0] > pixels[..., 2]).any()
+
+
+def test_isometric_keeps_the_solid_surface_behind_transparency_across_sections(tmp_path, monkeypatch):
+    monkeypatch.setattr(mc, 'SERVER_DIR', str(tmp_path))
+    monkeypatch.setattr(mc, 'is_running', lambda: False)
+    monkeypatch.setattr(isorender, 'Textures', lambda: None)
+
+    def sections(self, *bounds):
+        # The two blocks project to the same screen position along the view ray.
+        yield (0, 0, 0), np.zeros((1, 1, 1), np.int32), ['minecraft:glass']
+        yield (-1, -1, -1), np.zeros((1, 1, 1), np.int32), ['minecraft:red_concrete']
+
+    def sprites(self, state):
+        rgba = (0, 0, 200, 128) if state == 'minecraft:glass' else (200, 0, 0, 255)
+        return np.full((2 * self.a, 2 * self.a, 4), rgba, dtype=np.float32)
+
+    monkeypatch.setattr(mc.WorldReader, 'sections', sections)
+    monkeypatch.setattr(isorender.Sprites, '_make', sprites)
+    raw, _, info = mc.render_view(-1, -1, -1, 0, 0, 0, max_px=200)
+    assert info['style'] == 'textured'
+    with Image.open(io.BytesIO(raw)) as image:
+        assert image.getpixel((image.width // 2, image.height // 2)) == (99, 0, 100)
 
 
 def test_streamed_summary_matches_bounded_box_with_missing_sections(tmp_path, monkeypatch):

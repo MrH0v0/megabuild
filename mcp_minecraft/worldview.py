@@ -14,6 +14,12 @@ ORTHO_VIEWS = {
 SKY = (25, 35, 60)
 
 
+def composite_front(target, source):
+    """Accumulate premultiplied source colors in front-to-back depth order."""
+    target[..., :3] += source[..., :3] * target[..., 3:4]
+    target[..., 3] *= 1 - source[..., 3]
+
+
 def _palette_shapes(palette, invisible, rotation=0):
     from isorender import parse, stair_slab_shape
     shapes = np.ones((len(palette), 2, 2, 2), bool)
@@ -91,8 +97,7 @@ def elevation(reader, bounds, view, max_px, invisible, textures=None):
             if not visible[plane].any():
                 continue
             pixels = samples[plane].transpose(0, 2, 1, 3, 4).reshape(patch.shape)
-            patch[..., :3] += pixels[..., :3] * patch[..., 3:4]
-            patch[..., 3] *= 1 - pixels[..., 3]
+            composite_front(patch, pixels)
             if not patch[..., 3].any():
                 break
     canvas[..., :3] += canvas[..., 3:4] * SKY
