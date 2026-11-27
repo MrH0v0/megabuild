@@ -599,6 +599,9 @@ def _entry_name(e):
     return name
 
 
+_UNIFORM_SECTION = np.broadcast_to(np.int32(0), (16, 16, 16))
+
+
 class WorldReader:
     """Reads blocks straight from the server's region files (call save-all flush first)."""
 
@@ -627,7 +630,7 @@ class WorldReader:
                         continue
                     pal = [_entry_name(e) for e in bs['palette']]
                     if 'data' not in bs:
-                        arr = np.zeros(4096, np.int32)
+                        arr = _UNIFORM_SECTION
                     else:
                         bits = max(4, math.ceil(math.log2(len(pal))))
                         vpl = 64 // bits
@@ -746,7 +749,8 @@ def render(x1, y1, z1, x2, y2, z2, view='iso', rotation=0, max_px=1400, style='t
     elif style == 'textured':
         import isorender
         w_, h_, d_ = a.shape
-        scale = max(2, min(16, int(max_px / max(1, w_ + d_))))
+        projected_extent = max(w_ + d_, h_ + (w_ + d_) / 2)
+        scale = max(2, min(16, int(max_px / projected_extent)))
         im = isorender.render(a, pal, a=scale, rotation=rotation % 4).convert('RGB')
     else:
         sub = np.rot90(a, rotation % 4, axes=(0, 2)) if rotation % 4 else a
