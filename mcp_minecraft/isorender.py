@@ -67,6 +67,7 @@ PLANT_WORDS = ('short_grass', 'tall_grass', 'fern', 'poppy', 'dandelion', 'cornf
                'spore_blossom', 'torch', 'mushroom')
 FLAT_WORDS = ('pink_petals', 'wildflowers', 'leaf_litter', 'lily_pad')
 THIN_WORDS = ('_fence', '_wall', 'iron_chain', 'iron_bars', '_pane', 'end_rod', 'lightning_rod')
+FACINGS = ('north', 'east', 'south', 'west')
 
 
 def parse(state):
@@ -95,9 +96,38 @@ def material(name):
     return None
 
 
+def stair_slab_shape(name, props, rotation=0):
+    """Occupancy in half-block cells [x, y, z], or None for other blocks."""
+    cells = np.zeros((2, 2, 2), bool)
+    if name.endswith('_slab'):
+        slab = props.get('type', 'bottom')
+        if slab == 'double':
+            cells[:] = True
+        else:
+            cells[:, int(slab == 'top'), :] = True
+        return cells
+    if not name.endswith('_stairs'):
+        return None
+
+    x, z = np.indices((2, 2))
+    sides = (z == 0, x == 1, z == 1, x == 0)
+    facing = props.get('facing', 'north')
+    facing_index = (FACINGS.index(facing) + rotation) % 4
+    back = sides[facing_index]
+    shape = props.get('shape', 'straight')
+    if shape.startswith(('inner_', 'outer_')):
+        side = sides[(facing_index + (1 if shape.endswith('_right') else -1)) % 4]
+        back = back | side if shape.startswith('inner_') else back & side
+    base = int(props.get('half') == 'top')
+    cells[:, base, :] = True
+    cells[:, 1 - base, :] = back
+    return cells
+
+
 class Sprites:
-    def __init__(self, a):
+    def __init__(self, a, rotation=0):
         self.a = a                      # half-width of a block in pixels; sprite is 2a x 2a
+        self.rotation = rotation
         self.tx = Textures()
         self.cache = {}
         n = 2 * a
@@ -105,7 +135,7 @@ class Sprites:
         self.px = np.stack([xx + 0.5, yy + 0.5], -1).reshape(-1, 2)
 
     # map a 16x16 texture onto a parallelogram O + u*E1 + v*E2
-    def face(self, canvas, tex, O, E1, E2, shade, v0=0.0, v1=1.0):
+    def face(self, canvas, tex, O, E1, E2, shade, v0=0.0, v1=1.0, u0=0.0, u1=1.0):
         if tex is None:
             return
         M = np.array([[E1[0], E2[0]], [E1[1], E2[1]]], np.float64)
@@ -113,7 +143,7 @@ class Sprites:
         uv = (self.px - np.array(O)) @ inv.T
         u, v = uv[:, 0], uv[:, 1]
         m = (u >= 0) & (u < 1) & (v >= 0) & (v < 1)
-        tu = np.clip((u[m] * 16).astype(int), 0, 15)
+        tu = np.clip(((u0 + u[m] * (u1 - u0)) * 16).astype(int), 0, 15)
         tv = np.clip(((v0 + v[m] * (v1 - v0)) * 16).astype(int), 0, 15)
         col = tex[tv, tu].copy()
         col[:, :3] *= shade
@@ -139,6 +169,26 @@ class Sprites:
         if alpha < 255:
             c[..., 3] = np.minimum(c[..., 3], alpha)
         return c
+
+    def steps(self, cells, top, side):
+        a = self.a
+        canvas = np.zeros((2 * a, 2 * a, 4), np.float32)
+        dx, dz, down = (a / 2, a / 4), (-a / 2, a / 4), (0, a / 2)
+
+        def project(x, y, z):
+            return (a + (x - z) * a, (1 - y + (x + z) / 2) * a)
+
+        for i, j, k in sorted(zip(*np.nonzero(cells)), key=lambda p: (p[0] + p[2], p[1])):
+            x, y, z = i / 2, (j + 1) / 2, k / 2
+            if i == 1 or not cells[i + 1, j, k]:
+                self.face(canvas, side, project(x + .5, y, z), dz, down,
+                          .80, 1 - y, 1.5 - y, z, z + .5)
+            if k == 1 or not cells[i, j, k + 1]:
+                self.face(canvas, side, project(x, y, z + .5), dx, down,
+                          .62, 1 - y, 1.5 - y, x, x + .5)
+            if j == 1 or not cells[i, j + 1, k]:
+                self.face(canvas, top, project(x, y, z), dx, dz, 1, z, z + .5, x, x + .5)
+        return canvas
 
     def billboard(self, tex, scale=1.0, hang=False):
         a = self.a
@@ -265,10 +315,6 @@ class Sprites:
             base = name.replace('_wood', '_log').replace('_hyphae', '_stem')
             t = T.get(base)
             return self.cube(t, t, t)
-        h = 1.0
-        if name.endswith('_slab'):
-            h = 1.0 if p.get('type') == 'double' else 0.5
-            # top slabs: draw as full-ish block at upper half (approximation)
         m = material(name)
         if m:
             t = T.first(*m)
@@ -277,7 +323,10 @@ class Sprites:
                 side = T.first(m[0].replace('_top', ''), 'sandstone')
             if t is None:
                 t = side = solid_color_tex(flat_color(name))
-            return self.cube(t, side, side, h=h)
+            cells = stair_slab_shape(name, p, self.rotation)
+            if cells is not None and not cells.all():
+                return self.steps(cells, t, side)
+            return self.cube(t, side, side)
         axis = p.get('axis', 'y')
         top = T.first(name + '_top', name + '_end', name)
         side = T.first(name + '_side', name, name + '_front')
@@ -292,7 +341,7 @@ class Sprites:
             return self.cube(t, t, t)
         top = top if top is not None else side
         side = side if side is not None else top
-        return self.cube(top, side, side, h=h)
+        return self.cube(top, side, side)
 
 
 def render(ids, palette, a=8, sky=True, rotation=0, shadow=True):
@@ -300,7 +349,7 @@ def render(ids, palette, a=8, sky=True, rotation=0, shadow=True):
     if rotation:
         ids = np.rot90(ids, rotation, axes=(0, 2))
     W, H, D = ids.shape
-    sp = Sprites(a)
+    sp = Sprites(a, rotation)
     passthru = np.array([parse(s)[0] in ('air', 'cave_air', 'void_air') for s in palette])
     full = np.array([not any(w in s for w in PLANT_WORDS + FLAT_WORDS + THIN_WORDS + (
         'leaves', 'water', 'lava', 'slab', 'stairs', 'snow[', 'lantern', 'glass', 'dirt_path')) for s in palette]) & ~passthru
