@@ -1,6 +1,7 @@
 """Verify upstream MCB world I/O against a disposable local Minecraft JVM."""
 import argparse
 from contextlib import closing
+import gzip
 from hashlib import file_digest
 import json
 import os
@@ -113,7 +114,20 @@ def verify_datapack(mc):
     raise AssertionError('The generated datapack function did not execute')
 
 
-def run(java, jar, eula, source=ROOT, rcon_benchmark=False, datapack=False):
+def verify_nbt_unicode(mc):
+    marker = 'MCB-🧱-地'
+    response = mc.cmd(f'data modify storage maintainer:unicode value set value "{marker}"')
+    assert 'Modified storage' in response, response
+    mc.cmd('save-all flush')
+    path = Path(mc.world_dir(), 'data/maintainer/command_storage.dat')
+    data = gzip.decompress(path.read_bytes())
+    name, root = mc.nbt.loads(data)
+    assert root['data']['contents']['unicode']['value'] == marker
+    assert mc.nbt.dumps(root, name) == data
+    return True
+
+
+def run(java, jar, eula, source=ROOT, rcon_benchmark=False, datapack=False, unicode_save=False):
     EVIDENCE.mkdir(parents=True, exist_ok=True)
     assert 'eula=true' in eula.read_text(encoding='utf-8').splitlines(), 'Use an existing accepted EULA file'
     with TemporaryDirectory(prefix='vanilla-', dir=EVIDENCE) as directory:
@@ -147,6 +161,7 @@ def run(java, jar, eula, source=ROOT, rcon_benchmark=False, datapack=False):
                 if rcon_benchmark:
                     print(json.dumps({'rcon': measure_rcon(mc)}))
                 datapack_ran = verify_datapack(mc) if datapack else None
+                unicode_roundtrip = verify_nbt_unicode(mc) if unicode_save else None
                 assert mc.stop() == 'stopped'
                 assert process.wait(timeout=25) == 0
             finally:
@@ -180,7 +195,8 @@ def run(java, jar, eula, source=ROOT, rcon_benchmark=False, datapack=False):
         report = {'minecraft': VERSION, 'startup_seconds': startup, 'offline_copy_hashes': len(src_hashes),
                   'online_export_refused': True, 'java_lock_verified': True, 'export_source_unchanged': True,
                   'previous_world_preserved': True, 'roundtrip_block': 'minecraft:emerald_block',
-                  'array_fixture_blocks_verified': 3, 'datapack_function_executed': datapack_ran}
+                  'array_fixture_blocks_verified': 3, 'datapack_function_executed': datapack_ran,
+                  'vanilla_nbt_unicode_bytes_preserved': unicode_roundtrip}
         (EVIDENCE / 'vanilla-world.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
         print(json.dumps(report))
 
@@ -193,7 +209,9 @@ if __name__ == '__main__':
     parser.add_argument('--source', type=Path, default=ROOT)
     parser.add_argument('--rcon', action='store_true', help='Measure actual single- and multi-packet RCON replies')
     parser.add_argument('--datapack', action='store_true', help='Load and execute a generated datapack function')
+    parser.add_argument('--unicode-save', action='store_true', help='Compare Vanilla and MCB Unicode NBT bytes')
     args = parser.parse_args()
     if not args.java:
         parser.error('Supply the Java executable with --java')
-    run(args.java.resolve(), args.jar.resolve(), args.eula.resolve(), args.source.resolve(), args.rcon, args.datapack)
+    run(args.java.resolve(), args.jar.resolve(), args.eula.resolve(), args.source.resolve(), args.rcon, args.datapack,
+        args.unicode_save)
