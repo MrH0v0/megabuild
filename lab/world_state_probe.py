@@ -10,9 +10,10 @@ from tempfile import mkdtemp
 from time import perf_counter
 from unittest.mock import patch
 
+import numpy as np
 from PIL import Image
 
-from job_recovery_probe import vanilla
+from job_recovery_probe import tickets, vanilla
 from maintainer_probe import EVIDENCE, INSTALL, ROOT, VERSION, available_ports
 
 
@@ -25,6 +26,43 @@ def render(mc):
     with Image.open(io.BytesIO(raw)) as pixels:
         colors = [pixels.getpixel((x, pixels.height // 2)) for x in (pixels.width // 4, 3 * pixels.width // 4)]
     return {'colors': colors, 'seconds': perf_counter() - started, 'info': info, 'path': path}
+
+
+def guarded_writes(mc, stale, fresh):
+    import mcp_server
+
+    before = tickets(mc)
+    started = perf_counter()
+    try:
+        mcp_server.t_fill(*BOUNDS, 'diamond_block', expected_revision=stale)
+    except ValueError as exc:
+        assert 'World revision conflict' in str(exc), exc
+    else:
+        raise AssertionError('The stale render was allowed to overwrite newer blocks')
+    stale_seconds = perf_counter() - started
+    assert tickets(mc) == before
+    assert [mc.WorldReader().block(x, 80, 0) for x in (-1, 0)] == ['minecraft:stone'] * 2
+
+    started = perf_counter()
+    mcp_server.t_fill(*BOUNDS, 'diamond_block', expected_revision=fresh)
+    guarded_seconds = perf_counter() - started
+    diamond = render(mc)
+    assert diamond['colors'] == [mc.color('diamond_block')] * 2
+    mcp_server.t_place([[-1, 80, 0, 'red_concrete'], [0, 80, 0, 'red_concrete']],
+                       expected_revision=diamond['info']['world_revision'])
+    red = render(mc)
+    assert red['colors'] == [mc.color('red_concrete')] * 2
+    placed = mc.place_array(-1, 80, 0, np.zeros((2, 1, 1), dtype=np.uint8), ['quartz_block'],
+                            expected_revision=red['info']['world_revision'])
+    assert placed['error_count'] == 0 and render(mc)['colors'] == [mc.color('quartz_block')] * 2
+    started = perf_counter()
+    mcp_server.t_fill(*BOUNDS, 'diamond_block')
+    unguarded_seconds = perf_counter() - started
+    assert render(mc)['colors'] == [mc.color('diamond_block')] * 2
+    assert tickets(mc) == before
+    return {'stale_write_rejected': True, 'preserved_tickets': sorted(before),
+            'guarded_fill_seconds': guarded_seconds, 'unguarded_fill_seconds': unguarded_seconds,
+            'stale_check_seconds': stale_seconds, 'successful_guarded_writes': ['fill', 'place_blocks', 'place_array']}
 
 
 def run(java, jar, eula):
@@ -86,8 +124,11 @@ def run(java, jar, eula):
             assert first['info']['world_revision'] != last['info']['world_revision']
         else:
             assert during['colors'] == [mc.color('gold_block'), mc.color('stone')], during
+        guarded = None
+        if hasattr(mc.loaded_area, 'expect_revision'):
+            guarded = guarded_writes(mc, first['info']['world_revision'], last['info']['world_revision'])
         assert mc.cmd('forceload remove -1 0 0 0').startswith('Unmarked')
-    report = {'before': first, 'during': during, 'after': last}
+    report = {'before': first, 'during': during, 'after': last, 'guarded_writes': guarded}
     (root / 'report.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
     print(json.dumps(report), flush=True)
 

@@ -136,10 +136,12 @@ def _split(x1, y1, z1, x2, y2, z2, limit=mc.MAX_FILL_BLOCKS):
 @tool('fill', 'Fill a box with a block (any size: big boxes are split automatically). '
       'mode: replace (default) | keep (only air) | destroy | hollow (walls + air inside) | outline (walls only). '
       '"replace_only" limits replace to one block type, e.g. "minecraft:stone". '
-      'Block can have states, e.g. "oak_stairs[facing=north]".',
-      dict(BOX, block={'type': 'string'}, mode={'type': 'string'}, replace_only={'type': 'string'}),
+      'Block can have states, e.g. "oak_stairs[facing=north]". '
+      'Pass expected_revision from a render of exactly this box to reject stale writes.',
+      dict(BOX, block={'type': 'string'}, mode={'type': 'string'}, replace_only={'type': 'string'},
+           expected_revision={'type': 'string', 'pattern': '^[a-f0-9]{64}$'}),
       BOXREQ + ('block',))
-def t_fill(x1, y1, z1, x2, y2, z2, block, mode='replace', replace_only=None):
+def t_fill(x1, y1, z1, x2, y2, z2, block, mode='replace', replace_only=None, expected_revision=None):
     x1, x2 = sorted((x1, x2)); y1, y2 = sorted((y1, y2)); z1, z2 = sorted((z1, z2))
     block = mc.normalize_block(block)
     commands = []
@@ -165,7 +167,10 @@ def t_fill(x1, y1, z1, x2, y2, z2, block, mode='replace', replace_only=None):
     else:
         add((x1, y1, z1, x2, y2, z2), mode, replace_only)
     fixed = 0
-    with mc.loaded_area((x1, z1, x2, z2)):
+    area = mc.loaded_area((x1, z1, x2, z2))
+    if expected_revision is not None:
+        area.expect_revision((x1, y1, z1, x2, y2, z2), expected_revision)
+    with area:
         res = mc.cmds(commands)
         vol = (x2 - x1 + 1) * (y2 - y1 + 1) * (z2 - z1 + 1)
         if mc.family(block) and vol <= 8192:
@@ -191,11 +196,12 @@ def t_fill(x1, y1, z1, x2, y2, z2, block, mode='replace', replace_only=None):
 
 @tool('place_blocks', 'Place a list of single blocks: [[x,y,z,"block"], ...]. Uses setblock. '
       'Good for details (lanterns, stairs with facing, flowers). Fences/walls/panes are connected automatically, '
-      'leaves get persistent=true unless given.',
+      'leaves get persistent=true unless given. Pass expected_revision from a render of the bounding box.',
       {'blocks': {'type': 'array', 'items': {'type': 'array', 'minItems': 4, 'maxItems': 4,
                                            'prefixItems': [INT, INT, INT, {'type': 'string', 'minLength': 1}]}},
-       'mode': {'type': 'string', 'enum': ['replace', 'keep', 'destroy']}}, ('blocks',))
-def t_place(blocks, mode='replace'):
+       'mode': {'type': 'string', 'enum': ['replace', 'keep', 'destroy']},
+       'expected_revision': {'type': 'string', 'pattern': '^[a-f0-9]{64}$'}}, ('blocks',))
+def t_place(blocks, mode='replace', expected_revision=None):
     if not isinstance(blocks, (list, tuple)) or mode not in ('replace', 'keep', 'destroy'):
         raise ToolError('Expected a block array and a mode of replace, keep or destroy')
     normalized = []
@@ -210,7 +216,11 @@ def t_place(blocks, mode='replace'):
         return text('0/0 placed')
     commands = [f'setblock {b[0]} {b[1]} {b[2]} {b[3]}' + ('' if mode == 'replace' else f' {mode}') for b in blocks]
     chunks = {(b[0] >> 4, b[2] >> 4) for b in blocks}
-    with mc.loaded_area(*[(cx * 16, cz * 16, cx * 16 + 15, cz * 16 + 15) for cx, cz in chunks]):
+    area = mc.loaded_area(*[(cx * 16, cz * 16, cx * 16 + 15, cz * 16 + 15) for cx, cz in chunks])
+    if expected_revision is not None:
+        bounds = tuple(bound(block[axis] for block in blocks) for bound in (min, max) for axis in range(3))
+        area.expect_revision(bounds, expected_revision)
+    with area:
         res = mc.cmds(commands)
         fixed = mc.fix_connections([(b[0], b[1], b[2]) for b in blocks if mc.family(b[3])])
     bad = [f'{c}: {o or "no RCON result"}' for c, o in res if not mc.block_write_ok(o)]
