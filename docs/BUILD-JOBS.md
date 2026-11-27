@@ -25,7 +25,7 @@ Use absolute Overworld coordinates. A plan supports block IDs and block states. 
 
 ## Cancellation and recovery
 
-- Poll until `cancelled` appears. Blocks already placed stay in the world. A command already in flight can finish before the checkpoint is saved.
+- Poll until `cancelled` appears. The durable request is visible across processes. The worker checks before each batch and each fill. During consecutive single-block writes it polls again after four commands or at the next command boundary once 5 ms have elapsed, whichever comes first. A command already in flight can finish. The worker saves the placed prefix and releases its tickets before reporting cancellation.
 - On reconnect, `interrupted` means the previous worker exited without finishing. Start Minecraft on the same world and call `job_resume` to recover and continue. Use `job_cancel` to recover tickets and leave the current blocks in place.
 - `checkpoint` counts placement commands acknowledged and flushed to disk. Commands are split at chunk boundaries and the Vanilla fill limit. Each batch has up to 64 commands. `pending_until` gives the end of a batch with possible unconfirmed work, counted from the start of the plan. Resume can reapply that unconfirmed range.
 - The worker records new chunk tickets before requesting them. Every checkpoint follows a block flush and confirmed, persisted cleanup of tickets it releases. It can carry a ticket into the next batch when that batch starts in the same ready chunk. `ticket_cleanup_pending` may therefore be true at a saved checkpoint. Completion, cancellation and restart recovery release the worker's remaining tickets and preserve tickets that predate the job.

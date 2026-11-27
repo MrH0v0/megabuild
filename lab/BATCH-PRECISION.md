@@ -80,6 +80,35 @@ python -X utf8 lab/batch_recovery_probe.py --kill-server
 
 删除探针生成的 NumPy 输入和调色板后，从持久计划继续执行。按检查点重新发送剩余 2,798 条命令，其中 33 条曾在中断前返回成功。存档逐格核对零差异。再次重启后票据恢复为原有两张，且作业无待清理票据。完整证据位于 `mcserver/maintainer-audit/batch-recovery-bt25uhl1/`。
 
+## SQLite 取消查询
+
+复用票据后再次运行 65,536 格的逐格随机短样本，单独计时放置前的取消查询、区块准备时的取消查询，以及其余 SQLite 读取。执行 SQL 和取结果合计为一次查询的时间。基线中的 57,873 次逐条查询耗时 11.54 秒，占 SQLite 读取总计 12.20 秒的 94.6%，占后台执行时间的 15.8%。证据位于 `mcserver/maintainer-audit/batch-precision-zg0lkdfj/random/report.json`。
+
+取消仍由 SQLite 持久化，任一进程都能发出请求。每批开头与每条 `fill` 前都检查，连续单方块命令按四条或 5 毫秒再次检查。时间阈值在命令边界判断，正在进行的 RCON 调用或存盘可以超过该阈值。每次取消保存实际确认的前缀，正常执行仍每 64 条命令形成几何检查点。
+
+| 65,536 格短样本 | 逐条查询 | 优化后 |
+| --- | ---: | ---: |
+| 放置前取消查询次数 | 57,873 | 18,182 |
+| 放置前取消查询耗时 | 11.54 s | 3.39 s |
+| 区块准备时的取消查询 | 15 次 / 0.0030 s | 15 次 / 0.0028 s |
+| 其余 SQLite 读取 | 0.66 s | 0.55 s |
+| CLI 总耗时 | 74.66 s | 60.76 s |
+
+短样本复测证据位于 `mcserver/maintainer-audit/batch-precision-yhhkmjsu/random/report.json`。读回指纹及初始、结束和重启后的区块票据均与短样本基线一致。
+
+```powershell
+python -X utf8 lab/batch_precision_bench.py --short --case random
+python -X utf8 lab/batch_precision_bench.py --case random
+python -X utf8 lab/job_recovery_probe.py
+python -X utf8 lab/batch_recovery_probe.py --kill-server --random-short
+```
+
+逐格随机百万方块复测耗时 760.84 秒，上一轮同尺寸基线为 1,007.08 秒，减少 24.5%。926,038 条写入命令、14,470 次几何存盘、63 次票据存盘均与基线一致。1,048,576 格在重启前后读回指纹一致，零差异、零越界，票据两次都恢复为原有两张。秒数来自单次实服运行，包含其他阶段的波动。原始数据位于 `mcserver/maintainer-audit/batch-precision-gm55j80d/random/report.json`。
+
+跨进程取消由第二个 MCP 进程发出。作业停在第 70 条，验证已确认前缀、其余位置为空以及临时票据已清理。另启进程继续后执行剩余 90 条并核对全部 214 格。原有三张票据在重启后完整保留。证据位于 `mcserver/maintainer-audit/jobs-20261128-015939/report.json`。
+
+逐格随机 65,536 格故障测试在第 1,057 条响应后强制结束批量进程与独立 JVM。重启前读回恰好对应第 1,024 条检查点的 1,152 格，跨批持有的票据仍能从重启后的服务端查到。续跑重放 33 条此前已经响应的命令，最终 65,536 格零差异，临时票据清除，原有两张票据在再次重启后仍在。证据位于 `mcserver/maintainer-audit/batch-recovery-7c2hpv8d/report.json`。
+
 ## 城邦重建精度
 
 对照正立面、侧面剖视图板与已有的第四轮街区和山顶出图，阶梯城形态、白石蓝穹和主拱已能辨认。屋顶较第一轮丰富，但整齐重复的街屋、宽而平的台地和冠部成片平顶，仍削弱了参考图中的高差和街区密度。参考图中贯通多层台地的拱桥、次级拱门、拱上方的神殿体量和临街开间，是下一轮最值得补足的结构。第四轮记录显示主拱上方只剩约 7 格至天花，可先重新分配各层标高，给上层神殿与分级塔群留出高度。

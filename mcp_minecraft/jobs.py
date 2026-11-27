@@ -7,6 +7,7 @@ import re
 import sqlite3
 from threading import Lock, Thread
 import time
+from time import monotonic
 from uuid import uuid4
 
 import numpy as np
@@ -16,6 +17,8 @@ import worldfiles
 
 
 BATCH_SIZE = 64
+CANCEL_POLL_COMMANDS = 4
+CANCEL_POLL_SECONDS = 0.005
 BLOCK = re.compile(r'(?:[a-z0-9_.-]+:)?[a-z0-9_./-]+(?:\[[a-z0-9_]+=[a-z0-9_-]+(?:,[a-z0-9_]+=[a-z0-9_-]+)*\])?')
 _slots = set()
 _slots_guard = Lock()
@@ -310,10 +313,16 @@ class Jobs:
                     else:
                         record(())
                     r = connection.enter_context(closing(mc.rcon()))
-                    for command in batch:
-                        if cancelled():
-                            break
+                    next_poll = 0
+                    poll_deadline = 0.0
+                    for index, command in enumerate(batch):
                         line = command['text']
+                        now = monotonic()
+                        if index == next_poll or now >= poll_deadline or line.startswith('fill '):
+                            if cancelled():
+                                break
+                            next_poll = index + CANCEL_POLL_COMMANDS
+                            poll_deadline = now + CANCEL_POLL_SECONDS
                         reply = r.command(line)
                         if reply.startswith('Could not set the block') and line.startswith('setblock '):
                             _, x, y, z, block, _ = line.split()
