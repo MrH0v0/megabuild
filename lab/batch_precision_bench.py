@@ -104,7 +104,9 @@ def time_job(mc, jobs, directory, *, detail):
         return original_connect(*args, factory=Connection, **kwargs)
 
     def timed_auth(connection, *args, **kwargs):
-        measured('rcon_handshake', auth, connection, *args, **kwargs)
+        key = {'load': 'rcon_handshake_load', 'settle': 'rcon_handshake_settle'}.get(
+            phase, 'rcon_handshake_placement')
+        measured(key, auth, connection, *args, **kwargs)
 
     def trace_read(read):
         def observed(*args):
@@ -128,11 +130,11 @@ def time_job(mc, jobs, directory, *, detail):
         seconds['plan'] = perf_counter() - info.pop('plan_start')
         return resume(manager, job_id)
 
-    def timed_place(manager, db, job_id):
+    def timed_place(manager, db, job_id, placement):
         started = perf_counter()
         scope.worker = True
         try:
-            return place(manager, db, job_id)
+            return place(manager, db, job_id, placement)
         finally:
             scope.worker = False
             seconds['worker'] = perf_counter() - started

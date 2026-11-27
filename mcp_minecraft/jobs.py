@@ -235,8 +235,8 @@ class Jobs:
     def _run(self, job_id, slot):
         with slot, closing(self._connect()) as db:
             try:
-                with worldfiles.instance_lock(mc.SERVER_DIR):
-                    self._place(db, job_id)
+                with worldfiles.instance_lock(mc.SERVER_DIR), ExitStack() as placement:
+                    self._place(db, job_id, placement)
             except Exception as exc:
                 with db:
                     db.execute("UPDATE job SET state='failed', error=? WHERE id=?", (str(exc), job_id))
@@ -263,7 +263,7 @@ class Jobs:
                        (next_command, json.dumps(sorted(retained)) if retained else None,
                         row['pending_until'] if retain_pending else None, job_id))
 
-    def _place(self, db, job_id):
+    def _place(self, db, job_id, placement):
         row = self._read(db, job_id)
         if row['world'] != _world_id():
             raise ValueError('The current world differs from this job’s original world')
@@ -273,11 +273,12 @@ class Jobs:
             raise ValueError(f'Resume or cancel job {other["id"]} to recover its tickets first')
         self._settle(db, job_id, row['checkpoint'], retain_pending=True)
         ready = set()
+        r = None
 
         while True:
             row = self._read(db, job_id)
             if row['checkpoint'] == row['total'] or row['cancel']:
-                self._settle(db, job_id, row['checkpoint'], retain_pending=True)
+                self._settle(db, job_id, row['checkpoint'], connection=r, retain_pending=True)
                 state = 'completed' if row['checkpoint'] == row['total'] else 'cancelled'
                 with db:
                     db.execute('UPDATE job SET state=? WHERE id=?', (state, job_id))
@@ -305,39 +306,39 @@ class Jobs:
             def cancelled():
                 return self._read(db, job_id)['cancel']
 
-            with ExitStack() as connection:
-                try:
-                    if missing:
-                        area = mc.loaded_area(*((x * 16, z * 16, x * 16, z * 16) for x, z in missing))
-                        area._load_chunks(remember=record, cancelled=cancelled)
-                    else:
-                        record(())
-                    r = connection.enter_context(closing(mc.rcon()))
-                    next_poll = 0
-                    poll_deadline = 0.0
-                    for index, command in enumerate(batch):
-                        line = command['text']
-                        now = monotonic()
-                        if index == next_poll or now >= poll_deadline or line.startswith('fill '):
-                            if cancelled():
-                                break
-                            next_poll = index + CANCEL_POLL_COMMANDS
-                            poll_deadline = now + CANCEL_POLL_SECONDS
-                        reply = r.command(line)
-                        if reply.startswith('Could not set the block') and line.startswith('setblock '):
-                            _, x, y, z, block, _ = line.split()
-                            verified = r.command(f'execute if block {x} {y} {z} {block}')
-                            if not verified.startswith('Test passed'):
-                                raise mc.RconError(f'{line}: {reply}')
-                        elif not reply.startswith(('Successfully filled ', 'No blocks were filled', 'Changed the block')):
-                            raise mc.RconError(f'{line}: {reply or "no RCON result"}')
-                        next_command += 1
-                    failed = False
-                finally:
-                    # Only carry a ready ticket if the next ordered batch starts
-                    # there. Cancellation, errors and recovery settle the whole lease.
-                    ready = chunks & keep if not failed and next_command == first + len(batch) else set()
-                    if failed:
-                        connection.close()
-                    self._settle(db, job_id, next_command, keep=ready, connection=None if failed else r,
-                                 retain_pending=failed)
+            try:
+                if missing:
+                    area = mc.loaded_area(*((x * 16, z * 16, x * 16, z * 16) for x, z in missing))
+                    area._load_chunks(remember=record, cancelled=cancelled)
+                else:
+                    record(())
+                if r is None:
+                    r = placement.enter_context(closing(mc.rcon()))
+                next_poll = 0
+                poll_deadline = 0.0
+                for index, command in enumerate(batch):
+                    line = command['text']
+                    now = monotonic()
+                    if index == next_poll or now >= poll_deadline or line.startswith('fill '):
+                        if cancelled():
+                            break
+                        next_poll = index + CANCEL_POLL_COMMANDS
+                        poll_deadline = now + CANCEL_POLL_SECONDS
+                    reply = r.command(line)
+                    if reply.startswith('Could not set the block') and line.startswith('setblock '):
+                        _, x, y, z, block, _ = line.split()
+                        verified = r.command(f'execute if block {x} {y} {z} {block}')
+                        if not verified.startswith('Test passed'):
+                            raise mc.RconError(f'{line}: {reply}')
+                    elif not reply.startswith(('Successfully filled ', 'No blocks were filled', 'Changed the block')):
+                        raise mc.RconError(f'{line}: {reply or "no RCON result"}')
+                    next_command += 1
+                failed = False
+            finally:
+                # Only carry a ready ticket if the next ordered batch starts
+                # there. Cancellation, errors and recovery settle the whole lease.
+                ready = chunks & keep if not failed and next_command == first + len(batch) else set()
+                if failed:
+                    placement.close()
+                self._settle(db, job_id, next_command, keep=ready, connection=None if failed else r,
+                             retain_pending=failed)
