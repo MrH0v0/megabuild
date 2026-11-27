@@ -53,3 +53,5 @@ python -m pytest -q
 ```
 
 `dsh_smoke.py` 启动 DSH Headless 和回环地址上可预测的测试模型端点，核对 MCP 填充、通过 DSH PowerShell 工具调用 NumPy 批量写入、从存档读回及 PNG 进入模型请求。此测试无需模型账户。真实视觉复测时，在测试区放置四块不同颜色的方形，再让 Desktop 模型用 MCP 在另一片空地填充、用 `view=top` 渲染四色样本，并按象限报告收到的图片颜色。提交给模型的提示只包含坐标，核对时以返回 PNG 的实际像素为准。俯视图使用近似色表，检查纹理或细节时用 `view=iso`。见 [实测记录](RESULTS.md)。
+
+城邦复刻的误差归因、隔离端口、透视与剖面参数、复现命令和两轮存档位置见 [工具链审查](TOOLCHAIN-AUDIT.md)。
