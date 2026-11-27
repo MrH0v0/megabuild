@@ -2,6 +2,7 @@ from pathlib import Path
 import sys
 import time
 
+import numpy as np
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'mcp_minecraft'))
@@ -132,3 +133,48 @@ def test_fill_split_preserves_coverage_and_chunk_boundaries():
         assert volume <= mc.MAX_FILL_BLOCKS
         count += volume
     assert count == 26 * 384 * 16
+
+
+@pytest.mark.parametrize('skip_air', (True, False))
+def test_array_plan_covers_each_input_voxel_once_across_partial_chunks(skip_air):
+    origin = (-17, 75, 15)
+    ids = np.random.default_rng(41).integers(3, size=(11, 3, 9), dtype=np.uint8)
+    for axis in (0, 1, 2):
+        ids = np.repeat(ids, 2, axis=axis)
+    palette = ['minecraft:air', 'minecraft:stone', 'minecraft:oak_leaves[persistent=true]']
+    observed = np.full(ids.shape, -1, dtype=np.int8)
+    boxes = jobs._array_boxes(*origin, ids, palette, {0} if skip_air else set())
+    for line, cx, cz in jobs._commands(boxes):
+        command, *coords, block, strict = line.split()
+        assert strict == 'strict'
+        first = tuple(map(int, coords[:3]))
+        last = tuple(map(int, coords[3:])) if command == 'fill' else first
+        assert first[0] >> 4 == last[0] >> 4 == cx and first[2] >> 4 == last[2] >> 4 == cz
+        region = tuple(slice(a - base, b - base + 1) for a, b, base in zip(first, last, origin))
+        assert all(0 <= span.start < span.stop <= size for span, size in zip(region, ids.shape))
+        assert (observed[region] == -1).all()
+        observed[region] = palette.index(block)
+    assert np.array_equal(observed, np.where((ids == 0) & skip_air, -1, ids.astype(np.int16)))
+
+
+def test_durable_array_uses_shared_palette_and_air_rules(fixture):
+    _, server, manager = fixture
+    tile = np.array([[[0]], [[1]]], dtype=np.uint8)
+    palette = ['air', 'oak_leaves']
+    marker = (16, 70, 0)
+    server.blocks[marker] = 'gold_block'
+    skipped = manager.start_array(*marker, tile, palette)
+    await_state(manager, skipped['job_id'], 'completed')
+    assert server.blocks == {marker: 'gold_block', (17, 70, 0): 'oak_leaves[persistent=true]'}
+    assert server.tickets == {(0, 0)}
+    written = manager.start_array(*marker, tile, palette, skip_air=False)
+    await_state(manager, written['job_id'], 'completed')
+    assert server.blocks[marker] == 'minecraft:air'
+
+
+def test_all_skipped_tile_finishes_without_rcon(fixture):
+    _, server, manager = fixture
+    started = manager.start_array(0, 70, 0, np.zeros((16, 2, 16), dtype=np.uint8), ['air'])
+    done = await_state(manager, started['job_id'], 'completed')
+    assert done['checkpoint'] == done['total_commands'] == 0
+    assert server.commands == []

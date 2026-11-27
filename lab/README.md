@@ -25,6 +25,21 @@ node lab/dsh_desktop.mjs
 
 单片最多 1,048,576 个体素，水平轴各不超过 128 方块。测试高频交错材质时应进一步缩小单片，保留每片返回的 JSON。发生超时或报错后，先读取该片现状再决定是否重试。工具调用超时可能发生在部分命令已经写入之后。渲染按区和高度分片，使用同一范围的多个旋转视图；整城尺寸的高密度渲染仍待测。
 
+为同一条命令加 `--durable` 可启用持久任务。CLI 先输出带 `job_id` 的 JSON，然后等待任务结束。强制中断后，在同一个实验实例里用 ID 查询和续跑。续跑从存盘的计划读取，原始输入可移走。
+
+```powershell
+& $labPython -X utf8 lab/batch.py path/to/tile.npy path/to/palette.json 0 100 0 --durable
+$jobId = '复制输出中的 job_id'
+& $labPython -X utf8 lab/batch.py --status $jobId
+& $labPython -X utf8 lab/batch.py --resume $jobId
+# 要取消时在另一个 PowerShell 窗口执行
+& $labPython -X utf8 lab/batch.py --cancel $jobId
+```
+
+两个入口都沿用 `--write-air` 语义。持久入口在区块内合并相邻同材质体素，并使用 `strict` 放置。围栏、墙和玻璃板的连接状态需写进调色板。同步入口继续自动处理连接。正常取消保留已写入的方块。强制中断后的续跑可重放最后未确认的一批。[持久任务语义](../docs/BUILD-JOBS.md)
+
+`& $labPython -X utf8 lab/batch_recovery_probe.py` 会用独立世界验证 1,048,576 格和 8 种材质。探针按 8×4×8 材质单元生成样本，在真实写入应答与检查点之间终止批量进程。它逐格核对中断后的世界和续跑后的世界，重启后再次核对票据。计时及原始应答保存在 `mcserver/maintainer-audit/batch-recovery-*/`。
+
 ## 存档
 
 先正常停服，再导出或导入来源世界的完整文件夹。

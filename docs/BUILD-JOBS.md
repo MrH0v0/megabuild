@@ -31,7 +31,7 @@ Use absolute Overworld coordinates. A plan supports block IDs and block states. 
 - Each batch records its new chunk tickets before requesting them. A successful checkpoint follows a block flush and a confirmed, persisted ticket cleanup. Tickets that predate the batch are preserved. A crash can leave temporary tickets until an explicit resume or cancel.
 - Job state lives in `.mcb-jobs/jobs.sqlite3` in the configured server directory. Recovery binds the plan to its original world directory and identity. Work cooperates with MCB’s world lock. Avoid gameplay and direct RCON edits to job regions, ticket state and save settings while a job is active or awaiting recovery. Complete ticket recovery before copying a world for handoff.
 
-Existing synchronous calls such as `fill` and `mc.place_array` remain available. To use the long-task workflow, submit placement operations through the job tools.
+Existing synchronous calls such as `fill` and `mc.place_array` remain available. Submit placement operations through the job tools, or use the [NumPy batch CLI](../lab/README.md#启停和接管) with `--durable`.
 
 ## Live acceptance
 

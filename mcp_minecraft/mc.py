@@ -1259,6 +1259,19 @@ def _array_commands(x0, y0, z0, ids, palette, skipped, families, connections):
                 start = stop
 
 
+def _array_inputs(ids, palette, skip_air, skip_indices=()):
+    ids = np.asarray(ids)
+    if ids.ndim != 3 or not ids.size or ids.dtype.kind not in 'biu':
+        raise ValueError('Expected a nonempty 3D array of integer palette indexes')
+    pal = [normalize_block(p if ':' in p.split('[')[0] else 'minecraft:' + p) for p in palette]
+    if int(ids.min()) < 0 or int(ids.max()) >= len(pal):
+        raise ValueError('Block array indexes fall outside the palette')
+    skipped = set(skip_indices)
+    if skip_air:
+        skipped.update(i for i, p in enumerate(pal) if split_state(p)[0] == 'air')
+    return ids, pal, skipped
+
+
 def place_array(x0, y0, z0, ids, palette, skip_air=True, fix=True, *, skip_indices=()):
     """Put a numpy block array ids[x, y, z] (indices into palette) on the LIVE server, lowest corner x0,y0,z0.
 
@@ -1270,15 +1283,7 @@ def place_array(x0, y0, z0, ids, palette, skip_air=True, fix=True, *, skip_indic
     skip_indices leaves selected palette entries untouched, even when writing air.
     """
     t0 = time.monotonic()
-    ids = np.asarray(ids)
-    if ids.ndim != 3 or not ids.size or ids.dtype.kind not in 'biu':
-        raise ValueError('Expected a nonempty 3D array of integer palette indexes')
-    pal = [normalize_block(p if ':' in p.split('[')[0] else 'minecraft:' + p) for p in palette]
-    if int(ids.min()) < 0 or int(ids.max()) >= len(pal):
-        raise ValueError('Block array indexes fall outside the palette')
-    skipped = set(skip_indices)
-    if skip_air:
-        skipped.update(i for i, p in enumerate(pal) if split_state(p)[0] == 'air')
+    ids, pal, skipped = _array_inputs(ids, palette, skip_air, skip_indices)
     sx, _, sz = ids.shape
     connections = []
     families = [fix and family(block) is not None for block in pal]
