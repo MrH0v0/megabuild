@@ -642,7 +642,15 @@ def player_info(name=None, look=True):
     names = players()
     if not names:
         return {'online': []}
-    name = name or names[0]
+    if name is None:
+        name = names[0]
+    else:
+        if not isinstance(name, str):
+            raise ValueError('Player name must be a string')
+        player = next((online for online in names if online.casefold() == name.casefold()), None)
+        if player is None:
+            raise ValueError(f'Player {name!r} is not online')
+        name = player
     pos = entity_floats(name, 'Pos')
     rot = entity_floats(name, 'Rotation')
     dim = cmd(f'data get entity {name} Dimension')
@@ -655,7 +663,7 @@ def player_info(name=None, look=True):
     if look and len(pos) == 3 and len(rot) == 2:
         cmd('save-all flush')
         time.sleep(0.4)
-        hit = raycast(WorldReader(), pos[0], pos[1] + 1.62, pos[2], rot[0], rot[1])
+        hit = raycast(WorldReader(dimension=info['dimension']), pos[0], pos[1] + 1.62, pos[2], rot[0], rot[1])
         info['looking_at'] = hit
     return info
 
@@ -698,12 +706,34 @@ def _entry_name(e):
 _UNIFORM_SECTION = np.broadcast_to(np.int32(0), (16, 16, 16))
 
 
+def dimension_region(world, dimension):
+    if not isinstance(dimension, str):
+        raise ValueError('Dimension must be a resource location such as minecraft:overworld')
+    if ':' in dimension:
+        namespace, location = dimension.split(':', 1)
+    elif '/' in dimension:
+        namespace, location = dimension.split('/', 1)  # older Python API form
+    else:
+        namespace, location = 'minecraft', dimension
+    segments = location.split('/')
+    if any(s in ('.', '..') or not re.fullmatch(r'[a-z0-9_.-]+', s) for s in (namespace, *segments)):
+        raise ValueError('Invalid dimension resource location')
+    key = f'{namespace}:{location}'
+    region = os.path.join(world, 'dimensions', namespace, *segments, 'region')
+    legacy = {'minecraft:overworld': '', 'minecraft:the_nether': 'DIM-1', 'minecraft:the_end': 'DIM1'}
+    if key in legacy and not os.path.isdir(region):
+        old_region = os.path.join(world, legacy[key], 'region')
+        if os.path.isdir(old_region):
+            region = old_region
+    return key, region
+
+
 class WorldReader:
     """Reads blocks straight from the server's region files (call save-all flush first)."""
 
-    def __init__(self, wdir=None, dimension='minecraft/overworld', *, strict=True):
+    def __init__(self, wdir=None, dimension='minecraft:overworld', *, strict=True):
         self.wdir = wdir or world_dir()
-        self.rdir = os.path.join(self.wdir, 'dimensions', *dimension.split('/'), 'region')
+        self.dimension, self.rdir = dimension_region(self.wdir, dimension)
         self.chunks = {}
         self.strict = strict
 
@@ -843,16 +873,16 @@ class WorldReader:
         return heights, blocks, list(palette_index)
 
 
-def describe_box(x1, y1, z1, x2, y2, z2, mode='summary', limit=400):
+def describe_box(x1, y1, z1, x2, y2, z2, mode='summary', limit=400, *, dimension='minecraft:overworld'):
     if mode not in ('summary', 'list', 'layers'):
         raise ValueError('mode must be summary | list | layers')
     if mode == 'list' and not 0 <= limit <= 10_000:
         raise ValueError('list limit must be between 0 and 10000')
+    reader = WorldReader(dimension=dimension)
     if is_running():
         cmd('save-all flush')
         time.sleep(0.4)
     x1, x2 = sorted((x1, x2)); y1, y2 = sorted((y1, y2)); z1, z2 = sorted((z1, z2))
-    reader = WorldReader()
     if mode == 'summary':
         return reader.summary(x1, y1, z1, x2, y2, z2)
     a, pal = reader.box(x1, y1, z1, x2, y2, z2)
@@ -894,13 +924,15 @@ RENDER_VIEWS = ('iso', 'top', *ORTHO_VIEWS, 'perspective')
 INVISIBLE = frozenset(('air', 'cave_air', 'void_air', 'barrier', 'light', 'structure_void'))
 
 
-def render(x1, y1, z1, x2, y2, z2, view='iso', rotation=0, max_px=1400, style='textured', *, camera=None):
+def render(x1, y1, z1, x2, y2, z2, view='iso', rotation=0, max_px=1400, style='textured', *,
+           camera=None, dimension='minecraft:overworld'):
     """Render a box and save its PNG, preserving the historical two-item return."""
-    png, path, _ = render_view(x1, y1, z1, x2, y2, z2, view, rotation, max_px, style, camera=camera)
+    png, path, _ = render_view(x1, y1, z1, x2, y2, z2, view, rotation, max_px, style, camera=camera, dimension=dimension)
     return png, path
 
 
-def render_view(x1, y1, z1, x2, y2, z2, view='iso', rotation=0, max_px=1400, style='textured', *, camera=None):
+def render_view(x1, y1, z1, x2, y2, z2, view='iso', rotation=0, max_px=1400, style='textured', *,
+                camera=None, dimension='minecraft:overworld'):
     if view not in RENDER_VIEWS:
         raise ValueError(f'view must be one of {", ".join(RENDER_VIEWS)}')
     if style not in ('textured', 'flat'):
@@ -929,11 +961,11 @@ def render_view(x1, y1, z1, x2, y2, z2, view='iso', rotation=0, max_px=1400, sty
     if view == 'top' and width * depth > 12_000_000:
         raise ValueError('top canvas too large; split the bounds')
 
+    reader = WorldReader(dimension=dimension)
     if is_running():
         cmd('save-all flush')
         time.sleep(0.4)
     from PIL import Image
-    reader = WorldReader()
     if view == 'top':
         ys, ids, pal = reader.column_tops(x1, y1, z1, x2, y2, z2)
     else:
@@ -1012,7 +1044,7 @@ def render_view(x1, y1, z1, x2, y2, z2, view='iso', rotation=0, max_px=1400, sty
                                      suffix='.png', delete=False) as saved:
         saved.write(raw)
     info = {'view': view, 'style': style, 'requested_style': requested_style,
-            'bounds': [x1, y1, z1, x2, y2, z2], 'pixels': list(im.size)}
+            'bounds': [x1, y1, z1, x2, y2, z2], 'pixels': list(im.size), 'dimension': reader.dimension}
     if camera:
         info['camera'] = camera
     elif axes:
