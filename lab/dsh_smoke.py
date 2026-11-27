@@ -1,6 +1,7 @@
 """Verify DSH's real MCP bridge with a deterministic local chat-completions server."""
 import base64
 from collections import Counter
+from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
@@ -16,7 +17,7 @@ from PIL import Image
 import lab
 from smoke import has_geometry
 
-NAMESPACE = 'mcp__minecraft__'
+NAMESPACE = 'mcp__minecraft_audit__' if lab.INSTANCE == 'audit' else 'mcp__minecraft__'
 PROBE = 'LAB_DSH_PROBE_2031'
 FILL = {'x1': 2, 'x2': 5, 'y1': 2031, 'y2': 2031, 'z1': 2, 'z2': 5, 'block': 'diamond_block'}
 RENDER = dict(FILL, x1=0, x2=7, y1=2029, z1=0, z2=7)
@@ -48,7 +49,7 @@ def check_image(messages):
                 pic.load()
                 assert pic.format == 'PNG'
                 assert has_geometry(pic)
-                return {'size': pic.size, 'bytes': len(data)}
+                return {'size': pic.size, 'bytes': len(data), 'sha256': sha256(data).hexdigest()}
     raise AssertionError('DSH model request did not include a decoded MCP PNG')
 
 
@@ -59,6 +60,12 @@ def run():
     lab.STATE.mkdir(parents=True, exist_ok=True)
     np.save(lab.STATE / 'dsh-smoke-tile.npy', TILE)
     lab.json_file(lab.STATE / 'dsh-smoke-palette.json', PALETTE)
+    bounds = RENDER
+    if lab.INSTANCE == 'audit':
+        bounds = dict(RENDER, view='perspective', max_px=640,
+                      camera={'position': [3.5, 2035, 11], 'target': [3.5, 2030, 3.5]})
+    render_dir = lab.SERVER / 'renders'
+    render_paths_before = set(render_dir.glob('*.png'))
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -94,11 +101,15 @@ def run():
             count = calls['model']
             calls['model'] += 1
             if count == 3:
-                observed['image_on_model_wire'] = check_image(messages)
+                image = check_image(messages)
+                paths = set(render_dir.glob('*.png')) - render_paths_before
+                source = next((p for p in paths if sha256(p.read_bytes()).hexdigest() == image['sha256']), None)
+                assert source is not None, 'DSH image bytes differ from the saved MCP render'
+                observed['image_on_model_wire'] = dict(image, source_png=source.name)
                 return {'content': 'Verified MCP tools, batch shell, and render attachment.'}, 'stop'
             assert count in (0, 1, 2), f'Unexpected additional tool round {count}'
             target, arguments = [(NAMESPACE + 'fill', FILL), ('pwsh', batch_args()),
-                                 (NAMESPACE + 'render', RENDER)][count]
+                                 (NAMESPACE + 'render', bounds)][count]
             tool_messages = [str(m.get('content')) for m in messages if m['role'] == 'tool']
             assert target in names, f'DSH does not expose {target}'
             if count == 1:
@@ -120,15 +131,11 @@ def run():
         dsh = lab.INSTALL / 'dsh/node_modules/@deepseek-ai/dsh/lib/bin.js'
         overlay = lab.STATE / 'dsh-minecraft.yml'
         test_overlay = lab.STATE / 'dsh-smoke.yml'
-        lab.json_file(overlay, [{'insert': [{
-            'id': 'mcp-minecraft',
-            'name': '@deepseek-ai/dsh-mcp-client',
-            'config': {'serverName': 'minecraft', 'transport': 'stdio', 'cwd': str(lab.ROOT),
-                       'command': sys.executable, 'args': ['-X', 'utf8', '-u', lab.__file__, 'mcp'],
-                       'env': {'MC_LAB_INSTANCE': lab.INSTANCE},
-                       'startupTimeoutMs': 30_000, 'toolCallTimeoutMs': 240_000,
-                       'failOnStartupError': True},
-        }]}])
+        lab.json_file(overlay, [])
+        install_overlay = ['node', str(lab.ROOT / 'lab/dsh_desktop.mjs')]
+        if lab.INSTANCE == 'audit':
+            install_overlay.append('--audit')
+        subprocess.run([*install_overlay, str(overlay)], check=True, capture_output=True, timeout=15)
         lab.json_file(test_overlay, [
             {'id': 'agent-default-model', 'config': {'provider': 'lab-fixture', 'model': 'lab-vision'}},
             {'id': 'session-title-llm', 'disabled': True},
