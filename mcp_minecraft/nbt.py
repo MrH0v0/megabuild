@@ -188,7 +188,8 @@ def region_slots(region_path):
     return [(i & 31, i >> 5) for i, (entry,) in enumerate(struct.iter_unpack('>I', header)) if entry]
 
 
-def read_chunk(region_path, cx, cz):
+def chunk_payload(region_path, cx, cz):
+    """Read the stored compression byte and compressed chunk payload."""
     i = (cx & 31) + (cz & 31) * 32
     with open(region_path, 'rb') as f:
         f.seek(i * 4)
@@ -209,6 +210,13 @@ def read_chunk(region_path, cx, cz):
         raw = f.read(length - 1)
         if len(raw) != length - 1:
             raise ValueError('truncated chunk payload')
+    return bytes((comp,)) + raw
+
+
+def decode_chunk(payload):
+    if payload is None:
+        return None
+    comp, raw = payload[0], payload[1:]
     if comp == 2:
         raw = zlib.decompress(raw)
     elif comp == 1:
@@ -218,6 +226,10 @@ def read_chunk(region_path, cx, cz):
     else:
         raise ValueError(f'compression {comp}')
     return loads(raw)[1]
+
+
+def read_chunk(region_path, cx, cz):
+    return decode_chunk(chunk_payload(region_path, cx, cz))
 
 
 def write_region(path, chunks, timestamp=0):

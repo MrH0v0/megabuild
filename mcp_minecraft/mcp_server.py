@@ -309,7 +309,7 @@ def t_get1(x, y, z, dimension='minecraft:overworld'):
       'Camera position is the eye, not the feet. Only geometry within the input bounds is visible. '
       'Iso and cardinal views can use installed game textures. Top and perspective use palette colors. '
       'Rotation applies to iso. '
-      'Returns a PNG, its saved path, and coordinate and image metadata.',
+      'Returns a PNG, its saved path, and metadata including the captured world revision.',
       dict(BOX, view={'type': 'string', 'enum': list(mc.RENDER_VIEWS)}, rotation=INT,
            style={'type': 'string', 'enum': ['textured', 'flat']},
            max_px={'type': 'integer', 'minimum': 1, 'maximum': 2048}, camera=CAMERA, dimension=DIMENSION), BOXREQ)
