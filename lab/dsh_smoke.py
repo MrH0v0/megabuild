@@ -56,6 +56,7 @@ def run():
     calls = Counter()
     observed = {}
     errors = []
+    lab.STATE.mkdir(parents=True, exist_ok=True)
     np.save(lab.STATE / 'dsh-smoke-tile.npy', TILE)
     lab.json_file(lab.STATE / 'dsh-smoke-palette.json', PALETTE)
 
@@ -116,7 +117,7 @@ def run():
     with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as endpoint:
         thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
         thread.start()
-        dsh = lab.STATE / 'dsh/node_modules/@deepseek-ai/dsh/lib/bin.js'
+        dsh = lab.INSTALL / 'dsh/node_modules/@deepseek-ai/dsh/lib/bin.js'
         overlay = lab.STATE / 'dsh-minecraft.yml'
         test_overlay = lab.STATE / 'dsh-smoke.yml'
         lab.json_file(overlay, [{'insert': [{
@@ -124,6 +125,7 @@ def run():
             'name': '@deepseek-ai/dsh-mcp-client',
             'config': {'serverName': 'minecraft', 'transport': 'stdio', 'cwd': str(lab.ROOT),
                        'command': sys.executable, 'args': ['-X', 'utf8', '-u', lab.__file__, 'mcp'],
+                       'env': {'MC_LAB_INSTANCE': lab.INSTANCE},
                        'startupTimeoutMs': 30_000, 'toolCallTimeoutMs': 240_000,
                        'failOnStartupError': True},
         }]}])
