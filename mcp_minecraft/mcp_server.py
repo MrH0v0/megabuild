@@ -43,6 +43,8 @@ def tool(name, description, props=None, required=()):
 
 
 INT = {'type': 'integer'}
+DIMENSION = {'type': 'string', 'default': 'minecraft:overworld',
+             'description': 'Minecraft dimension, e.g. minecraft:the_nether'}
 BOX = {k: INT for k in ('x1', 'y1', 'z1', 'x2', 'y2', 'z2')}
 BOXREQ = ('x1', 'y1', 'z1', 'x2', 'y2', 'z2')
 VECTOR3 = {'type': 'array', 'items': {'type': 'number'}, 'minItems': 3, 'maxItems': 3}
@@ -267,22 +269,24 @@ def t_clone(x1, y1, z1, x2, y2, z2, dx, dy, dz, mode='replace'):
 @tool('get_blocks', 'Read blocks in a box from the world files (server is saved first). '
       'mode: summary (block counts + bounds, default) | layers (ASCII map per Y level) | '
       'list (coords of non-air blocks; choose limit up to 10000).',
-      dict(BOX, mode={'type': 'string'}, limit=INT), BOXREQ)
-def t_get(x1, y1, z1, x2, y2, z2, mode='summary', limit=400):
+      dict(BOX, mode={'type': 'string'}, limit=INT, dimension=DIMENSION), BOXREQ)
+def t_get(x1, y1, z1, x2, y2, z2, mode='summary', limit=400, dimension='minecraft:overworld'):
     vol = (abs(x2 - x1) + 1) * (abs(y2 - y1) + 1) * (abs(z2 - z1) + 1)
     if mode == 'layers' and vol > 40000:
         raise ToolError('layers mode is limited to ~40k blocks; use a smaller box or summary mode')
     if vol > 8_000_000:
         raise ToolError('box too large (max 8M blocks); split the bounds')
-    return text(mc.describe_box(x1, y1, z1, x2, y2, z2, mode, limit))
+    return text(mc.describe_box(x1, y1, z1, x2, y2, z2, mode, limit, dimension=dimension))
 
 
-@tool('get_block', 'Block (with states) at one position.', {'x': INT, 'y': INT, 'z': INT}, ('x', 'y', 'z'))
-def t_get1(x, y, z):
+@tool('get_block', 'Block (with states) at one position.',
+      {'x': INT, 'y': INT, 'z': INT, 'dimension': DIMENSION}, ('x', 'y', 'z'))
+def t_get1(x, y, z, dimension='minecraft:overworld'):
+    reader = mc.WorldReader(dimension=dimension)
     if mc.is_running():
         mc.cmd('save-all flush')
         time.sleep(0.3)
-    return text(mc.WorldReader().block(x, y, z) or 'not generated')
+    return text(reader.block(x, y, z) or 'not generated')
 
 
 @tool('render', 'Render a picture of a box from the world files so you can SEE the build. '
@@ -294,10 +298,12 @@ def t_get1(x, y, z):
       'Returns a PNG, its saved path, and coordinate and image metadata.',
       dict(BOX, view={'type': 'string', 'enum': list(mc.RENDER_VIEWS)}, rotation=INT,
            style={'type': 'string', 'enum': ['textured', 'flat']},
-           max_px={'type': 'integer', 'minimum': 1, 'maximum': 2048}, camera=CAMERA), BOXREQ)
-def t_render(x1, y1, z1, x2, y2, z2, view='iso', rotation=0, style='textured', max_px=1400, camera=None):
+           max_px={'type': 'integer', 'minimum': 1, 'maximum': 2048}, camera=CAMERA, dimension=DIMENSION), BOXREQ)
+def t_render(x1, y1, z1, x2, y2, z2, view='iso', rotation=0, style='textured', max_px=1400, camera=None,
+             dimension='minecraft:overworld'):
     try:
-        png, path, info = mc.render_view(x1, y1, z1, x2, y2, z2, view, rotation, max_px, style, camera=camera)
+        png, path, info = mc.render_view(x1, y1, z1, x2, y2, z2, view, rotation, max_px, style,
+                                         camera=camera, dimension=dimension)
     except ValueError as exc:
         raise ToolError(str(exc)) from exc
     return [{'type': 'image', 'data': base64.b64encode(png).decode(), 'mimeType': 'image/png'},
