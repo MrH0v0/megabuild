@@ -6,8 +6,9 @@ Everything is auto-detected; override with environment variables:
   JAVA           path to java / java.exe        (default: launcher's bundled runtime)
   MC_SERVER_DIR  where the server lives         (default: <repo>/mcserver)
 """
-import glob, io, json, math, os, platform, re, secrets, shutil, socket, struct, subprocess, sys, tempfile, time, zipfile
+import glob, io, json, math, os, platform, re, secrets, shutil, socket, struct, subprocess, sys, tempfile, time, uuid, zipfile
 from collections import Counter
+from pathlib import Path
 
 import numpy as np
 
@@ -15,6 +16,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 import nbt  # noqa: E402
+import worldfiles  # noqa: E402
 from blockcolors import color  # noqa: E402
 from worldview import ORTHO_VIEWS  # noqa: E402
 
@@ -426,46 +428,72 @@ def bundled_maps():
 
 def import_world(name):
     """Copy a world into the server: a folder in .minecraft/saves, or a bundled map from maps/<name>.zip."""
-    src = os.path.join(SAVES, name)
-    zpath = os.path.join(MAPS_DIR, name + '.zip')
-    if not os.path.isdir(src) and not os.path.exists(zpath):
-        raise FileNotFoundError(f'no world "{name}" in {SAVES} or {MAPS_DIR}')
-    if is_running():
-        raise RuntimeError('stop the server first')
-    ensure_server_dir()
-    dst = world_dir()
-    if os.path.exists(dst):
-        bdir = os.path.join(SERVER_DIR, 'backups')
-        os.makedirs(bdir, exist_ok=True)
-        shutil.move(dst, os.path.join(bdir, 'world-' + time.strftime('%Y%m%d-%H%M%S')))
-    if os.path.isdir(src):
-        shutil.copytree(src, dst, ignore=shutil.ignore_patterns('session.lock'))
-    else:
-        tmp = dst + '.unzip'
-        shutil.rmtree(tmp, ignore_errors=True)
-        with zipfile.ZipFile(zpath) as z:
-            for m in z.namelist():  # refuse paths escaping the folder
-                if m.startswith('/') or '..' in m.replace('\\', '/').split('/'):
-                    raise ValueError(f'unsafe path in zip: {m}')
-            z.extractall(tmp)
-        lvl = glob.glob(os.path.join(tmp, '**', 'level.dat'), recursive=True)
-        if not lvl:
-            raise ValueError('zip has no level.dat')
-        shutil.move(os.path.dirname(sorted(lvl, key=len)[0]), dst)
-        shutil.rmtree(tmp, ignore_errors=True)
-    return dst
+    with worldfiles.instance_lock(SERVER_DIR):
+        if is_running():
+            raise ValueError('Stop the server before importing a world')
+        return _import_world(name)
+
+
+def _checked_level(world):
+    file = world / 'level.dat'
+    if not file.is_file():
+        raise ValueError(f'World has no level.dat: {world}')
+    name, level = nbt.load_file(file)
+    if not isinstance(level.get('Data'), nbt.Compound):
+        raise ValueError(f'Invalid world metadata: {file}')
+    return name, level
+
+
+def _import_world(name):
+    name = worldfiles.leaf_name(name, 'World name')
+    src, archive = Path(SAVES, name), Path(MAPS_DIR, name + '.zip')
+    if not src.is_dir() and not archive.is_file():
+        raise FileNotFoundError(f'No world named {name!r} in saves or bundled maps')
+    dst = Path(world_dir())
+    src_path, dst_path = src.resolve(), dst.resolve()
+    if src_path == dst_path or src_path in dst_path.parents or dst_path in src_path.parents:
+        raise ValueError('Source and destination must be separate world folders')
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='.mcb-import-', dir=dst.parent) as staging:
+        stage = Path(staging) / 'world'
+        if src.is_dir():
+            worldfiles.copy_world(src, stage)
+        else:
+            with zipfile.ZipFile(archive) as bundle:
+                for item in bundle.namelist():
+                    parts = item.replace('\\', '/').split('/')
+                    if not parts[0] or '..' in parts or any(':' in part for part in parts):
+                        raise ValueError(f'Invalid path in bundled map: {item}')
+                bundle.extractall(stage)
+            levels = sorted(stage.rglob('level.dat'), key=lambda p: (len(p.parts), p.as_posix()))
+            if not levels:
+                raise ValueError('Bundled map has no level.dat')
+            stage = levels[0].parent
+        _checked_level(stage)
+        backup = None
+        if dst.exists():
+            bdir = Path(SERVER_DIR, 'backups')
+            bdir.mkdir(exist_ok=True)
+            backup = bdir / f'world-{time.strftime("%Y%m%d-%H%M%S")}-{uuid.uuid4().hex[:8]}'
+        worldfiles.publish_world(stage, dst, backup)
+    return str(dst)
 
 
 def start(world=None, wait=180):
+    with worldfiles.instance_lock(SERVER_DIR):
+        return _start(world, wait)
+
+
+def _start(world, wait):
     if is_running():
         return 'already running'
     java = find_java()
     cp = classpath()
     ensure_server_dir()
     if world:
-        import_world(world)
+        _import_world(world)
     elif not os.path.exists(world_dir()) and bundled_maps():
-        import_world(bundled_maps()[0])
+        _import_world(bundled_maps()[0])
     kw = {}
     if OS == 'windows':
         kw['creationflags'] = 0x08000000 | 0x00000200  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
@@ -485,6 +513,11 @@ def start(world=None, wait=180):
 
 
 def stop(wait=60):
+    with worldfiles.instance_lock(SERVER_DIR):
+        return _stop(wait)
+
+
+def _stop(wait):
     if not is_running():
         return 'not running'
     try:
@@ -501,30 +534,42 @@ def stop(wait=60):
 
 
 def export_world(save_name, overwrite=False):
-    if is_running():
-        cmd('save-all flush')
-        time.sleep(1)
-    src = world_dir()
-    if not os.path.isdir(src):
-        raise FileNotFoundError('server has no world yet')
-    dst = os.path.join(SAVES, save_name)
-    if os.path.exists(dst):
-        if overwrite and os.path.exists(os.path.join(dst, EXPORT_MARKER)):
-            shutil.rmtree(dst)
-        else:
-            k = 2
-            while os.path.exists(f'{dst} ({k})'):
-                k += 1
-            dst = f'{dst} ({k})'
-    shutil.copytree(src, dst, ignore=shutil.ignore_patterns('session.lock'))
-    open(os.path.join(dst, EXPORT_MARKER), 'w').write('exported by mcp_minecraft\n')
-    try:
-        name, d = nbt.load_file(os.path.join(dst, 'level.dat'))
-        d['Data']['LevelName'] = nbt.String(os.path.basename(dst))
-        nbt.save_file(os.path.join(dst, 'level.dat'), d, name)
-    except Exception:
-        pass
-    return dst
+    name = worldfiles.leaf_name(save_name, 'Export name')
+    with worldfiles.instance_lock(SERVER_DIR):
+        if is_running():
+            raise ValueError('Stop the server before exporting a consistent world copy')
+        src, dst = Path(world_dir()), Path(SAVES, name)
+        if not src.is_dir():
+            raise FileNotFoundError('Server has no world yet')
+        src_path, dst_path = src.resolve(), dst.resolve()
+        if src_path == dst_path or src_path in dst_path.parents or dst_path in src_path.parents:
+            raise ValueError('Source and destination must be separate world folders')
+        marker = dst / EXPORT_MARKER
+        replace_export = overwrite and not worldfiles.is_link(dst) and not worldfiles.is_link(marker) and marker.is_file()
+        if os.path.lexists(dst) and not replace_export:
+            suffix = 2
+            while os.path.lexists(dst.with_name(f'{name} ({suffix})')):
+                suffix += 1
+            dst = dst.with_name(f'{name} ({suffix})')
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='.mcb-export-', dir=dst.parent) as staging:
+            stage = Path(staging) / 'world'
+            worldfiles.copy_world(src, stage)
+            root_name, level = _checked_level(stage)
+            level['Data']['LevelName'] = nbt.String(dst.name)
+            nbt.save_file(stage / 'level.dat', level, root_name)
+            (stage / EXPORT_MARKER).write_text('exported by mcp_minecraft\n', encoding='utf-8')
+            backup = None
+            if replace_export:
+                backups = dst.parent / '.mcb-export-backups'
+                if worldfiles.is_link(backups):
+                    raise ValueError('Export backup directory is a link')
+                backups.mkdir(exist_ok=True)
+                backup = backups / uuid.uuid4().hex
+            worldfiles.publish_world(stage, dst, backup)
+            if backup is not None:
+                shutil.rmtree(backup, ignore_errors=True)
+        return str(dst)
 
 
 # ====================================================================== players

@@ -211,7 +211,7 @@ mcserver/        created on first start: world, logs, backups, RCON password (gi
 - The RCON password is random per install and stays in `mcserver/server.properties`.
 - First start writes `mcserver/eula.txt` = agreeing to the [Minecraft EULA](https://aka.ms/MinecraftEULA)
   (the same one you accepted for the game) — the server won't start without it.
-- `world_import` backs up the previous server world; `world_export` never overwrites your own saves.
+- Stop the server before importing or exporting a world. An import validates the new copy before backing up the previous world. Export never overwrites your own saves.
 - Realms can't be controlled directly (no RCON) — build locally, then upload.
 
 ## License

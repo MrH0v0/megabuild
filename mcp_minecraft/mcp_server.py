@@ -319,7 +319,11 @@ def t_say(message):
 @tool('world_list', 'List singleplayer worlds in .minecraft/saves and maps bundled with this repo (maps/*.zip).')
 def t_worlds():
     out = [f'[bundled map] {m}' for m in mc.bundled_maps()]
-    for n in sorted(os.listdir(mc.SAVES)):
+    try:
+        names = os.listdir(mc.SAVES)
+    except FileNotFoundError:
+        names = []
+    for n in sorted(names):
         p = os.path.join(mc.SAVES, n, 'level.dat')
         if os.path.exists(p):
             try:
@@ -338,7 +342,7 @@ def t_import(save_name):
     return text('imported to ' + mc.import_world(save_name))
 
 
-@tool('world_export', 'Copy the server world into .minecraft/saves so it can be opened in singleplayer and '
+@tool('world_export', 'Copy the stopped server world into .minecraft/saves so it can be opened in singleplayer and '
       'uploaded to Realms (Realms -> Configure -> Replace world). Never overwrites the user\'s own worlds: '
       'overwrite=true only replaces a folder previously exported by this tool; otherwise a "(2)" copy is made.',
       {'save_name': {'type': 'string'}, 'overwrite': {'type': 'boolean'}}, ('save_name',))
