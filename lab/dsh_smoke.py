@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import threading
 
 import numpy as np
@@ -22,14 +23,16 @@ RENDER = dict(FILL, x1=0, x2=7, y1=2029, z1=0, z2=7)
 del RENDER['block']
 PALETTE = ['air', 'quartz_block', 'amethyst_block']
 TILE = np.array([[[1, 2]], [[2, 1]]], dtype=np.uint8)
-BATCH = {
-    'description': 'Write the disposable Minecraft probe tile',
-    'command': (
-        "& './.venv/Scripts/python.exe' -X utf8 'lab/batch.py' "
-        "'mcserver/lab/dsh-smoke-tile.npy' 'mcserver/lab/dsh-smoke-palette.json' 2 2029 2; "
-        "exit $LASTEXITCODE"
-    ),
-}
+
+
+def batch_args():
+    paths = [sys.executable, lab.ROOT / 'lab/batch.py',
+             lab.STATE / 'dsh-smoke-tile.npy', lab.STATE / 'dsh-smoke-palette.json']
+    python, script, tile, palette = ("'" + str(path).replace("'", "''") + "'" for path in paths)
+    return {
+        'description': 'Write the disposable Minecraft probe tile',
+        'command': f'& {python} -X utf8 {script} {tile} {palette} 2 2029 2; exit $LASTEXITCODE',
+    }
 
 
 def check_image(messages):
@@ -63,7 +66,11 @@ def run():
         def do_POST(self):
             try:
                 req = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
-                delta, finish = self.reply(req)
+                try:
+                    delta, finish = self.reply(req)
+                except AssertionError as exc:
+                    errors.append(str(exc))
+                    delta, finish = {'content': 'Local test fixture assertion failed.'}, 'stop'
                 common = {'id': 'chatcmpl-lab', 'created': 0, 'model': req['model']}
                 self.send_response(200)
                 self.send_header('Content-Type', 'text/event-stream')
@@ -89,7 +96,7 @@ def run():
                 observed['image_on_model_wire'] = check_image(messages)
                 return {'content': 'Verified MCP tools, batch shell, and render attachment.'}, 'stop'
             assert count in (0, 1, 2), f'Unexpected additional tool round {count}'
-            target, arguments = [(NAMESPACE + 'fill', FILL), ('pwsh', BATCH),
+            target, arguments = [(NAMESPACE + 'fill', FILL), ('pwsh', batch_args()),
                                  (NAMESPACE + 'render', RENDER)][count]
             tool_messages = [str(m.get('content')) for m in messages if m['role'] == 'tool']
             assert target in names, f'DSH does not expose {target}'
@@ -130,12 +137,16 @@ def run():
             }}},
         ])
         try:
-            env = dict(os.environ, DSH_HOME=str(lab.STATE / 'dsh-smoke-home'), LAB_DSH_FIXTURE_KEY='local')
-            command = ['node', str(dsh), '--profile', 'headless', '--patch', str(overlay),
-                       '--patch', str(test_overlay), '--', '--approval-policy', 'never',
-                       f'{PROBE}: run the fill, batch and render checks in the disposable Minecraft world']
-            result = subprocess.run(command, cwd=lab.ROOT, env=env, encoding='utf-8',
-                                    errors='replace', capture_output=True, timeout=120)
+            # Restrict the shell to the runtime folder and put its Windows ACL temp
+            # workspace alongside it, where it cannot inherit the shell's workspace grant.
+            with TemporaryDirectory(prefix='mcb-dsh-smoke-', dir=lab.STATE.parent) as sandbox_temp:
+                env = dict(os.environ, DSH_HOME=str(lab.STATE / 'dsh-smoke-home'),
+                           LAB_DSH_FIXTURE_KEY='local', TEMP=sandbox_temp, TMP=sandbox_temp)
+                command = ['node', str(dsh), '--profile', 'headless', '--patch', str(overlay),
+                           '--patch', str(test_overlay), '--', '--approval-policy', 'never',
+                           f'{PROBE}: run the fill, batch and render checks in the disposable Minecraft world']
+                result = subprocess.run(command, cwd=lab.STATE, env=env, encoding='utf-8',
+                                        errors='replace', capture_output=True, timeout=120)
         finally:
             endpoint.shutdown()
             thread.join()
