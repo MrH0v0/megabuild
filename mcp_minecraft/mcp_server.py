@@ -3,13 +3,17 @@
 Controls a local Minecraft 26.3 dedicated server through RCON and reads the world files directly.
 Run by an MCP client (Claude Code): python mcp_server.py
 """
-import base64, json, sys, time, traceback, os
+import base64, json, re, sys, time, traceback, os
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mc  # noqa: E402
 
 PROTOCOL = '2025-06-18'
 TOOLS = {}
+
+
+class ToolError(Exception):
+    """A tool ran but Minecraft rejected part or all of the operation."""
 
 
 def tool(name, description, props=None, required=()):
@@ -143,17 +147,16 @@ def t_fill(x1, y1, z1, x2, y2, z2, block, mode='replace', replace_only=None):
     total = 0
     errors = []
     for c, o in res:
-        import re
-        m = re.search(r'(\d+)\s+block', o)
+        m = re.match(r'Successfully filled (\d+)\s+block', o)
         if m:
             total += int(m.group(1))
-        elif o and 'No blocks' not in o:
-            errors.append(f'{c}: {o}')
+        elif not o.startswith('No blocks'):
+            errors.append(f'{c}: {o or "no RCON result"}')
     msg = f'{len(commands)} fill command(s), ~{total} blocks changed'
     if fixed:
         msg += f', {fixed} fence/wall/pane connections fixed'
     if errors:
-        msg += '\nproblems:\n' + '\n'.join(errors[:10])
+        raise ToolError(msg + '\nproblems:\n' + '\n'.join(errors[:10]))
     return text(msg)
 
 
@@ -350,6 +353,8 @@ def handle(req):
             raise KeyError(f'unknown tool {name}')
         try:
             return {'content': t['fn'](**args), 'isError': False}
+        except ToolError as e:
+            return {'content': text(str(e)), 'isError': True}
         except mc.SetupError as e:
             return {'content': text(f'Setup problem: {e}'), 'isError': True}
         except (mc.RconError, ConnectionRefusedError, OSError) as e:
