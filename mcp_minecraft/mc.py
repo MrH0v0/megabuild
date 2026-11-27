@@ -994,8 +994,13 @@ class WorldSnapshot(WorldReader):
 
     def capture_revision(self):
         """Verify and return a revision without expanding NBT into voxel arrays."""
-        self.signatures = {(cx, cz): self._signature(cx, cz) for cx, cz in self.keys}
+        self._capture_unread()
         return self.revision()
+
+    def _capture_unread(self):
+        for cx, cz in self.keys:
+            if (cx, cz) not in self.signatures:
+                self.signatures[cx, cz] = self._signature(cx, cz)
 
     def revision(self):
         message = 'World changed during capture. Refresh the snapshot and retry.'
@@ -1088,7 +1093,7 @@ def render_view(x1, y1, z1, x2, y2, z2, view='iso', rotation=0, max_px=1400, sty
         raise ValueError('camera is only used with view=perspective')
     x1, x2 = sorted((x1, x2)); y1, y2 = sorted((y1, y2)); z1, z2 = sorted((z1, z2))
     width, height, depth = x2 - x1 + 1, y2 - y1 + 1, z2 - z1 + 1
-    if view in ('iso', 'perspective') and width * height * depth > 40_000_000:
+    if view == 'iso' and width * height * depth > 40_000_000:
         raise ValueError('box too large to render (max 40M blocks); split the bounds')
     extent = max(width + depth, height + (width + depth) / 2)
     scale = max(2, min(16, int(max_px / extent)))
@@ -1119,9 +1124,9 @@ def _render_snapshot(reader, bounds, view, rotation, max_px, style, camera, scal
     from PIL import Image
     if view == 'top':
         ys, ids, pal = reader.column_tops(x1, y1, z1, x2, y2, z2)
-    elif view not in ORTHO_VIEWS:
+    elif view == 'iso':
         a, pal = reader.box(x1, y1, z1, x2, y2, z2)
-    if view not in ORTHO_VIEWS:
+    if view in ('iso', 'top'):
         cols = np.array([color(p) if i else (0, 0, 0) for i, p in enumerate(pal)], np.float32)
         passthru = np.array([p.split('[', 1)[0].removeprefix('minecraft:') in INVISIBLE for p in pal])
     requested_style = style
@@ -1151,7 +1156,8 @@ def _render_snapshot(reader, bounds, view, rotation, max_px, style, camera, scal
         style = 'textured' if textures is not None else 'palette'
     elif view == 'perspective':
         from worldview import perspective
-        im = perspective(a, pal, cols, passthru, (x1, y1, z1), camera, max_px)
+        im = perspective(reader, bounds, INVISIBLE, camera, max_px)
+        reader._capture_unread()  # version remains usable for writes over the full requested bounds
         style = 'palette'
     elif view == 'top':
         img = cols[ids]

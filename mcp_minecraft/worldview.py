@@ -135,65 +135,134 @@ def _rays(camera, width, height):
     return rays / np.linalg.norm(rays, axis=1, keepdims=True)
 
 
-def _trace(ids, shapes, origin, rays, distance):
-    """Traverse the clipped volume on a half-block grid without expanding it."""
-    maximum = np.array(ids.shape)
+class _SectionIndex:
+    """Pack occupied sections and preserve uniform sections as one stored value."""
+
+    def __init__(self, reader, bounds, invisible):
+        self.minimum = np.array(bounds[:3])
+        self.maximum = np.array(bounds[3:]) + 1
+        self.first = self.minimum >> 4
+        width, height, depth = ((self.maximum - 1) >> 4) - self.first + 1
+        self.section_stride = np.array((height * depth, depth, 1))
+        # Distance is capped by the camera. A compact table of section
+        # pointers gives constant-time lookup without a dense voxel array.
+        self.slots = np.full(width * height * depth, -1, np.int32)
+        indices = {'minecraft:air': 0}
+        tiles = []
+        values = []
+        total = 0
+        for origin, ids, palette in reader.sections(*bounds):
+            mapped = np.array([0 if state.split('[', 1)[0].removeprefix('minecraft:') in invisible
+                               else indices.setdefault(state, len(indices)) for state in palette], np.int32)
+            if not mapped.any():
+                continue
+            if len(palette) == 1:
+                data, stride = mapped, (0, 0, 0)
+            else:
+                data = mapped[ids].ravel()
+                if not data.any():
+                    continue
+                _, h, d = ids.shape
+                stride = (h * d, d, 1)
+            # Index space follows the camera-clipped volume. Only occupied
+            # sections consume memory, including a bound on mixed voxel data.
+            if total + data.size > 64_000_000:
+                raise ValueError('too many stored voxels in the camera range; reduce max_distance')
+            key = ((np.array(origin) >> 4) - self.first) @ self.section_stride
+            self.slots[key] = len(tiles)
+            tiles.append((origin, stride, total))
+            values.append(data)
+            total += data.size
+        self.origins = np.array([tile[0] for tile in tiles], np.int64)
+        self.strides = np.array([tile[1] for tile in tiles], np.int64)
+        self.offsets = np.array([tile[2] for tile in tiles], np.int64)
+        self.values = np.concatenate(values) if values else np.empty(0, np.int32)
+        self.palette = list(indices)
+
+    def lookup(self, cells):
+        blocks = cells >> 1
+        keys = ((blocks >> 4) - self.first) @ self.section_stride
+        positions = self.slots[keys]
+        occupied = positions >= 0
+        rows = positions[occupied]
+        local = blocks[occupied] - self.origins[rows]
+        offsets = self.offsets[rows] + (local * self.strides[rows]).sum(axis=1)
+        return occupied, self.values[offsets]
+
+
+def _trace(scene, shapes, origin, rays, distance):
+    """Traverse at half-block precision, jumping over empty 16-block sections."""
+    minimum, maximum = scene.minimum, scene.maximum
+    hits = np.full(len(rays), -1, np.int32)
+    faces = np.full(len(rays), 1, np.int8)
+    if not len(scene.offsets):
+        return hits, faces
     parallel = np.abs(rays) < 1e-12
     inverse = np.divide(1., rays, out=np.zeros_like(rays), where=~parallel)
-    first, last = -origin * inverse, (maximum - origin) * inverse
+    first, last = (minimum - origin) * inverse, (maximum - origin) * inverse
     near = np.where(parallel, -np.inf, np.minimum(first, last))
     far = np.where(parallel, np.inf, np.maximum(first, last))
     entry = np.maximum(near.max(axis=1), 0.)
     exit_at = np.minimum(far.min(axis=1), distance)
-    inside_parallel = (~parallel | ((origin >= 0) & (origin < maximum))).all(axis=1)
+    inside_parallel = (~parallel | ((origin >= minimum) & (origin < maximum))).all(axis=1)
     active = np.flatnonzero(inside_parallel & (entry < exit_at))
-    hits = np.full(len(rays), -1, np.int32)
-    faces = np.full(len(rays), 1, np.int8)
     faces[active] = np.where(entry[active] > 0, near[active].argmax(axis=1), 1)
-    if not len(active):
-        return hits, faces
-
-    step = np.sign(rays[active]).astype(np.int32)
-    cell = np.floor((origin + (entry[active, None] + 1e-8) * rays[active]) * 2).astype(np.int32)
-    cell = cell.clip(0, maximum * 2 - 1)
-    boundary = (cell + (step > 0)) * .5
-    following = np.where(parallel[active], np.inf, (boundary - origin) * inverse[active])
-    stride = np.where(parallel[active], 0., np.abs(inverse[active]) * .5)
+    cell = np.floor((origin + (entry[active, None] + 1e-8) * rays[active]) * 2).astype(np.int64)
+    cell = cell.clip(minimum * 2, maximum * 2 - 1)
 
     while len(active):
-        bx, by, bz = (cell >> 1).T
-        sx, sy, sz = (cell & 1).T
-        states = ids[bx, by, bz]
+        present, states = scene.lookup(cell)
+        sx, sy, sz = (cell[present] & 1).T
         hit = shapes[states, sx, sy, sz]
-        hits[active[hit]] = states[hit]
-        remaining = ~hit
-        active, cell, step = active[remaining], cell[remaining], step[remaining]
-        following, stride = following[remaining], stride[remaining]
+        hits[active[present][hit]] = states[hit]
+        remaining = np.ones(len(active), bool)
+        remaining[present] = ~hit
+        active, cell, present = active[remaining], cell[remaining], present[remaining]
         if not len(active):
             break
+
+        direction = rays[active]
+        size = np.where(present[:, None], 1, 32)
+        boundary = (cell // size + (direction > 0)) * size
+        following = np.where(parallel[active], np.inf, (boundary * .5 - origin) * inverse[active])
         face = following.argmin(axis=1)
         t = following[np.arange(len(active)), face]
         crossed = following <= t[:, None] + 1e-9
-        cell += step * crossed
-        following += stride * crossed
-        keep = (t < exit_at[active]) & ((cell >= 0) & (cell < maximum * 2)).all(axis=1)
+        # A half-cell crossing can advance the grid indices exactly. Within an
+        # empty section a ray may cross many subcells on the other axes first.
+        cell += np.sign(direction).astype(np.int64) * crossed
+        empty = ~present
+        if empty.any():
+            coarse = np.floor((origin + (t[empty, None] + 1e-8) * direction[empty]) * 2).astype(np.int64)
+            cell[empty] = np.where(crossed[empty], boundary[empty] - (direction[empty] < 0), coarse)
+        keep = (t < exit_at[active]) & ((cell >= minimum * 2) & (cell < maximum * 2)).all(axis=1)
         faces[active[keep]] = face[keep]
-        active, cell, step = active[keep], cell[keep], step[keep]
-        following, stride = following[keep], stride[keep]
+        active, cell = active[keep], cell[keep]
     return hits, faces
 
 
-def perspective(ids, palette, colors, invisible, bounds_min, camera, max_px):
-    """Render an eye position in world coordinates, using palette colors and saved occupancy."""
+def perspective(reader, bounds, invisible, camera, max_px):
+    """Render the eye's reachable sparse sections using palette colors."""
+    from blockcolors import color
+
     width = min(960, max_px)
     height = max(1, round(width * 9 / 16))
-    origin = np.subtract(camera['position'], bounds_min, dtype=np.float64)
-    hits, faces = _trace(ids, _palette_shapes(palette, invisible), origin,
-                         _rays(camera, width, height), camera['max_distance'])
-    shade = np.array((.82, 1., .72), np.float32)
-    canvas = colors[np.maximum(hits, 0)] * shade[faces, None]
     gradient = np.linspace((105, 156, 220), (204, 219, 237), height)
-    canvas = canvas.reshape(height, width, 3)
-    sky = hits.reshape(height, width) < 0
-    canvas[sky] = np.broadcast_to(gradient[:, None], canvas.shape)[sky]
+    canvas = np.broadcast_to(gradient[:, None], (height, width, 3)).astype(np.float32, order='C')
+    origin = np.array(camera['position'], dtype=np.float64)
+    distance = camera['max_distance']
+    low = np.maximum(bounds[:3], np.floor(origin - distance).astype(np.int64))
+    high = np.minimum(bounds[3:], np.floor(origin + distance).astype(np.int64))
+    if (low <= high).all():
+        scene = _SectionIndex(reader, (*map(int, low), *map(int, high)), invisible)
+        colors = np.array([color(state) for state in scene.palette], np.float32)
+        shapes = _palette_shapes(scene.palette, np.arange(len(scene.palette)) == 0)
+        rays = _rays(camera, width, height)
+        shade = np.array((.82, 1., .72), np.float32)
+        flat = canvas.reshape(-1, 3)
+        for begin in range(0, len(rays), 16_384):
+            batch = rays[begin:begin + 16_384]
+            hits, faces = _trace(scene, shapes, origin, batch, distance)
+            occupied = hits >= 0
+            flat[begin:begin + len(batch)][occupied] = colors[hits[occupied]] * shade[faces[occupied], None]
     return Image.fromarray(np.clip(canvas, 0, 255).astype(np.uint8))
