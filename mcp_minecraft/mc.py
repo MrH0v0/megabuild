@@ -932,18 +932,27 @@ def fix_connections(positions):
     return len(out)
 
 
-def place_array(x0, y0, z0, ids, palette, skip_air=True, fix=True):
+def block_write_ok(response):
+    # Vanilla setblock also uses "Could not set the block" for an idempotent write.
+    return response.startswith(('Successfully filled', 'Changed the block',
+                                'No blocks were filled', 'Could not set the block'))
+
+
+def place_array(x0, y0, z0, ids, palette, skip_air=True, fix=True, *, skip_indices=()):
     """Put a numpy block array ids[x, y, z] (indices into palette) on the LIVE server, lowest corner x0,y0,z0.
 
     For scripts / procedural generators (run from Claude Code or Codex):
         import sys; sys.path.insert(0, 'mcp_minecraft'); import mc
         mc.place_array(10, 100, -20, ids, ['air', 'stone', 'oak_leaves'])
     Runs of equal blocks along X become one /fill, chunks are loaded automatically, leaves are made
-    persistent and fences/walls/panes get connected. Air (index of 'air') is skipped when skip_air.
+    persistent and fences/walls/panes get connected. Air is skipped when skip_air is set.
+    skip_indices leaves selected palette entries untouched, even when writing air.
     """
     ids = np.asarray(ids)
     pal = [normalize_block(p if ':' in p.split('[')[0] else 'minecraft:' + p) for p in palette]
-    air = {i for i, p in enumerate(pal) if split_state(p)[0] == 'air'}
+    skipped = set(skip_indices)
+    if skip_air:
+        skipped.update(i for i, p in enumerate(pal) if split_state(p)[0] == 'air')
     sx, sy, sz = ids.shape
     commands, conn = [], []
     fam = [family(p) is not None for p in pal]
@@ -956,7 +965,7 @@ def place_array(x0, y0, z0, ids, palette, skip_air=True, fix=True):
                 e = x
                 while e + 1 < sx and row[e + 1] == v:
                     e += 1
-                if not (skip_air and v in air):
+                if v not in skipped:
                     if e > x:
                         commands.append(f'fill {x0 + x} {y0 + y} {z0 + z} {x0 + e} {y0 + y} {z0 + z} {pal[v]}')
                     else:
@@ -968,8 +977,7 @@ def place_array(x0, y0, z0, ids, palette, skip_air=True, fix=True):
     with loaded_area((x0, z0, x0 + sx - 1, z0 + sz - 1)):
         res = cmds(commands)
         fixed = fix_connections(conn) if fix else 0
-    ok = re.compile(r'(Successfully filled|Changed the block|No blocks were filled|Could not set the block)')
-    bad = [f'{c}: {o}' for c, o in res if o and not ok.search(o)]
+    bad = [f'{c}: {o or "no RCON result"}' for c, o in res if not block_write_ok(o)]
     return {'commands': len(commands), 'connections_fixed': fixed, 'seconds': round(time.time() - t0, 1),
             'error_count': len(bad), 'errors': bad[:10]}
 
