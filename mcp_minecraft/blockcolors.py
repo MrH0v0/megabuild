@@ -35,6 +35,9 @@ COL = [
 
 def color(name):
     s = name.replace('minecraft:', '')
+    # A solid redstone block is red; the generic stone match still fits redstone ore.
+    if s == 'redstone_block':
+        return (180, 20, 20)
     for k, c in COL:
         if k in s:
             return c

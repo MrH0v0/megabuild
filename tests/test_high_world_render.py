@@ -1,5 +1,6 @@
 import sys
 from pathlib import Path
+import io
 
 import numpy as np
 from PIL import Image
@@ -41,3 +42,16 @@ def test_isometric_scale_accounts_for_projected_height(tmp_path, monkeypatch):
     monkeypatch.setattr(isorender, 'render', render)
     mc.render(0, -64, 0, 1, 2031, 1)
     assert scales == [2]
+
+
+def test_top_render_distinguishes_redstone_blocks_from_stone(tmp_path, monkeypatch):
+    monkeypatch.setattr(mc, 'SERVER_DIR', str(tmp_path))
+    monkeypatch.setattr(mc, 'is_running', lambda: False)
+    monkeypatch.setattr(mc.WorldReader, 'box', lambda *args: (
+        np.array([[[1]], [[2]], [[3]]], dtype=np.int32),
+        ['minecraft:air', 'minecraft:redstone_block', 'minecraft:stone', 'minecraft:redstone_ore'],
+    ))
+    png, _ = mc.render(0, 2031, 0, 2, 2031, 0, view='top')
+    with Image.open(io.BytesIO(png)) as image:
+        assert image.getpixel((1, 1)) == (180, 20, 20)
+        assert image.getpixel((5, 1)) == image.getpixel((9, 1)) == (125, 125, 125)
