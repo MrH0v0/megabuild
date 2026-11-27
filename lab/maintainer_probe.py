@@ -127,7 +127,23 @@ def verify_nbt_unicode(mc):
     return True
 
 
-def run(java, jar, eula, source=ROOT, rcon_benchmark=False, datapack=False, unicode_save=False):
+def verify_concurrent_writers(mc):
+    child = ("import sys; sys.path.insert(0, sys.argv[1]); import mc\n"
+             "try:\n"
+             "    with mc.loaded_area((512, 512, 512, 512)):\n"
+             "        print('entered')\n"
+             "except mc.worldfiles.WorldBusyError:\n"
+             "    print('busy')\n")
+    with mc.loaded_area((512, 512, 512, 512)):
+        result = subprocess.run([sys.executable, '-c', child, str(Path(mc.__file__).parent)], capture_output=True,
+                                text=True, check=True, timeout=20)
+        assert result.stdout.strip() == 'busy', result.stdout
+        assert ' is marked ' in mc.cmd('forceload query 512 512')
+    assert ' is not marked ' in mc.cmd('forceload query 512 512')
+    return True
+
+
+def run(java, jar, eula, source=ROOT, rcon_benchmark=False, datapack=False, unicode_save=False, concurrency=False):
     EVIDENCE.mkdir(parents=True, exist_ok=True)
     assert 'eula=true' in eula.read_text(encoding='utf-8').splitlines(), 'Use an existing accepted EULA file'
     with TemporaryDirectory(prefix='vanilla-', dir=EVIDENCE) as directory:
@@ -162,6 +178,7 @@ def run(java, jar, eula, source=ROOT, rcon_benchmark=False, datapack=False, unic
                     print(json.dumps({'rcon': measure_rcon(mc)}))
                 datapack_ran = verify_datapack(mc) if datapack else None
                 unicode_roundtrip = verify_nbt_unicode(mc) if unicode_save else None
+                concurrent_writer_rejected = verify_concurrent_writers(mc) if concurrency else None
                 assert mc.stop() == 'stopped'
                 assert process.wait(timeout=25) == 0
             finally:
@@ -196,7 +213,8 @@ def run(java, jar, eula, source=ROOT, rcon_benchmark=False, datapack=False, unic
                   'online_export_refused': True, 'java_lock_verified': True, 'export_source_unchanged': True,
                   'previous_world_preserved': True, 'roundtrip_block': 'minecraft:emerald_block',
                   'array_fixture_blocks_verified': 3, 'datapack_function_executed': datapack_ran,
-                  'vanilla_nbt_unicode_bytes_preserved': unicode_roundtrip}
+                  'vanilla_nbt_unicode_bytes_preserved': unicode_roundtrip,
+                  'concurrent_writer_rejected': concurrent_writer_rejected}
         (EVIDENCE / 'vanilla-world.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
         print(json.dumps(report))
 
@@ -210,8 +228,9 @@ if __name__ == '__main__':
     parser.add_argument('--rcon', action='store_true', help='Measure actual single- and multi-packet RCON replies')
     parser.add_argument('--datapack', action='store_true', help='Load and execute a generated datapack function')
     parser.add_argument('--unicode-save', action='store_true', help='Compare Vanilla and MCB Unicode NBT bytes')
+    parser.add_argument('--concurrency', action='store_true', help='Verify an overlapping writer cannot steal tickets')
     args = parser.parse_args()
     if not args.java:
         parser.error('Supply the Java executable with --java')
     run(args.java.resolve(), args.jar.resolve(), args.eula.resolve(), args.source.resolve(), args.rcon, args.datapack,
-        args.unicode_save)
+        args.unicode_save, args.concurrency)

@@ -7,6 +7,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'mcp_minecraft'))
 import mc
 
 
+@pytest.fixture(autouse=True)
+def separate_server_directory(tmp_path, monkeypatch):
+    monkeypatch.setattr(mc, 'SERVER_DIR', str(tmp_path))
+
+
 def test_block_readiness_preserves_existing_ticket(monkeypatch):
     commands = []
     ready = iter(['That position is not loaded', 'Test passed. Count: 1', 'Test passed. Count: 1'])
