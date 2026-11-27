@@ -817,23 +817,63 @@ class WorldReader:
             out[dx:dx + w, dy:dy + h, dz:dz + d] = remap[indices]
         return out, list(gidx)
 
-    def _box_sections(self, x1, y1, z1, x2, y2, z2, *, retain_chunks=True):
-        for cx in range(x1 >> 4, (x2 >> 4) + 1):
-            for cz in range(z1 >> 4, (z2 >> 4) + 1):
-                chunk = self.chunk(cx, cz)
-                if not retain_chunks:
-                    self.chunks.pop((cx, cz), None)
-                if chunk is None:
+    def sections(self, x1, y1, z1, x2, y2, z2, *, depth_axis=None, high_first=True):
+        """Stream sparse sections, optionally ordered along chunk axis X or Z."""
+        min_x, max_x, min_z, max_z = x1 >> 4, x2 >> 4, z1 >> 4, z2 >> 4
+        rx1, rx2, rz1, rz2 = x1 >> 9, x2 >> 9, z1 >> 9, z2 >> 9
+        if (rx2 - rx1 + 1) * (rz2 - rz1 + 1) <= 32:
+            regions = ((rx, rz) for rx in range(rx1, rx2 + 1) for rz in range(rz1, rz2 + 1))
+        else:
+            regions = []
+            try:
+                with os.scandir(self.rdir) as listing:
+                    for entry in listing:
+                        match = re.fullmatch(r'r\.(-?\d+)\.(-?\d+)\.mca', entry.name)
+                        if match:
+                            rx, rz = map(int, match.groups())
+                            if rx1 <= rx <= rx2 and rz1 <= rz <= rz2:
+                                regions.append((rx, rz))
+            except FileNotFoundError:
+                return
+
+        chunks = []
+        for rx, rz in regions:
+            path = os.path.join(self.rdir, f'r.{rx}.{rz}.mca')
+            try:
+                slots = nbt.region_slots(path)
+            except FileNotFoundError:
+                continue
+            except (ValueError, OSError) as exc:
+                if self.strict:
+                    raise OSError(f'Cannot read region location table in {path}: {exc}') from exc
+                continue
+            for x, z in slots:
+                cx, cz = rx * 32 + x, rz * 32 + z
+                if min_x <= cx <= max_x and min_z <= cz <= max_z:
+                    chunks.append((cx, cz))
+        if depth_axis is not None:
+            chunks.sort(key=lambda pair: pair[depth_axis], reverse=high_first)
+        yield from self._box_sections(x1, y1, z1, x2, y2, z2, retain_chunks=False, chunks=chunks)
+
+    def _box_sections(self, x1, y1, z1, x2, y2, z2, *, retain_chunks=True, chunks=None):
+        if chunks is None:
+            chunks = ((cx, cz) for cx in range(x1 >> 4, (x2 >> 4) + 1)
+                      for cz in range(z1 >> 4, (z2 >> 4) + 1))
+        for cx, cz in chunks:
+            chunk = self.chunk(cx, cz)
+            if not retain_chunks:
+                self.chunks.pop((cx, cz), None)
+            if chunk is None:
+                continue
+            ax0, ax1 = max(x1, cx * 16), min(x2, cx * 16 + 15)
+            az0, az1 = max(z1, cz * 16), min(z2, cz * 16 + 15)
+            for sy, (arr, pal) in chunk[1].items():
+                ys0, ys1 = sy * 16, sy * 16 + 15
+                if ys1 < y1 or ys0 > y2:
                     continue
-                ax0, ax1 = max(x1, cx * 16), min(x2, cx * 16 + 15)
-                az0, az1 = max(z1, cz * 16), min(z2, cz * 16 + 15)
-                for sy, (arr, pal) in chunk[1].items():
-                    ys0, ys1 = sy * 16, sy * 16 + 15
-                    if ys1 < y1 or ys0 > y2:
-                        continue
-                    ay0, ay1 = max(y1, ys0), min(y2, ys1)
-                    blk = arr[ay0 - ys0:ay1 - ys0 + 1, az0 - cz * 16:az1 - cz * 16 + 1, ax0 - cx * 16:ax1 - cx * 16 + 1]
-                    yield (ax0, ay0, az0), blk.transpose(2, 0, 1), pal
+                ay0, ay1 = max(y1, ys0), min(y2, ys1)
+                blk = arr[ay0 - ys0:ay1 - ys0 + 1, az0 - cz * 16:az1 - cz * 16 + 1, ax0 - cx * 16:ax1 - cx * 16 + 1]
+                yield (ax0, ay0, az0), blk.transpose(2, 0, 1), pal
 
     def summary(self, x1, y1, z1, x2, y2, z2):
         size = [x2 - x1 + 1, y2 - y1 + 1, z2 - z1 + 1]
@@ -874,7 +914,7 @@ class WorldReader:
         heights = np.full(size, -1, np.int32)
         blocks = np.zeros(size, np.int32)
         palette_index = {'minecraft:air': 0}
-        for (x, y, z), indices, palette in self._box_sections(x1, y1, z1, x2, y2, z2, retain_chunks=False):
+        for (x, y, z), indices, palette in self.sections(x1, y1, z1, x2, y2, z2):
             visible = np.array([p.split('[', 1)[0].removeprefix('minecraft:') not in INVISIBLE for p in palette])
             occupied = visible[indices]
             any_visible = occupied.any(axis=1)
@@ -968,7 +1008,7 @@ def render_view(x1, y1, z1, x2, y2, z2, view='iso', rotation=0, max_px=1400, sty
         raise ValueError('camera is only used with view=perspective')
     x1, x2 = sorted((x1, x2)); y1, y2 = sorted((y1, y2)); z1, z2 = sorted((z1, z2))
     width, height, depth = x2 - x1 + 1, y2 - y1 + 1, z2 - z1 + 1
-    if width * height * depth > 40_000_000:
+    if view in ('iso', 'perspective') and width * height * depth > 40_000_000:
         raise ValueError('box too large to render (max 40M blocks); split the bounds')
     extent = max(width + depth, height + (width + depth) / 2)
     scale = max(2, min(16, int(max_px / extent)))
@@ -990,10 +1030,11 @@ def render_view(x1, y1, z1, x2, y2, z2, view='iso', rotation=0, max_px=1400, sty
     from PIL import Image
     if view == 'top':
         ys, ids, pal = reader.column_tops(x1, y1, z1, x2, y2, z2)
-    else:
+    elif view not in ORTHO_VIEWS:
         a, pal = reader.box(x1, y1, z1, x2, y2, z2)
-    cols = np.array([color(p) if i else (0, 0, 0) for i, p in enumerate(pal)], np.float32)
-    passthru = np.array([p.split('[', 1)[0].removeprefix('minecraft:') in INVISIBLE for p in pal])
+    if view not in ORTHO_VIEWS:
+        cols = np.array([color(p) if i else (0, 0, 0) for i, p in enumerate(pal)], np.float32)
+        passthru = np.array([p.split('[', 1)[0].removeprefix('minecraft:') in INVISIBLE for p in pal])
     requested_style = style
     if view == 'iso' and style == 'textured':
         try:
@@ -1004,9 +1045,21 @@ def render_view(x1, y1, z1, x2, y2, z2, view='iso', rotation=0, max_px=1400, sty
     axes = None
     if view in ORTHO_VIEWS:
         from worldview import elevation
-        im = elevation(a, pal, cols, passthru, view)
+
+        textures = None
+        if style == 'textured':
+            from isorender import Textures
+
+            try:
+                textures = Textures()
+            except (OSError, zipfile.BadZipFile):
+                pass
+        with ExitStack() as resources:
+            if textures is not None:
+                resources.callback(textures.z.close)
+            im = elevation(reader, (x1, y1, z1, x2, y2, z2), view, max_px, INVISIBLE, textures)
         axes = {'right': ORTHO_VIEWS[view][1], 'up': '+Y'}
-        style = 'palette'
+        style = 'textured' if textures is not None else 'palette'
     elif view == 'perspective':
         from worldview import perspective
         im = perspective(a, pal, cols, passthru, (x1, y1, z1), camera, max_px)

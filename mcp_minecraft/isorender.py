@@ -18,6 +18,8 @@ WATER = (63, 118, 228)
 
 class Textures:
     def __init__(self):
+        if not mc.VERSION:
+            raise FileNotFoundError('No installed Minecraft version for block textures')
         jar = os.path.join(mc.MC, 'versions', mc.VERSION, mc.VERSION + '.jar')
         self.z = zipfile.ZipFile(jar)
         self.names = {n[len('assets/minecraft/textures/block/'):-4] for n in self.z.namelist()
@@ -94,6 +96,39 @@ def material(name):
                 cands = ['smooth_stone']
             return cands
     return None
+
+
+def cube_textures(textures, name, props):
+    """Top and side textures for a block or its underlying building material."""
+    if name == 'grass_block':
+        if props.get('snowy') == 'true':
+            return textures.get('snow'), textures.get('grass_block_snow')
+        top = textures.get('grass_block_top', GRASS)
+        side = textures.get('grass_block_side')
+        overlay = textures.get('grass_block_side_overlay', GRASS)
+        if side is not None and overlay is not None:
+            side = np.where(overlay[..., 3:4] > 20, overlay, side)
+        return top, side
+    candidates = material(name)
+    if candidates:
+        top = textures.first(*candidates)
+        if top is None:
+            top = solid_color_tex(flat_color(name))
+            return top, top
+        side = textures.first(candidates[0].replace('_top', ''), 'sandstone') if 'sandstone' in candidates[0] else top
+        return top, side
+    top = textures.first(name + '_top', name + '_end', name)
+    side = textures.first(name + '_side', name, name + '_front')
+    if name.endswith(('_log', '_stem')) or name in ('basalt', 'polished_basalt', 'hay_block', 'bone_block',
+                                                  'quartz_pillar', 'purpur_pillar'):
+        if props.get('axis', 'y') != 'y':
+            top = side
+    if name in ('chiseled_sandstone', 'cut_sandstone'):
+        top = textures.get('sandstone_top')
+    if top is None and side is None:
+        top = solid_color_tex(flat_color(name))
+        return top, top
+    return top if top is not None else side, side if side is not None else top
 
 
 def stair_slab_shape(name, props, rotation=0):
@@ -293,15 +328,7 @@ class Sprites:
             return self.cube(t, t, t)
         # special full blocks
         if name == 'grass_block':
-            if p.get('snowy') == 'true':
-                top, side = T.get('snow'), T.get('grass_block_snow')
-            else:
-                top = T.get('grass_block_top', GRASS)
-                side = T.get('grass_block_side').copy()
-                ov = T.get('grass_block_side_overlay', GRASS)
-                if ov is not None:
-                    m = ov[..., 3:4] > 20
-                    side = np.where(m, ov, side)
+            top, side = cube_textures(T, name, p)
             return self.cube(top, side, side)
         if name == 'dirt_path':
             return self.cube(T.get('dirt_path_top'), T.get('dirt_path_side'), T.get('dirt_path_side'), h=15 / 16)
@@ -315,32 +342,10 @@ class Sprites:
             base = name.replace('_wood', '_log').replace('_hyphae', '_stem')
             t = T.get(base)
             return self.cube(t, t, t)
-        m = material(name)
-        if m:
-            t = T.first(*m)
-            side = t
-            if m and 'sandstone' in m[0]:
-                side = T.first(m[0].replace('_top', ''), 'sandstone')
-            if t is None:
-                t = side = solid_color_tex(flat_color(name))
-            cells = stair_slab_shape(name, p, self.rotation)
-            if cells is not None and not cells.all():
-                return self.steps(cells, t, side)
-            return self.cube(t, side, side)
-        axis = p.get('axis', 'y')
-        top = T.first(name + '_top', name + '_end', name)
-        side = T.first(name + '_side', name, name + '_front')
-        if name.endswith('_log') or name.endswith('_stem') or name in ('basalt', 'polished_basalt', 'hay_block',
-                                                                        'bone_block', 'quartz_pillar', 'purpur_pillar'):
-            if axis != 'y':
-                top, side = side, side
-        if name in ('chiseled_sandstone', 'cut_sandstone'):
-            top = T.get('sandstone_top')
-        if top is None and side is None:
-            t = solid_color_tex(flat_color(name))
-            return self.cube(t, t, t)
-        top = top if top is not None else side
-        side = side if side is not None else top
+        top, side = cube_textures(T, name, p)
+        cells = stair_slab_shape(name, p, self.rotation)
+        if cells is not None and not cells.all():
+            return self.steps(cells, top, side)
         return self.cube(top, side, side)
 
 

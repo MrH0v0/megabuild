@@ -1,6 +1,7 @@
 import sys
 from pathlib import Path
 import io
+from zipfile import ZipFile
 
 import numpy as np
 from PIL import Image
@@ -134,11 +135,11 @@ def test_textured_iso_does_not_draw_a_barrier(monkeypatch):
 def test_elevation_keeps_half_block_height_and_world_axes(tmp_path, monkeypatch):
     monkeypatch.setattr(mc, 'SERVER_DIR', str(tmp_path))
     monkeypatch.setattr(mc, 'is_running', lambda: False)
-    monkeypatch.setattr(mc.WorldReader, 'box', lambda *args: (
+    patch_top_section(monkeypatch,
         np.array([[[1]], [[2]]], dtype=np.int32),
         ['minecraft:air', 'minecraft:quartz_slab', 'minecraft:gold_block'],
-    ))
-    png, path, info = mc.render_view(1, 2031, -1, 0, 2031, -1, view='south')
+    )
+    png, path, info = mc.render_view(1, 2031, -1, 0, 2031, -1, view='south', style='flat')
     assert info['bounds'] == [0, 2031, -1, 1, 2031, -1]
     assert info['axes'] == {'right': '+X', 'up': '+Y'}
     assert Path(path).read_bytes() == png
@@ -147,6 +148,57 @@ def test_elevation_keeps_half_block_height_and_world_axes(tmp_path, monkeypatch)
         assert image.getpixel((1, 5)) == (235, 230, 225)
         assert image.getpixel((9, 1)) == (240, 200, 60)
     assert mc.render(0, 2031, -1, 1, 2031, -1, view='south')[1] != path
+
+
+def _uniform_chunks(server, chunks):
+    region = server / 'world' / 'region'
+    region.mkdir(parents=True)
+    nbt = mc.nbt
+    mc.nbt.write_region(region / 'r.0.0.mca', {
+        location: nbt.dumps({'sections': nbt.List(nbt.TAG_COMPOUND, [{
+            'Y': 0, 'block_states': {'palette': nbt.List(nbt.TAG_COMPOUND, [{'Name': state}])},
+        }])})
+        for location, state in chunks.items()
+    })
+
+
+@pytest.mark.parametrize(('view', 'expected'), [
+    ('south', ('diamond_block', 'amethyst_block')),
+    ('north', ('stone', 'gold_block')),
+    ('east', ('amethyst_block', 'stone')),
+    ('west', ('gold_block', 'diamond_block')),
+])
+def test_sparse_elevation_uses_world_order_across_chunk_boundaries(tmp_path, monkeypatch, view, expected):
+    monkeypatch.setattr(mc, 'SERVER_DIR', str(tmp_path))
+    monkeypatch.setattr(mc, 'is_running', lambda: False)
+    _uniform_chunks(tmp_path, {(0, 0): 'minecraft:gold_block', (1, 0): 'minecraft:stone',
+                               (0, 1): 'minecraft:diamond_block', (1, 1): 'minecraft:amethyst_block'})
+    raw, _, _ = mc.render_view(0, 0, 0, 31, 0, 31, view=view, max_px=64, style='flat')
+    with Image.open(io.BytesIO(raw)) as image:
+        assert (image.getpixel((0, 0)), image.getpixel((63, 0))) == tuple(mc.color(name) for name in expected)
+
+
+def test_sparse_textured_elevation_blends_in_depth_order_above_old_volume_limit(tmp_path, monkeypatch):
+    monkeypatch.setattr(mc, 'SERVER_DIR', str(tmp_path))
+    monkeypatch.setattr(mc, 'is_running', lambda: False)
+    monkeypatch.setattr(mc, 'MC', str(tmp_path))
+    monkeypatch.setattr(mc, 'VERSION', 'fixture')
+    jar = tmp_path / 'versions' / 'fixture' / 'fixture.jar'
+    jar.parent.mkdir(parents=True)
+    with ZipFile(jar, 'w') as archive:
+        for name, rgba in [('red_concrete', (200, 0, 0, 255)), ('glass', (0, 0, 200, 128))]:
+            image = Image.new('RGBA', (16, 16), rgba)
+            png = io.BytesIO()
+            image.save(png, 'PNG')
+            archive.writestr(f'assets/minecraft/textures/block/{name}.png', png.getvalue())
+    _uniform_chunks(tmp_path, {(0, 0): 'minecraft:red_concrete', (0, 1): 'minecraft:glass'})
+    # Use a one-block-deep crop of each uniform section to blend one face.
+    raw, _, info = mc.render_view(0, 0, 15, 0, 0, 16, view='south', max_px=16)
+    assert info['style'] == 'textured'
+    with Image.open(io.BytesIO(raw)) as image:
+        assert image.getpixel((8, 8)) == (99, 0, 100)
+    _, _, info = mc.render_view(0, 0, -80_001, 31, 31, 16, view='south', max_px=64, style='flat')
+    assert info['pixels'] == [64, 64]
 
 
 def test_top_render_does_not_drop_stairs(tmp_path, monkeypatch):
