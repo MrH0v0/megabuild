@@ -90,3 +90,29 @@ def test_top_render_does_not_drop_stairs(tmp_path, monkeypatch):
 def test_extreme_thin_iso_render_is_rejected_before_capture():
     with pytest.raises(ValueError, match='projected canvas too large'):
         mc.render(0, 64, 0, 99_999, 64, 0)
+
+
+def test_streamed_summary_matches_bounded_box_with_missing_sections(tmp_path, monkeypatch):
+    region = tmp_path / 'dimensions/minecraft/overworld/region/r.-1.-1.mca'
+    region.parent.mkdir(parents=True)
+    region.touch()
+    monkeypatch.setattr(mc, 'world_dir', lambda: str(tmp_path))
+    monkeypatch.setattr(mc, 'is_running', lambda: False)
+    monkeypatch.setattr(mc.nbt, 'read_chunk', lambda _, cx, cz: {
+        'sections': [{'Y': 126, 'block_states': {'palette': ['minecraft:gold_block']}}],
+    } if (cx, cz) == (31, 31) else None)
+    bounds = (-2, 2030, -2, 0, 2031, 0)
+    result = mc.describe_box(*bounds)
+    assert result == {'size': [3, 2, 3], 'counts': {'minecraft:gold_block': 8, 'minecraft:air': 10},
+                      'non_air_bounds': [-2, 2030, -2, -1, 2031, -1]}
+    listed = mc.describe_box(*bounds, mode='list', limit=2)
+    assert listed == {'total_non_air': 8, 'shown': 2,
+                      'blocks': [[-2, 2030, -2, 'minecraft:gold_block'], [-2, 2030, -1, 'minecraft:gold_block']]}
+
+
+def test_layer_map_rejects_ambiguous_palette(monkeypatch):
+    monkeypatch.setattr(mc, 'is_running', lambda: False)
+    monkeypatch.setattr(mc.WorldReader, 'box',
+                        lambda *args: (np.arange(1, 72).reshape(71, 1, 1), ['air'] + ['x'] * 71))
+    with pytest.raises(ValueError, match='too many block states'):
+        mc.describe_box(0, 64, 0, 70, 64, 0, mode='layers')
