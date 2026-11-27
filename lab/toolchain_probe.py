@@ -109,6 +109,18 @@ def run(report):
         result = call('build_layers', x=-3, y=2032, z=-17, legend={'q': 'quartz_block'}, layers=[['q']])
         report['layers_above_ceiling'] = {'status': result['isError'], 'content': result['content']}
 
+        assert not call('place_blocks', blocks=[[0, 2016, 300, 'gold_block'], [40, 2016, 300, 'diamond_block'],
+                                                [80, 2016, 300, 'amethyst_block']])['isError']
+        source = box(0, 2016, 300, 65, 16, 32)
+        overlap = call('clone', **source, dx=40, dy=2016, dz=300)
+        reader = mc.WorldReader()
+        report['clone_overlap'] = {'result': overlap, 'source_at_40': reader.block(40, 2016, 300),
+                                   'destination_at_80': reader.block(80, 2016, 300)}
+        disjoint = call('clone', **source, dx=160, dy=2016, dz=300)
+        report['clone_disjoint'] = {'result': disjoint,
+                                    'copied_marker': mc.WorldReader().block(200, 2016, 300)}
+        report['clone_above_ceiling'] = call('clone', **box(0, 2016, 300, 1, 1, 1), dx=0, dy=2032, dz=300)
+
     with patch.object(mc.time, 'strftime', return_value='render-fixed-time.png'):
         _, p1 = mc.render(-19, Y, -17, -19, Y, -17, 'top')
         _, p2 = mc.render(-17, Y, -17, -17, Y, -17, 'top')
