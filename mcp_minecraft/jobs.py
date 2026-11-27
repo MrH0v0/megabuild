@@ -239,23 +239,26 @@ class Jobs:
                     db.execute("UPDATE job SET state='failed', error=? WHERE id=?", (str(exc), job_id))
 
     @staticmethod
-    def _settle(db, job_id, next_command, *, retain_pending=False):
+    def _settle(db, job_id, next_command, *, keep=(), connection=None, retain_pending=False):
         row = Jobs._read(db, job_id)
         if row['lease'] is None:
             return
-        with closing(mc.rcon()) as r:
-            # First save geometry while its chunks are held. Then save ticket removal.
+        leased = {tuple(chunk) for chunk in json.loads(row['lease'])}
+        released = leased.difference(keep)
+        retained = leased.intersection(keep)
+        with ExitStack() as connections:
+            r = connection if connection is not None else connections.enter_context(closing(mc.rcon()))
             mc.flush_world(r)
-            leased = {tuple(chunk) for chunk in json.loads(row['lease'])}
-            if leased:
-                for cx, cz in sorted(leased & mc.forced_chunks(r)):
+            if released:
+                for cx, cz in sorted(released & mc.forced_chunks(r)):
                     mc.loaded_area._force(r, 'remove', cx, cz, cx, cz)
-                if leased & mc.forced_chunks(r):
+                if released & mc.forced_chunks(r):
                     raise mc.RconError('Job ticket cleanup incomplete. Resume or cancel to retry.')
                 mc.flush_world(r)
         with db:
-            db.execute('UPDATE job SET checkpoint=?, lease=NULL, pending_until=? WHERE id=?',
-                       (next_command, row['pending_until'] if retain_pending else None, job_id))
+            db.execute('UPDATE job SET checkpoint=?, lease=?, pending_until=? WHERE id=?',
+                       (next_command, json.dumps(sorted(retained)) if retained else None,
+                        row['pending_until'] if retain_pending else None, job_id))
 
     def _place(self, db, job_id):
         row = self._read(db, job_id)
@@ -266,24 +269,32 @@ class Jobs:
         if other:
             raise ValueError(f'Resume or cancel job {other["id"]} to recover its tickets first')
         self._settle(db, job_id, row['checkpoint'], retain_pending=True)
+        ready = set()
 
         while True:
             row = self._read(db, job_id)
             if row['checkpoint'] == row['total'] or row['cancel']:
+                self._settle(db, job_id, row['checkpoint'], retain_pending=True)
                 state = 'completed' if row['checkpoint'] == row['total'] else 'cancelled'
                 with db:
                     db.execute('UPDATE job SET state=? WHERE id=?', (state, job_id))
                 return
             first = row['checkpoint']
             batch = db.execute('SELECT * FROM command WHERE job_id=? AND seq>=? ORDER BY seq LIMIT ?',
-                               (job_id, first, BATCH_SIZE)).fetchall()
+                               (job_id, first, BATCH_SIZE + 1)).fetchall()
+            keep = set()
+            if len(batch) > BATCH_SIZE:
+                following = batch.pop()
+                keep.add((following['cx'], following['cz']))
             chunks = {(command['cx'], command['cz']) for command in batch}
-            area = mc.loaded_area(*((x * 16, z * 16, x * 16, z * 16) for x, z in chunks))
+            missing = chunks - ready
+            leased = {tuple(chunk) for chunk in json.loads(row['lease'] or '[]')}
 
             def record(regions):
+                new = leased | {(x, z) for x, z, _, _ in regions}
                 with db:
                     db.execute('UPDATE job SET lease=?, pending_until=? WHERE id=?',
-                               (json.dumps([(x, z) for x, z, _, _ in regions]), first + len(batch), job_id))
+                               (json.dumps(sorted(new)), first + len(batch), job_id))
 
             next_command = first
             failed = True
@@ -291,9 +302,14 @@ class Jobs:
             def cancelled():
                 return self._read(db, job_id)['cancel']
 
-            try:
-                area._load_chunks(remember=record, cancelled=cancelled)
-                with closing(mc.rcon()) as r:
+            with ExitStack() as connection:
+                try:
+                    if missing:
+                        area = mc.loaded_area(*((x * 16, z * 16, x * 16, z * 16) for x, z in missing))
+                        area._load_chunks(remember=record, cancelled=cancelled)
+                    else:
+                        record(())
+                    r = connection.enter_context(closing(mc.rcon()))
                     for command in batch:
                         if cancelled():
                             break
@@ -307,6 +323,12 @@ class Jobs:
                         elif not reply.startswith(('Successfully filled ', 'No blocks were filled', 'Changed the block')):
                             raise mc.RconError(f'{line}: {reply or "no RCON result"}')
                         next_command += 1
-                failed = False
-            finally:
-                self._settle(db, job_id, next_command, retain_pending=failed)
+                    failed = False
+                finally:
+                    # Only carry a ready ticket if the next ordered batch starts
+                    # there. Cancellation, errors and recovery settle the whole lease.
+                    ready = chunks & keep if not failed and next_command == first + len(batch) else set()
+                    if failed:
+                        connection.close()
+                    self._settle(db, job_id, next_command, keep=ready, connection=None if failed else r,
+                                 retain_pending=failed)

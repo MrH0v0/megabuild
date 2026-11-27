@@ -52,6 +52,9 @@ if label in ('initial', 'resume'):
         def traced(line):
             global count
             reply = send(line)
+            if line.startswith(('forceload add ', 'forceload remove ')):
+                with (evidence / f'{label}-tickets.jsonl').open('a', encoding='utf-8') as out:
+                    out.write(json.dumps([line, reply]) + '\\n')
             if line.startswith(('fill ', 'setblock ')) and line.endswith(' strict'):
                 count += 1
                 receipt.write(json.dumps([line, reply]) + '\\n')
@@ -147,7 +150,7 @@ def expected_prefix(shape, confirmed):
     return expected
 
 
-def run(java, jar, eula):
+def run(java, jar, eula, *, kill_server=False):
     EVIDENCE.mkdir(parents=True, exist_ok=True)
     directory = Path(mkdtemp(prefix='batch-recovery-', dir=EVIDENCE))
     assert 'eula=true' in eula.read_text(encoding='utf-8').splitlines()
@@ -174,7 +177,7 @@ def run(java, jar, eula):
         colors.write_text(json.dumps(PALETTE), encoding='utf-8')
         baseline = {(ORIGIN[0] >> 4, ORIGIN[2] >> 4), (0, 0)}
 
-        with vanilla(mc, java, jar, directory, 'vanilla-before'):
+        with vanilla(mc, java, jar, directory, 'vanilla-before', allow_forced_exit=kill_server) as proc:
             for cx, cz in baseline:
                 assert mc.cmd(f'forceload add {cx * 16} {cz * 16}').startswith('Marked')
             assert tickets(mc) == baseline
@@ -199,15 +202,25 @@ def run(java, jar, eula):
             assert 0 < checkpoint < len(partial) <= crash['pending_until'] < crash['total_commands']
             orphaned = tickets(mc)
             assert baseline < orphaned
+            retained = tuple(int(partial[checkpoint][0].split()[axis]) >> 4 for axis in (1, 3))
+            last_saved = tuple(int(partial[checkpoint - 1][0].split()[axis]) >> 4 for axis in (1, 3))
+            assert retained == last_saved and retained in orphaned - baseline
+            lines = (directory / 'initial-tickets.jsonl').read_text(encoding='utf-8').splitlines()
+            x, z = (coordinate * 16 for coordinate in retained)
+            assert sum(json.loads(line)[0] == f'forceload add {x} {z} {x + 15} {z + 15}' for line in lines) == 1
             print(f'Interrupted after {len(partial)} responses at checkpoint {checkpoint}', flush=True)
+            if kill_server:
+                proc.kill()
+                assert proc.wait(timeout=30) != 0
 
-        prefix = expected_prefix(array.shape, partial)
+        prefix = expected_prefix(array.shape, partial[:checkpoint] if kill_server else partial)
         readback(mc, ORIGIN, prefix, PALETTE)
         # Restart uses the durable plan even after the original inputs are gone.
         tile.unlink()
         colors.unlink()
         with vanilla(mc, java, jar, directory, 'vanilla-resume'):
-            assert tickets(mc) == orphaned
+            restarted_tickets = tickets(mc)
+            assert restarted_tickets == (baseline | {retained} if kill_server else orphaned)
             resume_started = time.perf_counter()
             final = json.loads(finish(launch(directory, 'resume', ('--resume', job_id)),
                                       directory, 'resume', timeout=180).splitlines()[-1])
@@ -228,8 +241,10 @@ def run(java, jar, eula):
             'seed': SEED, 'material_cell_shape': [8, 4, 8],
             'total_commands': final['checkpoint'], 'checkpoint_before_crash': checkpoint,
             'acknowledged_before_crash': len(partial), 'cells_written_before_resume': int((prefix >= 0).sum()),
+            'abrupt_server_exit': kill_server, 'ticket_reused_across_checkpoint': retained,
             'replayed_commands': replay, 'commands_on_resume': len(resumed), 'mismatched_voxels': 0,
             'original_tickets': sorted(baseline), 'temporary_tickets_after_crash': sorted(orphaned - baseline),
+            'tickets_before_resume': sorted(restarted_tickets),
             'tickets_after_final_restart': sorted(baseline), 'sync_smoke': sync,
             'submit_seconds': round(submit_seconds, 3), 'submit_to_fault_seconds': round(initial_seconds, 3),
             'fault_to_resume_seconds': round(resume_started - killed, 3),
@@ -246,7 +261,9 @@ if __name__ == '__main__':
     parser.add_argument('--java', type=Path, default=next(iter(INSTALL.glob('java25/*/bin/java.exe')), None))
     parser.add_argument('--jar', type=Path, default=INSTALL / f'server-{VERSION}.jar')
     parser.add_argument('--eula', type=Path, default=INSTALL / 'toolchain-audit/instance/server/eula.txt')
+    parser.add_argument('--kill-server', action='store_true',
+                        help='also terminate the disposable JVM without a final save')
     args = parser.parse_args()
     if args.java is None:
         parser.error('Supply the Java executable with --java')
-    run(args.java.resolve(), args.jar.resolve(), args.eula.resolve())
+    run(args.java.resolve(), args.jar.resolve(), args.eula.resolve(), kill_server=args.kill_server)

@@ -7,7 +7,9 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import sqlite3
 from tempfile import mkdtemp
+from threading import local
 from time import perf_counter
 from unittest.mock import patch
 
@@ -22,9 +24,9 @@ SHAPE = (128, 64, 128)
 CASES = {'8x4x8': (8, 4, 8), '4x2x4': (4, 2, 4), 'random': (1, 1, 1)}
 
 
-def make_tile(cell):
+def make_tile(cell, shape):
     rng = np.random.default_rng(SEED)
-    ids = rng.integers(len(PALETTE), size=tuple(n // c for n, c in zip(SHAPE, cell)), dtype=np.uint8)
+    ids = rng.integers(len(PALETTE), size=tuple(n // c for n, c in zip(shape, cell)), dtype=np.uint8)
     for axis, size in enumerate(cell):
         ids = np.repeat(ids, size, axis=axis)
     return ids
@@ -51,16 +53,55 @@ def readback(mc, expected):
 
 
 @contextmanager
-def time_job(mc, jobs, directory):
+def time_job(mc, jobs, directory, *, detail):
     """Observe production calls only in this process and keep phase timings disjoint."""
     seconds, counts = Counter(), Counter()
     info = {'seconds': seconds, 'counts': counts}
     resume, place = jobs.Jobs.resume, jobs.Jobs._place
     load, settle = mc.loaded_area._load_chunks, jobs.Jobs._settle
     connect, status = mc.rcon, jobs.Jobs.status
+    auth = mc.Rcon.__init__
+    scope = local()
+    detail_seconds, detail_counts = Counter(), Counter()
+    info.update(detail_seconds=detail_seconds, detail_counts=detail_counts)
     phase = None
-    removed = False
+    flushed = False
     last_progress = perf_counter()
+
+    def measured(key, function, *args, **kwargs):
+        if not getattr(scope, 'worker', False):
+            return function(*args, **kwargs)
+        started = perf_counter()
+        try:
+            return function(*args, **kwargs)
+        finally:
+            detail_seconds[key] += perf_counter() - started
+            detail_counts[key] += 1
+
+    class Cursor(sqlite3.Cursor):
+        def fetchone(self):
+            return measured('sqlite_read', super().fetchone)
+
+        def fetchall(self):
+            return measured('sqlite_read', super().fetchall)
+
+    class Connection(sqlite3.Connection):
+        def execute(self, sql, *args):
+            key = {'SELECT': 'sqlite_read', 'INSERT': 'sqlite_write',
+                   'UPDATE': 'sqlite_write'}.get(sql.split(None, 1)[0])
+            execute = self.cursor(factory=Cursor).execute
+            return measured(key, execute, sql, *args) if key else execute(sql, *args)
+
+        def __exit__(self, exc_type, *args):
+            if exc_type is None and self.in_transaction:
+                return measured('sqlite_commit', super().__exit__, exc_type, *args)
+            return super().__exit__(exc_type, *args)
+
+    def open_db(*args, **kwargs):
+        return original_connect(*args, factory=Connection, **kwargs)
+
+    def timed_auth(connection, *args, **kwargs):
+        measured('rcon_handshake', auth, connection, *args, **kwargs)
 
     def start_array(manager, *args, **kwargs):
         info['plan_start'] = perf_counter()
@@ -72,9 +113,11 @@ def time_job(mc, jobs, directory):
 
     def timed_place(manager, db, job_id):
         started = perf_counter()
+        scope.worker = True
         try:
             return place(manager, db, job_id)
         finally:
+            scope.worker = False
             seconds['worker'] = perf_counter() - started
 
     def timed_load(area, **kwargs):
@@ -89,8 +132,8 @@ def time_job(mc, jobs, directory):
             seconds['load'] += perf_counter() - started
 
     def timed_settle(*args, **kwargs):
-        nonlocal phase, removed
-        phase, removed = 'settle', False
+        nonlocal phase, flushed
+        phase, flushed = 'settle', False
         try:
             return settle(*args, **kwargs)
         finally:
@@ -101,16 +144,16 @@ def time_job(mc, jobs, directory):
         send = connection.command
 
         def timed_command(line):
-            nonlocal removed
+            nonlocal flushed
             if line.startswith(('fill ', 'setblock ')):
                 key = 'write'
             elif line.startswith('execute if block '):
                 key = 'write_verify'
             elif line == 'save-all flush' and phase == 'settle':
-                key = 'save_tickets' if removed else 'save_geometry'
+                key = 'save_tickets' if flushed else 'save_geometry'
+                flushed = True
             elif line.startswith('forceload ') and phase == 'settle':
                 key = 'ticket_cleanup'
-                removed |= line.startswith('forceload remove ')
             else:
                 return send(line)
             started = perf_counter()
@@ -139,6 +182,7 @@ def time_job(mc, jobs, directory):
         return result
 
     original_start = jobs.Jobs.start_array
+    original_connect = sqlite3.connect
     with ExitStack() as stack:
         stack.enter_context(patch.object(jobs.Jobs, 'start_array', start_array))
         stack.enter_context(patch.object(jobs.Jobs, 'resume', timed_resume))
@@ -147,10 +191,13 @@ def time_job(mc, jobs, directory):
         stack.enter_context(patch.object(jobs.Jobs, 'status', progress))
         stack.enter_context(patch.object(mc.loaded_area, '_load_chunks', timed_load))
         stack.enter_context(patch.object(mc, 'rcon', timed_connect))
+        if detail:
+            stack.enter_context(patch.object(mc.Rcon, '__init__', timed_auth))
+            stack.enter_context(patch.object(sqlite3, 'connect', open_db))
         yield info
 
 
-def run_case(name, destination, java, jar, eula, lab, batch, jobs):
+def run_case(name, shape, destination, java, jar, eula, lab, batch, jobs):
     directory = destination / name
     directory.mkdir()
     server = directory / 'server'
@@ -166,7 +213,7 @@ def run_case(name, destination, java, jar, eula, lab, batch, jobs):
                   'enable-query': 'false', 'enable-management-server': 'false'})
     mc.write_props(props)
 
-    expected = make_tile(CASES[name])
+    expected = make_tile(CASES[name], shape)
     tile, palette = directory / 'tile.npy', directory / 'palette.json'
     np.save(tile, expected)
     palette.write_text(json.dumps(PALETTE), encoding='utf-8')
@@ -176,7 +223,7 @@ def run_case(name, destination, java, jar, eula, lab, batch, jobs):
         for x, z in sorted(baseline):
             assert mc.cmd(f'forceload add {x * 16} {z * 16}').startswith('Marked')
         assert tickets(mc) == baseline
-        with time_job(mc, jobs, directory) as timing:
+        with time_job(mc, jobs, directory, detail=shape != SHAPE) as timing:
             started = perf_counter()
             code = batch.main([str(tile), str(palette), *map(str, ORIGIN), '--durable'])
             cli_seconds = perf_counter() - started
@@ -197,11 +244,13 @@ def run_case(name, destination, java, jar, eula, lab, batch, jobs):
     seconds, counts = timing['seconds'], timing['counts']
     seconds['worker_other'] = seconds['worker'] - sum(seconds[key] for key in phases[1:])
     report = {
-        'case': name, 'version': VERSION, 'numpy': np.__version__, 'shape': SHAPE, 'origin': ORIGIN,
+        'case': name, 'version': VERSION, 'numpy': np.__version__, 'shape': expected.shape, 'origin': ORIGIN,
         'seed': SEED, 'cell': CASES[name], 'batch_size': jobs.BATCH_SIZE,
         'material_counts': dict(zip(PALETTE, np.bincount(expected.ravel(), minlength=len(PALETTE)).tolist())),
         'seconds': {key: round(seconds[key], 6) for key in (*phases, 'worker', 'worker_other')},
         'counts': {key: counts[key] for key in phases if key != 'plan'},
+        'worker_detail_seconds': {key: round(value, 6) for key, value in timing['detail_seconds'].items()},
+        'worker_detail_counts': dict(timing['detail_counts']),
         'cli_seconds': round(cli_seconds, 6), 'readback_seconds': round(readback_seconds, 6),
         'job': final, 'initial_tickets': sorted(baseline), 'final_tickets': sorted(final_tickets),
         'restarted_tickets': sorted(restarted_tickets), 'accuracy': accuracy,
@@ -220,6 +269,7 @@ def main():
     parser.add_argument('--jar', type=Path, default=INSTALL / f'server-{VERSION}.jar')
     parser.add_argument('--eula', type=Path, default=INSTALL / 'toolchain-audit/instance/server/eula.txt')
     parser.add_argument('--case', nargs='+', choices=CASES, default=list(CASES))
+    parser.add_argument('--short', action='store_true', help='measure 65,536 voxels over eight chunks')
     args = parser.parse_args()
     if args.java is None:
         parser.error('Supply the Java executable with --java')
@@ -239,8 +289,9 @@ def main():
     EVIDENCE.mkdir(parents=True, exist_ok=True)
     destination = Path(mkdtemp(prefix='batch-precision-', dir=EVIDENCE))
     print(f'Evidence in {destination}', flush=True)
+    shape = (64, 32, 32) if args.short else SHAPE
     for name in args.case:
-        run_case(name, destination, args.java.resolve(), args.jar.resolve(), eula, lab, batch, jobs)
+        run_case(name, shape, destination, args.java.resolve(), args.jar.resolve(), eula, lab, batch, jobs)
 
 
 if __name__ == '__main__':
