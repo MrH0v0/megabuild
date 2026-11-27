@@ -64,3 +64,13 @@ def test_rcon_closes_failed_auth_connection(monkeypatch):
     with pytest.raises(mc.RconError, match='auth failed'):
         mc.Rcon('localhost', 1, 'fixture')
     assert sock.closed
+
+
+def test_unconfigured_server_does_not_contact_the_default_port(monkeypatch):
+    monkeypatch.setattr(mc, 'read_props', lambda: {})
+
+    def unexpected_connection(*args, **kwargs):
+        pytest.fail('Unconfigured instance contacted a different local server')
+
+    monkeypatch.setattr(socket, 'create_connection', unexpected_connection)
+    assert mc.is_running() is False
