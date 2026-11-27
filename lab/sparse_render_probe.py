@@ -19,12 +19,14 @@ BOUNDS = {
 
 RENDER = """
 import hashlib, json, sys, time
+from contextlib import nullcontext
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 import mc
 
 report = {}
 mc.is_running = lambda: False  # the parent holds the fixture's offline world lock
+mc.worldfiles.offline_world = lambda world: nullcontext()
 start = time.perf_counter()
 try:
     raw, path, info = mc.render_view(*map(int, sys.argv[4:]), view='south',
@@ -123,8 +125,10 @@ def main():
             for style in ('flat', 'textured'):
                 process = subprocess.run(
                     [sys.executable, '-X', 'utf8', '-c', RENDER, str(ROOT / 'mcp_minecraft'),
-                     str(destination), style, *map(str, bounds)], check=True, capture_output=True,
+                    str(destination), style, *map(str, bounds)], capture_output=True,
                 )
+                if process.returncode:
+                    raise RuntimeError(process.stderr.decode('utf-8', 'replace'))
                 result[name][style] = json.loads(process.stdout)
     (out / 'report.json').write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
     print(json.dumps(result), flush=True)

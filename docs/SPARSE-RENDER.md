@@ -26,3 +26,15 @@ python -X utf8 lab/sparse_render_probe.py --fixture mcserver/maintainer-audit/re
 ```
 
 稀疏区块段入口与当前 MCP 工具参数兼容，正交纹理和大范围支持可以单独向上游审查。
+
+## 世界读取版本
+
+用真实 26.3 服务端在两个区块先写黄金块，读取第一个区块后将两处都改成石头并存盘。旧版在一次渲染中出版了左金右石的混合图。当次写入也验证了无前置条件的覆盖行为。基准证据在 `mcserver/maintainer-audit/state-audit-phq5hzyh/report.json`。
+
+渲染现在持有 MCB 世界操作锁，并要求在线服务端确认 `save-all flush`。读取期间记录原始 Anvil 区块数据的 SHA-256，出图前复核占用表和区块签名。若区块在扫描期间变化，报告可重试错误并丢弃画面。成功图像返回 `world_revision`，它绑定世界、维度、取景范围和水平覆盖区块。签名覆盖整个相交区块，旁侧方块或区块元数据的更新也可能触发重试。
+
+同一注入在新实现中明确拒绝发布，目录新增 PNG 数为零。重新渲染后两处都是石头，前后版本号不同。两次稳定渲染从 0.478/0.448 秒变为 0.086/0.052 秒，含移除固定的 0.4 秒等待。离线宽景的重复数据校验前后各测一次，0.276 秒 / 37.0 MiB 变为 0.341 秒 / 38.2 MiB，像素一致。证据在 `mcserver/maintainer-audit/state-audit-3cq3kqyv/` 和取景基准内的 `snapshot-locked/`。
+
+```powershell
+python -X utf8 lab/world_state_probe.py
+```

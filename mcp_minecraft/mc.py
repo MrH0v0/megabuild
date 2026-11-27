@@ -9,6 +9,7 @@ Everything is auto-detected; override with environment variables:
 import glob, io, json, math, os, platform, re, secrets, shutil, socket, struct, subprocess, sys, tempfile, time, uuid, zipfile
 from collections import Counter
 from contextlib import closing, ExitStack
+from hashlib import sha256
 from itertools import chain
 from pathlib import Path
 
@@ -759,6 +760,9 @@ class WorldReader:
         self.chunks = {}
         self.strict = strict
 
+    def _read_chunk(self, path, cx, cz):
+        return nbt.read_chunk(path, cx & 31, cz & 31)
+
     def chunk(self, cx, cz):
         key = (cx, cz)
         if key in self.chunks:
@@ -767,7 +771,7 @@ class WorldReader:
         res = None
         if os.path.exists(path):
             try:
-                c = nbt.read_chunk(path, cx & 31, cz & 31)
+                c = self._read_chunk(path, cx, cz)
             except FileNotFoundError:
                 c = None
             except Exception as exc:
@@ -817,8 +821,7 @@ class WorldReader:
             out[dx:dx + w, dy:dy + h, dz:dz + d] = remap[indices]
         return out, list(gidx)
 
-    def sections(self, x1, y1, z1, x2, y2, z2, *, depth_axis=None, high_first=True):
-        """Stream sparse sections, optionally ordered along chunk axis X or Z."""
+    def _allocated_chunks(self, x1, z1, x2, z2):
         min_x, max_x, min_z, max_z = x1 >> 4, x2 >> 4, z1 >> 4, z2 >> 4
         rx1, rx2, rz1, rz2 = x1 >> 9, x2 >> 9, z1 >> 9, z2 >> 9
         if (rx2 - rx1 + 1) * (rz2 - rz1 + 1) <= 32:
@@ -836,7 +839,6 @@ class WorldReader:
             except FileNotFoundError:
                 return
 
-        chunks = []
         for rx, rz in regions:
             path = os.path.join(self.rdir, f'r.{rx}.{rz}.mca')
             try:
@@ -850,7 +852,11 @@ class WorldReader:
             for x, z in slots:
                 cx, cz = rx * 32 + x, rz * 32 + z
                 if min_x <= cx <= max_x and min_z <= cz <= max_z:
-                    chunks.append((cx, cz))
+                    yield cx, cz
+
+    def sections(self, x1, y1, z1, x2, y2, z2, *, depth_axis=None, high_first=True):
+        """Stream sparse sections, optionally ordered along chunk axis X or Z."""
+        chunks = list(self._allocated_chunks(x1, z1, x2, z2))
         if depth_axis is not None:
             chunks.sort(key=lambda pair: pair[depth_axis], reverse=high_first)
         yield from self._box_sections(x1, y1, z1, x2, y2, z2, retain_chunks=False, chunks=chunks)
@@ -933,6 +939,59 @@ class WorldReader:
             current[higher] = column_y[higher]
             blocks[area][higher] = remap[local[higher]]
         return heights, blocks, list(palette_index)
+
+
+class WorldSnapshot(WorldReader):
+    """A bounded capture validated against the exact Anvil payload bytes it read."""
+
+    def __init__(self, bounds, dimension):
+        super().__init__(dimension=dimension)
+        self.bounds = bounds
+        x1, _, z1, x2, _, z2 = bounds
+        self.footprint = (x1, z1, x2, z2)
+        self.identity = self._identity()
+        self.keys = tuple(super()._allocated_chunks(*self.footprint))
+        self.signatures = {}
+
+    def _identity(self):
+        path = Path(self.wdir).resolve()
+        try:
+            stat = path.stat()
+            return str(path), stat.st_dev, stat.st_ino
+        except FileNotFoundError:
+            return str(path), None, None
+
+    def _allocated_chunks(self, x1, z1, x2, z2):
+        return ((x, z) for x, z in self.keys if x1 >> 4 <= x <= x2 >> 4 and z1 >> 4 <= z <= z2 >> 4)
+
+    def _read_chunk(self, path, cx, cz):
+        payload = nbt.chunk_payload(path, cx, cz)
+        if payload is not None:
+            self.signatures[cx, cz] = sha256(payload).digest()
+        return nbt.decode_chunk(payload)
+
+    def _box_sections(self, x1, y1, z1, x2, y2, z2, *, retain_chunks=True, chunks=None):
+        if chunks is None:
+            chunks = self._allocated_chunks(x1, z1, x2, z2)
+        yield from super()._box_sections(x1, y1, z1, x2, y2, z2, retain_chunks=retain_chunks, chunks=chunks)
+
+    def revision(self):
+        message = 'World changed during capture. Refresh the snapshot and retry.'
+        current = set(super()._allocated_chunks(*self.footprint))
+        if self._identity() != self.identity or current != set(self.keys) or current != self.signatures.keys():
+            raise ValueError(message)
+        revision = sha256(json.dumps([self.identity, self.dimension, self.bounds]).encode())
+        for cx, cz in sorted(current):
+            path = os.path.join(self.rdir, f'r.{cx >> 5}.{cz >> 5}.mca')
+            try:
+                payload = nbt.chunk_payload(path, cx, cz)
+            except (OSError, ValueError) as exc:
+                raise ValueError(message) from exc
+            if payload is None or sha256(payload).digest() != self.signatures[cx, cz]:
+                raise ValueError(message)
+            revision.update(f'{cx},{cz}:'.encode())
+            revision.update(self.signatures[cx, cz])
+        return revision.hexdigest()
 
 
 def describe_box(x1, y1, z1, x2, y2, z2, mode='summary', limit=400, *, dimension='minecraft:overworld'):
@@ -1023,10 +1082,19 @@ def render_view(x1, y1, z1, x2, y2, z2, view='iso', rotation=0, max_px=1400, sty
     if view == 'top' and width * depth > 12_000_000:
         raise ValueError('top canvas too large; split the bounds')
 
-    reader = WorldReader(dimension=dimension)
-    if is_running():
-        cmd('save-all flush')
-        time.sleep(0.4)
+    bounds = (x1, y1, z1, x2, y2, z2)
+    with worldfiles.instance_lock(SERVER_DIR), ExitStack() as resources:
+        if is_running():
+            with closing(rcon()) as connection:
+                flush_world(connection)
+        else:
+            resources.enter_context(worldfiles.offline_world(Path(world_dir())))
+        reader = WorldSnapshot(bounds, dimension)
+        return _render_snapshot(reader, bounds, view, rotation, max_px, style, camera, scale)
+
+
+def _render_snapshot(reader, bounds, view, rotation, max_px, style, camera, scale):
+    x1, y1, z1, x2, y2, z2 = bounds
     from PIL import Image
     if view == 'top':
         ys, ids, pal = reader.column_tops(x1, y1, z1, x2, y2, z2)
@@ -1110,6 +1178,7 @@ def render_view(x1, y1, z1, x2, y2, z2, view='iso', rotation=0, max_px=1400, sty
     if max(im.size) > max_px:
         s = max_px / max(im.size)
         im = im.resize((max(1, int(im.width * s)), max(1, int(im.height * s))), Image.LANCZOS)
+    revision = reader.revision()
     bio = io.BytesIO()
     im.save(bio, 'PNG')
     path = os.path.join(SERVER_DIR, 'renders')
@@ -1119,7 +1188,7 @@ def render_view(x1, y1, z1, x2, y2, z2, view='iso', rotation=0, max_px=1400, sty
                                      suffix='.png', delete=False) as saved:
         saved.write(raw)
     info = {'view': view, 'style': style, 'requested_style': requested_style,
-            'bounds': [x1, y1, z1, x2, y2, z2], 'pixels': list(im.size), 'dimension': reader.dimension}
+            'bounds': list(bounds), 'pixels': list(im.size), 'dimension': reader.dimension, 'world_revision': revision}
     if camera:
         info['camera'] = camera
     elif axes:

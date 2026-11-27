@@ -152,7 +152,7 @@ def test_elevation_keeps_half_block_height_and_world_axes(tmp_path, monkeypatch)
 
 def _uniform_chunks(server, chunks):
     region = server / 'world' / 'region'
-    region.mkdir(parents=True)
+    region.mkdir(parents=True, exist_ok=True)
     nbt = mc.nbt
     mc.nbt.write_region(region / 'r.0.0.mca', {
         location: nbt.dumps({'sections': nbt.List(nbt.TAG_COMPOUND, [{
@@ -160,6 +160,48 @@ def _uniform_chunks(server, chunks):
         }])})
         for location, state in chunks.items()
     })
+
+
+def test_render_rejects_chunk_rewritten_during_capture(tmp_path, monkeypatch):
+    monkeypatch.setattr(mc, 'SERVER_DIR', str(tmp_path))
+    monkeypatch.setattr(mc, 'is_running', lambda: False)
+    bounds = (0, 0, 0, 31, 0, 0)
+    _uniform_chunks(tmp_path, {(0, 0): 'minecraft:gold_block', (1, 0): 'minecraft:gold_block'})
+    before = mc.render_view(*bounds, view='south', style='flat')[2]['world_revision']
+    original = mc.WorldReader.chunk
+
+    def mutate_after_first_read(reader, cx, cz):
+        chunk = original(reader, cx, cz)
+        if (cx, cz) == (0, 0):
+            _uniform_chunks(tmp_path, {(0, 0): 'minecraft:stone', (1, 0): 'minecraft:stone'})
+        return chunk
+
+    published = set((tmp_path / 'renders').glob('*.png'))
+    with monkeypatch.context() as changes:
+        changes.setattr(mc.WorldReader, 'chunk', mutate_after_first_read)
+        with pytest.raises(ValueError, match='World changed during capture'):
+            mc.render_view(*bounds, view='south', style='flat')
+    assert set((tmp_path / 'renders').glob('*.png')) == published
+    after = mc.render_view(*bounds, view='south', style='flat')[2]['world_revision']
+    assert before != after
+    assert mc.render_view(*bounds, view='top')[2]['world_revision'] == after
+
+
+def test_online_render_requires_acknowledged_save(tmp_path, monkeypatch):
+    class RejectedSave:
+        def command(self, command):
+            assert command == 'save-all flush'
+            return 'Could not save the game'
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(mc, 'SERVER_DIR', str(tmp_path))
+    monkeypatch.setattr(mc, 'is_running', lambda: True)
+    monkeypatch.setattr(mc, 'rcon', RejectedSave)
+    with pytest.raises(mc.RconError, match='Could not flush'):
+        mc.render_view(0, 0, 0, 0, 0, 0, view='top')
+    assert not (tmp_path / 'renders').exists()
 
 
 @pytest.mark.parametrize(('view', 'expected'), [
