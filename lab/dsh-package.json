@@ -1,0 +1,11 @@
+{
+  "private": true,
+  "engines": {
+    "node": ">=24.9.0"
+  },
+  "dependencies": {
+    "@deepseek-ai/dsh": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-mcp-client": "0.2.2-rc.5",
+    "yaml": "2.9.1"
+  }
+}
