@@ -350,7 +350,7 @@ def render(ids, palette, a=8, sky=True, rotation=0, shadow=True):
         ids = np.rot90(ids, rotation, axes=(0, 2))
     W, H, D = ids.shape
     sp = Sprites(a, rotation)
-    passthru = np.array([parse(s)[0] in ('air', 'cave_air', 'void_air') for s in palette])
+    passthru = np.array([parse(s)[0] in mc.INVISIBLE for s in palette])
     full = np.array([not any(w in s for w in PLANT_WORDS + FLAT_WORDS + THIN_WORDS + (
         'leaves', 'water', 'lava', 'slab', 'stairs', 'snow[', 'lantern', 'glass', 'dirt_path')) for s in palette]) & ~passthru
     nz = ~passthru[ids]
