@@ -191,10 +191,22 @@ def t_fill(x1, y1, z1, x2, y2, z2, block, mode='replace', replace_only=None):
 @tool('place_blocks', 'Place a list of single blocks: [[x,y,z,"block"], ...]. Uses setblock. '
       'Good for details (lanterns, stairs with facing, flowers). Fences/walls/panes are connected automatically, '
       'leaves get persistent=true unless given.',
-      {'blocks': {'type': 'array', 'items': {'type': 'array'}},
-       'mode': {'type': 'string', 'description': 'replace | keep | destroy'}}, ('blocks',))
+      {'blocks': {'type': 'array', 'items': {'type': 'array', 'minItems': 4, 'maxItems': 4,
+                                           'prefixItems': [INT, INT, INT, {'type': 'string', 'minLength': 1}]}},
+       'mode': {'type': 'string', 'enum': ['replace', 'keep', 'destroy']}}, ('blocks',))
 def t_place(blocks, mode='replace'):
-    blocks = [[int(b[0]), int(b[1]), int(b[2]), mc.normalize_block(str(b[3]))] for b in blocks]
+    if not isinstance(blocks, (list, tuple)) or mode not in ('replace', 'keep', 'destroy'):
+        raise ToolError('Expected a block array and a mode of replace, keep or destroy')
+    normalized = []
+    for index, block in enumerate(blocks):
+        if (not isinstance(block, (list, tuple)) or len(block) != 4
+                or any(type(axis) is not int for axis in block[:3])
+                or not isinstance(block[3], str) or not block[3].strip()):
+            raise ToolError(f'blocks[{index}] must contain three integer coordinates and a block name')
+        normalized.append((*block[:3], mc.normalize_block(block[3])))
+    blocks = normalized
+    if not blocks:
+        return text('0/0 placed')
     commands = [f'setblock {b[0]} {b[1]} {b[2]} {b[3]}' + ('' if mode == 'replace' else f' {mode}') for b in blocks]
     chunks = {(b[0] >> 4, b[2] >> 4) for b in blocks}
     with mc.loaded_area(*[(cx * 16, cz * 16, cx * 16 + 15, cz * 16 + 15) for cx, cz in chunks]):

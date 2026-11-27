@@ -149,3 +149,15 @@ def test_long_row_splits_at_vanilla_fill_limit(monkeypatch):
     report = mc.place_array(0, 64, 0, np.zeros((32_769, 1, 1), np.uint8), ['stone'])
     assert sent == ['fill 0 64 0 32767 64 0 minecraft:stone', 'setblock 32768 64 0 minecraft:stone']
     assert report['commands'] == 2 and report['error_count'] == 0
+
+
+def test_place_blocks_rejects_non_integer_coordinates_before_any_write(monkeypatch):
+    import mcp_server
+
+    def unexpected_write(*args):
+        pytest.fail('Invalid or empty block list reached Minecraft')
+
+    monkeypatch.setattr(mc, 'loaded_area', unexpected_write)
+    with pytest.raises(mcp_server.ToolError, match=r'blocks\[1\].*integer coordinates'):
+        mcp_server.t_place([[0, 64, 0, 'stone'], [1.8, 64, 0, 'quartz_block']])
+    assert mcp_server.t_place([])[0]['text'] == '0/0 placed'
