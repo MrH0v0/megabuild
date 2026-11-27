@@ -91,6 +91,8 @@ def run(report):
         report['iso'] = render('iso', bounds, view='iso')
         report['south'] = render('south', bounds, view='south')
         report['east_section'] = render('east-section', box(0, 2021, -21, 1, 11, 2), view='east')
+        report['perspective'] = render('perspective', bounds, view='perspective', max_px=640,
+                                       camera={'position': [0.5, 2025, -9], 'target': [0.5, 2025, -21]})
         report['shape_image'] = render('shapes', box(-20, 2028, -20, 13, 3, 5))
         report['stair_top'] = render('stair-top', box(-15, Y, -17, 1, 1, 1), view='top')
         with Image.open(lab.STATE / 'audit-evidence' / f'{report["label"]}-stair-top.png') as im:

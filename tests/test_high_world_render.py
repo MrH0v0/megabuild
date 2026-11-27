@@ -116,3 +116,29 @@ def test_layer_map_rejects_ambiguous_palette(monkeypatch):
                         lambda *args: (np.arange(1, 72).reshape(71, 1, 1), ['air'] + ['x'] * 71))
     with pytest.raises(ValueError, match='too many block states'):
         mc.describe_box(0, 64, 0, 70, 64, 0, mode='layers')
+
+
+def test_perspective_sees_behind_a_half_block_from_a_high_eye(tmp_path, monkeypatch):
+    monkeypatch.setattr(mc, 'SERVER_DIR', str(tmp_path))
+    monkeypatch.setattr(mc, 'is_running', lambda: False)
+    monkeypatch.setattr(mc.WorldReader, 'box', lambda *args: (
+        np.array([[[1, 0, 2]]], dtype=np.int32),
+        ['minecraft:air', 'minecraft:gold_block', 'minecraft:quartz_slab'],
+    ))
+
+    def center(y):
+        camera = {'position': [-0.5, y, 2], 'target': [-0.5, y, -2]}
+        png, _, info = mc.render_view(-1, 2030, -2, -1, 2030, 0, view='perspective',
+                                      camera=camera, max_px=65)
+        assert info['camera']['position'] == camera['position']
+        with Image.open(io.BytesIO(png)) as im:
+            return im.getpixel((im.width // 2, im.height // 2))
+
+    assert center(2030.25) == (169, 165, 162)
+    assert center(2030.75) == (172, 144, 43)
+
+
+def test_perspective_rejects_missing_look_direction():
+    with pytest.raises(ValueError, match='position and target must differ'):
+        mc.render(0, 64, 0, 3, 64, 3, view='perspective',
+                  camera={'position': [2, 65, 1], 'target': [2, 65, 1]})

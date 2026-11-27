@@ -28,6 +28,11 @@ def tool(name, description, props=None, required=()):
 INT = {'type': 'integer'}
 BOX = {k: INT for k in ('x1', 'y1', 'z1', 'x2', 'y2', 'z2')}
 BOXREQ = ('x1', 'y1', 'z1', 'x2', 'y2', 'z2')
+VECTOR3 = {'type': 'array', 'items': {'type': 'number'}, 'minItems': 3, 'maxItems': 3}
+CAMERA = {'type': 'object', 'required': ['position', 'target'], 'additionalProperties': False,
+          'properties': {'position': VECTOR3, 'target': VECTOR3,
+                         'fov': {'type': 'number', 'minimum': 20, 'maximum': 110},
+                         'max_distance': {'type': 'number', 'minimum': 1, 'maximum': 512}}}
 
 
 def text(s):
@@ -251,14 +256,16 @@ def t_get1(x, y, z):
 @tool('render', 'Render a picture of a box from the world files so you can SEE the build. '
       'Use iso (default) for textured overview, top for a map, or north/east/south/west for axis-aligned elevations. '
       'The cardinal direction names the side you look from. Set equal start/end along the viewing axis for a section. '
-      'Rotation applies to iso. Map and elevations use approximate palette colors. '
+      'For perspective, set camera.position and camera.target as world [x,y,z] coordinates. '
+      'Camera position is the eye, not the feet. Only geometry within the input bounds is visible. '
+      'Rotation applies to iso. Other views are software projections with approximate palette colors. '
       'Returns a PNG, its saved path, and coordinate and image metadata.',
       dict(BOX, view={'type': 'string', 'enum': list(mc.RENDER_VIEWS)}, rotation=INT,
            style={'type': 'string', 'enum': ['textured', 'flat']},
-           max_px={'type': 'integer', 'minimum': 1, 'maximum': 2048}), BOXREQ)
-def t_render(x1, y1, z1, x2, y2, z2, view='iso', rotation=0, style='textured', max_px=1400):
+           max_px={'type': 'integer', 'minimum': 1, 'maximum': 2048}, camera=CAMERA), BOXREQ)
+def t_render(x1, y1, z1, x2, y2, z2, view='iso', rotation=0, style='textured', max_px=1400, camera=None):
     try:
-        png, path, info = mc.render_view(x1, y1, z1, x2, y2, z2, view, rotation, max_px, style)
+        png, path, info = mc.render_view(x1, y1, z1, x2, y2, z2, view, rotation, max_px, style, camera=camera)
     except ValueError as exc:
         raise ToolError(str(exc)) from exc
     return [{'type': 'image', 'data': base64.b64encode(png).decode(), 'mimeType': 'image/png'},
