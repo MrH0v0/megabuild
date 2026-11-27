@@ -211,13 +211,19 @@ def t_layers(x, y, z, legend, layers):
     return text(msg)
 
 
-@tool('clone', 'Copy a box to another place (destination = its lowest corner). Big boxes split automatically.',
+@tool('clone', 'Copy a box to another place (destination = its lowest corner). '
+      'Big boxes split automatically and must have disjoint source and destination.',
       dict(BOX, dx=INT, dy=INT, dz=INT, mode={'type': 'string', 'description': 'replace | masked (skip air) | move'}),
       BOXREQ + ('dx', 'dy', 'dz'))
 def t_clone(x1, y1, z1, x2, y2, z2, dx, dy, dz, mode='replace'):
     x1, x2 = sorted((x1, x2)); y1, y2 = sorted((y1, y2)); z1, z2 = sorted((z1, z2))
+    boxes = _split(x1, y1, z1, x2, y2, z2)
+    target_x2, target_y2, target_z2 = dx + x2 - x1, dy + y2 - y1, dz + z2 - z1
+    if len(boxes) > 1 and (dx <= x2 and x1 <= target_x2 and dy <= y2 and y1 <= target_y2
+                           and dz <= z2 and z1 <= target_z2):
+        raise ToolError('Overlapping clone would overwrite a source slice. Use a disjoint staging box.')
     commands = []
-    for b in _split(x1, y1, z1, x2, y2, z2):
+    for b in boxes:
         tx, ty, tz = dx + b[0] - x1, dy + b[1] - y1, dz + b[2] - z1
         if mode == 'masked':
             suffix = ' masked'
@@ -226,8 +232,13 @@ def t_clone(x1, y1, z1, x2, y2, z2, dx, dy, dz, mode='replace'):
         else:
             suffix = ''
         commands.append(f'clone {b[0]} {b[1]} {b[2]} {b[3]} {b[4]} {b[5]} {tx} {ty} {tz}{suffix}')
-    with mc.loaded_area((x1, z1, x2, z2), (dx, dz, dx + x2 - x1, dz + z2 - z1)):
+    with mc.loaded_area((x1, z1, x2, z2), (dx, dz, target_x2, target_z2)):
         res = mc.cmds(commands)
+    failures = [f'{c}: {o or "no RCON result"}' for c, o in res
+                if not o.startswith(('Successfully cloned ', 'No blocks were cloned'))]
+    if failures:
+        raise ToolError(f'{len(res) - len(failures)}/{len(commands)} clone commands succeeded or were no-ops.\n'
+                        + '\n'.join(failures[:10]))
     return text('\n'.join(o for _, o in res))
 
 
