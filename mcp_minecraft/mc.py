@@ -331,34 +331,70 @@ class loaded_area:
                 for b in range(cz1, cz2 + 1, 16):
                     self.areas.append((a, b, min(a + 15, cx2), min(b + 15, cz2)))
 
+    @staticmethod
+    def _force(r, action, a, b, c, d):
+        return r.command(f'forceload {action} {a * 16} {b * 16} {c * 16 + 15} {d * 16 + 15}')
+
+    def _remove(self, r):
+        for area in self.added:
+            self._force(r, 'remove', *area)
+
     def __enter__(self):
+        self.added = []
         r = rcon()
         try:
             already = r.command('forceload query')
-            self.prev = set(re.findall(r'\[(-?\d+), (-?\d+)\]', already))
-            for (a, b, c, d) in self.areas:
-                r.command(f'forceload add {a * 16} {b * 16} {c * 16 + 15} {d * 16 + 15}')
-            t0 = time.time()
-            pending = [(cx, cz) for (a, b, c, d) in self.areas for cx in range(a, c + 1) for cz in range(b, d + 1)]
-            while pending and time.time() - t0 < 30:
-                pending = [(cx, cz) for (cx, cz) in pending
-                           if 'passed' not in r.command(f'execute if loaded {cx * 16} 0 {cz * 16}').lower()]
+            reserved = {(int(x), int(z)) for x, z in re.findall(r'\[(-?\d+), (-?\d+)\]', already)}
+            expected = re.search(r'(\d+) force loaded chunks', already)
+            if expected and int(expected[1]) != len(reserved):
+                raise RconError('Incomplete force-load query; cannot preserve existing chunk tickets')
+            pending = set()
+            for a, b, c, d in self.areas:
+                area = {(x, z) for x in range(a, c + 1) for z in range(b, d + 1)}
+                pending.update(area)
+                fresh = area - reserved
+                if fresh == area:
+                    batches = [(a, b, c, d)]
+                else:
+                    batches = [(x, z, x, z) for x, z in sorted(fresh)]
+                for batch in batches:
+                    self.added.append(batch)
+                    response = self._force(r, 'add', *batch)
+                    if not response.lower().startswith('marked'):
+                        raise RconError(f'Cannot force-load chunk range {batch}: {response}')
+                reserved.update(fresh)
+            deadline = time.monotonic() + 30
+            while pending:
+                for cx, cz in sorted(pending):
+                    pos = f'{cx * 16} 0 {cz * 16}'
+                    # /execute if loaded tests a stronger ticking status than /fill needs in 26.3.
+                    # A self-comparison succeeds once the chunk can serve block reads.
+                    out = r.command(f'execute if blocks {pos} {pos} {pos} all')
+                    if out.lower().startswith('test passed'):
+                        pending.remove((cx, cz))
+                    elif 'not loaded' not in out.lower():
+                        raise RconError(f'Chunk readiness probe failed at {cx}, {cz}: {out}')
                 if pending:
+                    if time.monotonic() >= deadline:
+                        raise RconError(f'{len(pending)} chunk(s) not ready after 30 seconds')
                     time.sleep(0.2)
+        except BaseException:
+            try:
+                self._remove(r)
+            except (OSError, RconError) as cleanup:
+                raise RconError(f'Chunk load failed and force-load cleanup also failed: {cleanup}')
+            raise
         finally:
             r.close()
         return self
 
     def __exit__(self, *exc):
-        r = rcon()
-        try:
-            for (a, b, c, d) in self.areas:
-                for cx in range(a, c + 1):
-                    for cz in range(b, d + 1):
-                        if (str(cx), str(cz)) not in self.prev:
-                            r.command(f'forceload remove {cx * 16} {cz * 16}')
-        finally:
-            r.close()
+        if self.added:
+            r = rcon()
+            try:
+                self._remove(r)
+            finally:
+                r.close()
 
 
 def log_tail(n=60, contains=None):
