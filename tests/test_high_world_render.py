@@ -101,6 +101,29 @@ def test_top_render_distinguishes_redstone_blocks_from_stone(tmp_path, monkeypat
         assert image.getpixel((5, 1)) == image.getpixel((9, 1)) == (125, 125, 125)
 
 
+def test_top_palette_preserves_dyed_material_and_end_stone_colors(tmp_path, monkeypatch):
+    monkeypatch.setattr(mc, 'SERVER_DIR', str(tmp_path))
+    monkeypatch.setattr(mc, 'is_running', lambda: False)
+    monkeypatch.setattr(mc.WorldReader, 'box', lambda *args: (
+        np.arange(1, 6).reshape(5, 1, 1),
+        ['minecraft:air', 'minecraft:white_wool', 'minecraft:black_wool', 'minecraft:red_concrete',
+         'minecraft:blue_concrete', 'minecraft:end_stone'],
+    ))
+    png, _ = mc.render(0, 64, 0, 4, 64, 0, view='top', max_px=5)
+    with Image.open(io.BytesIO(png)) as image:
+        assert image.size == (5, 1)
+        assert [image.getpixel((x, 0)) for x in range(5)] == [
+            (234, 236, 237), (21, 21, 26), (142, 33, 33), (45, 47, 143), (220, 223, 158),
+        ]
+
+
+def test_textured_iso_does_not_draw_a_barrier(monkeypatch):
+    monkeypatch.setattr(isorender, 'Textures', lambda: None)
+    ids = np.ones((1, 1, 1), np.int32)
+    visible = isorender.render(ids, ['minecraft:air', 'minecraft:barrier'], sky=False)
+    assert visible.getbbox() is None
+
+
 def test_elevation_keeps_half_block_height_and_world_axes(tmp_path, monkeypatch):
     monkeypatch.setattr(mc, 'SERVER_DIR', str(tmp_path))
     monkeypatch.setattr(mc, 'is_running', lambda: False)

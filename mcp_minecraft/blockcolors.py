@@ -1,5 +1,30 @@
 """Approximate map colours for block names (used by preview renders)."""
 
+# Alpha-weighted RGB means of the 26.3 block textures. Order is wool,
+# concrete, stained glass and terracotta.
+DYED_MATERIALS = ('wool', 'concrete', 'stained_glass', 'terracotta')
+DYED = {
+    'white': ((234, 236, 237), (207, 213, 214), (255, 255, 255), (210, 178, 161)),
+    'orange': ((241, 118, 20), (224, 97, 1), (216, 127, 51), (162, 84, 38)),
+    'magenta': ((190, 69, 180), (169, 48, 159), (178, 76, 216), (150, 88, 109)),
+    'light_blue': ((58, 175, 217), (36, 137, 199), (102, 153, 216), (113, 109, 138)),
+    'yellow': ((249, 198, 40), (241, 175, 21), (229, 229, 51), (186, 133, 35)),
+    'lime': ((112, 185, 26), (94, 169, 24), (127, 204, 25), (104, 118, 53)),
+    'pink': ((238, 141, 172), (214, 101, 143), (242, 127, 165), (162, 78, 79)),
+    'gray': ((63, 68, 72), (55, 58, 62), (76, 76, 76), (58, 42, 36)),
+    'light_gray': ((142, 142, 135), (125, 125, 115), (153, 153, 153), (135, 107, 98)),
+    'cyan': ((21, 138, 145), (21, 119, 136), (76, 127, 153), (87, 91, 91)),
+    'purple': ((122, 42, 173), (100, 32, 156), (127, 63, 178), (118, 70, 86)),
+    'blue': ((53, 57, 157), (45, 47, 143), (51, 76, 178), (74, 60, 91)),
+    'brown': ((114, 72, 41), (96, 60, 32), (102, 76, 51), (77, 51, 36)),
+    'green': ((85, 110, 28), (73, 91, 36), (102, 127, 51), (76, 83, 42)),
+    'red': ((161, 39, 35), (142, 33, 33), (153, 51, 51), (143, 61, 47)),
+    'black': ((21, 21, 26), (8, 10, 15), (25, 25, 25), (37, 23, 16)),
+}
+EXACT = {f'{dye}_{material}': rgb for dye, colors in DYED.items() for material, rgb in zip(DYED_MATERIALS, colors)}
+EXACT.update({f'{dye}_stained_glass_pane': colors[2] for dye, colors in DYED.items()})
+EXACT['redstone_block'] = (180, 20, 20)
+
 COL = [
     ('cherry_leaves', (240, 170, 210)), ('flowering_azalea', (150, 160, 70)), ('azalea_leaves', (95, 140, 50)),
     ('spruce_leaves', (50, 90, 60)), ('birch_leaves', (120, 160, 80)), ('jungle_leaves', (60, 150, 40)),
@@ -28,16 +53,17 @@ COL = [
     ('dry_grass', (190, 170, 100)), ('dead_bush', (130, 95, 50)), ('bush', (80, 130, 50)), ('copper', (190, 110, 80)),
     ('gold', (240, 200, 60)), ('iron', (210, 210, 210)), ('diamond', (100, 230, 225)), ('emerald', (40, 200, 90)),
     ('redstone', (180, 20, 20)), ('quartz', (235, 230, 225)), ('prismarine', (90, 170, 150)),
-    ('bricks', (150, 75, 60)), ('netherrack', (110, 40, 40)), ('end_stone', (220, 220, 160)), ('purpur', (170, 120, 170)),
+    ('bricks', (150, 75, 60)), ('netherrack', (110, 40, 40)), ('purpur', (170, 120, 170)),
     ('bedrock', (60, 60, 60)), ('planks', (160, 130, 80)), ('log', (110, 85, 55)),
 ]
 
 
 def color(name):
-    s = name.replace('minecraft:', '')
-    # A solid redstone block is red; the generic stone match still fits redstone ore.
-    if s == 'redstone_block':
-        return (180, 20, 20)
+    s = name.split('[', 1)[0].removeprefix('minecraft:')
+    if s in EXACT:
+        return EXACT[s]
+    if s.startswith('end_stone'):
+        return (220, 223, 158)
     for k, c in COL:
         if k in s:
             return c
