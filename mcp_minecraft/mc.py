@@ -411,13 +411,39 @@ class loaded_area:
 
 def log_tail(n=60, contains=None):
     path = os.path.join(SERVER_DIR, 'logs', 'latest.log')
-    if not os.path.exists(path):
+    if n <= 0:
         return []
-    with open(path, encoding='utf-8', errors='replace') as f:
-        lines = f.read().splitlines()
-    if contains:
-        lines = [l for l in lines if contains.lower() in l.lower()]
-    return lines[-n:]
+    try:
+        file = open(path, 'rb')
+    except FileNotFoundError:
+        return []
+    pattern = contains.lower() if contains else None
+    matches, partial = [], []
+    first = True
+    with file:
+        end = file.seek(0, os.SEEK_END)
+        while end:
+            start = max(0, end - 65_536)
+            file.seek(start)
+            lines = file.read(end - start).split(b'\n')
+            end = start
+            if len(lines) == 1 and start:
+                partial.append(lines[0])
+                continue
+            if partial:
+                lines[-1] += b''.join(reversed(partial))
+            partial = [lines[0]] if start else []
+            for raw in reversed(lines[1:] if start else lines):
+                if first:
+                    first = False
+                    if not raw:
+                        continue  # A final newline terminates the last line.
+                line = raw.removesuffix(b'\r').decode('utf-8', errors='replace')
+                if pattern is None or pattern in line.lower():
+                    matches.append(line)
+                    if len(matches) == n:
+                        return matches[::-1]
+    return matches[::-1]
 
 
 def bundled_maps():

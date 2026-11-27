@@ -82,8 +82,12 @@ def t_status():
 
 
 @tool('server_log', 'Last lines of the server log (logs/latest.log). Use "contains" to filter (e.g. "<" for chat).',
-      {'lines': INT, 'contains': {'type': 'string'}})
+      {'lines': {'type': 'integer', 'minimum': 0, 'maximum': 10000}, 'contains': {'type': 'string'}})
 def t_log(lines=60, contains=None):
+    if type(lines) is not int or not 0 <= lines <= 10_000:
+        raise ToolError('lines must be an integer between 0 and 10000')
+    if contains is not None and not isinstance(contains, str):
+        raise ToolError('contains must be a string')
     return text('\n'.join(mc.log_tail(lines, contains)) or '(empty)')
 
 

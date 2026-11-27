@@ -22,6 +22,21 @@ def test_nbt_roundtrip():
     assert name == 'root' and back == data
 
 
+def test_log_tail_preserves_utf8_and_lines_spanning_read_windows(tmp_path, monkeypatch):
+    import mc
+    directory = tmp_path / 'logs'
+    directory.mkdir()
+    path = directory / 'latest.log'
+    monkeypatch.setattr(mc, 'SERVER_DIR', str(tmp_path))
+    long_line = '地' * 50_000 + ' Done'
+    path.write_bytes(('first Done\r\n' + long_line + '\r\n\r\nnext\nlast').encode())
+    assert mc.log_tail(4) == [long_line, '', 'next', 'last']
+    assert mc.log_tail(5, 'done') == ['first Done', long_line]
+    assert mc.log_tail(0) == []
+    path.write_bytes(b'first\n\n')
+    assert mc.log_tail(3) == ['first', '']
+
+
 def test_fill_split_limits():
     import mcp_server
     boxes = mcp_server._split(0, 0, 0, 99, 50, 99)
