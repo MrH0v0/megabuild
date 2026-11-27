@@ -64,3 +64,21 @@ python -X utf8 lab/world_state_probe.py
 ```powershell
 python -X utf8 lab/sparse_render_probe.py --fixture mcserver/maintainer-audit/render-audit-whz5e690 --view perspective --label perspective-rerun
 ```
+
+## 稀疏等距与共享合成
+
+等距直接读取实际存在的区块段，在相邻区块段之间判断实体遮挡，按投影深度把可见几何绘制到同一张图。平涂和纹理共用几何路径，透明像素与正交视图共用前向合成。画布按可见投影的尺寸缩放，远处分离的实体仍进入原有相对位置。工件跨区块段的半透明叠加测试验证了后方实体的颜色仍能透出。
+
+同一停服存档和 512 像素输出上限，每个样本使用独立进程。平涂开始显示立方体与楼梯几何，纹理的透明叠加也有所变化。
+
+| 等距取景 | 密集平涂 | 稀疏平涂 | 密集纹理 | 稀疏纹理 |
+| --- | ---: | ---: | ---: | ---: |
+| 近景 24,960 格 | 0.031 s / 36.8 MiB | 0.056 s / 41.3 MiB | 0.253 s / 71.6 MiB | 0.193 s / 63.3 MiB |
+| 宽景 33,177,600 格 | 1.197 s / 879.4 MiB | 0.339 s / 38.6 MiB | 1.063 s / 578.5 MiB | 0.473 s / 63.5 MiB |
+| 大范围 73,728,000 格 | 超过上限 | 0.354 s / 38.8 MiB | 超过上限 | 0.496 s / 63.5 MiB |
+
+两幅新宽景和对应更大取景的 PNG 分别逐字节一致，增加的范围在可见实体之外。旧版近景和新版近景的画面尺寸一致，重新合成的透明像素有意变化。原始数据在 `iso-before/` 和 `iso-sparse/`。这项改动可单独向上游审查，保留了 MCP 参数，并让等距与正交共用透明合成。
+
+```powershell
+python -X utf8 lab/sparse_render_probe.py --fixture mcserver/maintainer-audit/render-audit-whz5e690 --view iso --label iso-rerun
+```
