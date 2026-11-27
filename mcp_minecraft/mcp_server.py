@@ -364,18 +364,18 @@ def t_export(save_name, overwrite=False):
 
 @tool('datapack_write', 'Write a file into a datapack of the server world (for minigame logic). '
       'path is relative to data/, e.g. "game/function/start.mcfunction" or '
-      '"minecraft/tags/function/tick.json". pack.mcmeta is created automatically. Runs /reload after writing '
-      'unless reload=false.',
+      '"minecraft/tags/function/tick.json". pack.mcmeta is created automatically. Requests /reload after writing '
+      'unless reload=false. Use server_log to inspect asynchronous reload errors.',
       {'pack': {'type': 'string'}, 'path': {'type': 'string'}, 'content': {'type': 'string'},
        'reload': {'type': 'boolean'}}, ('pack', 'path', 'content'))
 def t_dp(pack, path, content, reload=True):
     full = mc.datapack_write(pack, path, content)
     msg = f'wrote {full}'
     if reload and mc.is_running():
-        mc.cmd('reload')
-        time.sleep(1.5)
-        errs = [l for l in mc.log_tail(40) if 'ERROR' in l or 'Failed' in l or "Couldn't" in l]
-        msg += '\nreloaded' + ('\nlog errors:\n' + '\n'.join(errs[-10:]) if errs else ' (no errors in log)')
+        reply = mc.cmd('reload')
+        if not reply.startswith('Reloading'):
+            raise ToolError(f'{msg}\nReload was not accepted: {reply or "no RCON result"}')
+        msg += '\nReload requested. Use server_log to check the result.'
     return text(msg)
 
 

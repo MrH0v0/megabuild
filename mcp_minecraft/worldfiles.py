@@ -4,11 +4,14 @@ import os
 from pathlib import Path
 import shutil
 import stat
+from tempfile import NamedTemporaryFile
 
 
 def leaf_name(name, label):
     if not isinstance(name, str) or not name or name in ('.', '..') or any(c in name for c in '/\\:\0'):
         raise ValueError(f'{label} must be a single folder name')
+    if os.name == 'nt' and name.rstrip(' .') != name:
+        raise ValueError(f'{label} must not end in a dot or space on Windows')
     return name
 
 
@@ -99,3 +102,15 @@ def publish_world(stage, destination, backup):
                 raise OSError(f'Could not publish or restore {destination}. '
                               f'The previous world is at {backup}: {restore_error}') from publish_error
         raise
+
+
+def atomic_write(path, data):
+    temporary = None
+    try:
+        with NamedTemporaryFile(dir=path.parent, prefix=f'.{path.name}-', suffix='.partial', delete=False) as file:
+            temporary = Path(file.name)
+            file.write(data)
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
