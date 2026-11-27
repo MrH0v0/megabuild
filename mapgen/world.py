@@ -1,5 +1,8 @@
 """Voxel world buffer + Anvil writer + noise helpers."""
 import math, os, sys
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from zipfile import ZIP_DEFLATED, ZipFile
 import numpy as np
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'mcp_minecraft'))
 import nbt  # noqa: E402
@@ -14,6 +17,28 @@ def norm(s):
     if ':' not in s.split('[')[0]:
         s = 'minecraft:' + s
     return s
+
+
+def package_world(world, out):
+    world, out = Path(world).resolve(), Path(out).resolve()
+    if not (world / 'level.dat').is_file():
+        raise ValueError('The generated world has no level.dat')
+    if out.is_relative_to(world):
+        raise ValueError('The output archive must be outside the generated world')
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=out.parent, prefix='.map-', suffix='.zip', delete=False) as staged:
+        path = Path(staged.name)
+    try:
+        with ZipFile(path, 'w', ZIP_DEFLATED, compresslevel=9) as bundle:
+            for entry in sorted(world.rglob('*')):
+                if entry.is_file() and entry.name != 'session.lock':
+                    bundle.write(entry, 'sky-gardens/' + entry.relative_to(world).as_posix())
+        with ZipFile(path) as bundle:
+            if error := bundle.testzip():
+                raise ValueError(f'Could not verify the generated archive entry {error}')
+        path.replace(out)
+    finally:
+        path.unlink(missing_ok=True)
 
 
 class World:
@@ -69,7 +94,7 @@ class World:
             return None
         col = self.a[x - self.x0, :, z - self.z0]
         if below is not None:
-            col = col[:below - self.ymin]
+            col = col[:max(0, below - self.ymin)]
         nz = np.nonzero(col)[0]
         if len(nz) == 0:
             return None
@@ -77,6 +102,8 @@ class World:
 
     # ---- writing ----
     def save_regions(self, region_dir):
+        if self.w <= 0 or self.x0 % 16 or self.z0 % 16 or self.w % 16:
+            raise ValueError('Region output requires chunk-aligned X/Z origins and width')
         os.makedirs(region_dir, exist_ok=True)
         cx0, cz0 = self.x0 // 16, self.z0 // 16
         n = self.w // 16

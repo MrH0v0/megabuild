@@ -11,7 +11,13 @@ import mc  # noqa: E402  (shared Java / version / classpath detection)
 
 
 def run(server_dir, commands=(), upgrade=False, timeout=600):
-    args = [mc.find_java(), '-Xmx4G', '-cp', mc.classpath(), 'net.minecraft.server.Main', '--nogui']
+    args = [mc.find_java(), '-Xmx4G']
+    server_jar = os.environ.get('MC_SERVER_JAR')
+    if server_jar:
+        args.extend(['-jar', os.path.abspath(server_jar)])
+    else:
+        args.extend(['-cp', mc.classpath(), 'net.minecraft.server.Main'])
+    args.append('--nogui')
     if upgrade:
         args.append('--forceUpgrade')
     p = subprocess.Popen(args, cwd=server_dir, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -28,30 +34,36 @@ def run(server_dir, commands=(), upgrade=False, timeout=600):
                 done.set()
     t = threading.Thread(target=reader, daemon=True)
     t.start()
-    start = time.time()
-    while not done.is_set():
-        if p.poll() is not None:
-            break
-        if time.time() - start > timeout:
-            p.kill()
-            raise SystemExit('timeout')
-        time.sleep(0.5)
-    if p.poll() is None:
-        for c in commands:
-            if c.startswith('WAIT '):
-                time.sleep(float(c.split()[1]))
-                continue
-            p.stdin.write(c + '\n')
+    try:
+        deadline = time.monotonic() + timeout
+        while not done.wait(0.25) and p.poll() is None:
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f'Minecraft map server was not ready after {timeout} seconds')
+        if p.poll() is None:
+            for c in commands:
+                if c.startswith('WAIT '):
+                    time.sleep(float(c.split()[1]))
+                    continue
+                p.stdin.write(c + '\n')
+                p.stdin.flush()
+                time.sleep(0.05)
+            time.sleep(3)
+            p.stdin.write('save-all flush\n')
             p.stdin.flush()
-            time.sleep(0.05)
-        time.sleep(3)
-        p.stdin.write('save-all flush\n')
-        p.stdin.flush()
-        time.sleep(3)
-        p.stdin.write('stop\n')
-        p.stdin.flush()
-    p.wait(timeout=300)
-    t.join(timeout=5)
+            time.sleep(3)
+            p.stdin.write('stop\n')
+            p.stdin.flush()
+        result = p.wait(timeout=300)
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait(timeout=15)
+        t.join(timeout=5)
+        p.stdin.close()
+        p.stdout.close()
+    if result or not done.is_set():
+        raise RuntimeError(f'Minecraft map server exited with code {result} before successful completion\n'
+                           + ''.join(log[-15:]))
     return ''.join(log)
 
 
