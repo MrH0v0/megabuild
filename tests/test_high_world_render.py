@@ -11,6 +11,49 @@ import mc
 import isorender
 
 
+def test_region_reads_one_chunk_without_reading_unrelated_sectors(tmp_path, monkeypatch):
+    region = tmp_path / 'r.-1.0.mca'
+    mc.nbt.write_region(region, {(31, 0): mc.nbt.dumps({'xPos': mc.nbt.Int(-1)}),
+                                 (30, 0): mc.nbt.dumps({'xPos': mc.nbt.Int(-2)})})
+    with region.open('ab') as file:
+        file.truncate(1_048_576)
+    read_sizes = []
+
+    class Reader:
+        def __enter__(self):
+            self.file = region.open('rb')
+            return self
+
+        def __exit__(self, *exc):
+            self.file.close()
+
+        def seek(self, *args):
+            return self.file.seek(*args)
+
+        def read(self, size):
+            data = self.file.read(size)
+            read_sizes.append(len(data))
+            return data
+
+    monkeypatch.setattr(mc.nbt, 'open', lambda *_: Reader(), raising=False)
+    assert mc.nbt.read_chunk(region, -1, 0) == {'xPos': -1}
+    assert mc.nbt.read_chunk(region, -3, 0) is None
+    assert read_sizes[:2] == [4, 5]
+    assert read_sizes[-1] == 4
+    assert sum(read_sizes) < 4096
+
+
+def test_corrupt_chunk_is_not_reported_as_air(tmp_path):
+    region = tmp_path / 'dimensions/minecraft/overworld/region/r.-1.0.mca'
+    region.parent.mkdir(parents=True)
+    mc.nbt.write_region(region, {(31, 0): mc.nbt.dumps({'xPos': mc.nbt.Int(-1)})})
+    with region.open('r+b') as file:
+        file.truncate(8198)
+    with pytest.raises(OSError, match=r'chunk \(-1, 0\).*truncated chunk payload'):
+        mc.WorldReader(tmp_path).block(-1, 2031, 0)
+    assert mc.WorldReader(tmp_path, strict=False).block(-1, 2031, 0) is None
+
+
 def test_uniform_sections_share_indexes_without_sharing_palette(tmp_path, monkeypatch):
     region = tmp_path / 'dimensions/minecraft/overworld/region/r.0.0.mca'
     region.parent.mkdir(parents=True)

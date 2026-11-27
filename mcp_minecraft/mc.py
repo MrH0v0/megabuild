@@ -607,10 +607,11 @@ _UNIFORM_SECTION = np.broadcast_to(np.int32(0), (16, 16, 16))
 class WorldReader:
     """Reads blocks straight from the server's region files (call save-all flush first)."""
 
-    def __init__(self, wdir=None, dimension='minecraft/overworld'):
+    def __init__(self, wdir=None, dimension='minecraft/overworld', *, strict=True):
         self.wdir = wdir or world_dir()
         self.rdir = os.path.join(self.wdir, 'dimensions', *dimension.split('/'), 'region')
         self.chunks = {}
+        self.strict = strict
 
     def chunk(self, cx, cz):
         key = (cx, cz)
@@ -621,7 +622,11 @@ class WorldReader:
         if os.path.exists(path):
             try:
                 c = nbt.read_chunk(path, cx & 31, cz & 31)
-            except Exception:
+            except FileNotFoundError:
+                c = None
+            except Exception as exc:
+                if self.strict:
+                    raise OSError(f'Cannot read chunk ({cx}, {cz}) in {path}: {exc}') from exc
                 c = None
             if c is not None:
                 ymin = c.get('yPos', -4) * 16

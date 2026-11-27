@@ -152,16 +152,26 @@ def save_file(path, root, name=''):
 
 # ---------------- region files ----------------
 def read_chunk(region_path, cx, cz):
-    with open(region_path, 'rb') as f:
-        data = f.read()
     i = (cx & 31) + (cz & 31) * 32
-    off = int.from_bytes(data[i * 4:i * 4 + 3], 'big')
-    if off == 0:
-        return None
-    o = off * 4096
-    ln = int.from_bytes(data[o:o + 4], 'big')
-    comp = data[o + 4]
-    raw = data[o + 5:o + 4 + ln]
+    with open(region_path, 'rb') as f:
+        f.seek(i * 4)
+        entry = f.read(4)
+        if len(entry) != 4:
+            raise ValueError('truncated region location table')
+        offset = int.from_bytes(entry[:3], 'big')
+        if offset == 0 and entry[3] == 0:
+            return None
+        if offset < 2 or entry[3] == 0:
+            raise ValueError('invalid chunk sector location')
+        f.seek(offset * 4096)
+        header = f.read(5)
+        length = int.from_bytes(header[:4], 'big')
+        if len(header) != 5 or not 1 <= length <= entry[3] * 4096 - 4:
+            raise ValueError('invalid or truncated chunk payload header')
+        comp = header[4]
+        raw = f.read(length - 1)
+        if len(raw) != length - 1:
+            raise ValueError('truncated chunk payload')
     if comp == 2:
         raw = zlib.decompress(raw)
     elif comp == 1:
