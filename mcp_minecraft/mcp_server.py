@@ -228,14 +228,15 @@ def t_clone(x1, y1, z1, x2, y2, z2, dx, dy, dz, mode='replace'):
 
 # ---------------------------------------------------------------- reading
 @tool('get_blocks', 'Read blocks in a box from the world files (server is saved first). '
-      'mode: summary (block counts + bounds, default) | layers (ASCII map per Y level) | list (coords of non-air blocks).',
+      'mode: summary (block counts + bounds, default) | layers (ASCII map per Y level) | '
+      'list (coords of non-air blocks; choose limit up to 10000).',
       dict(BOX, mode={'type': 'string'}, limit=INT), BOXREQ)
 def t_get(x1, y1, z1, x2, y2, z2, mode='summary', limit=400):
     vol = (abs(x2 - x1) + 1) * (abs(y2 - y1) + 1) * (abs(z2 - z1) + 1)
     if mode == 'layers' and vol > 40000:
-        return text('layers mode is limited to ~40k blocks; use a smaller box or summary mode')
+        raise ToolError('layers mode is limited to ~40k blocks; use a smaller box or summary mode')
     if vol > 8_000_000:
-        return text('box too large (max 8M blocks)')
+        raise ToolError('box too large (max 8M blocks); split the bounds')
     return text(mc.describe_box(x1, y1, z1, x2, y2, z2, mode, limit))
 
 

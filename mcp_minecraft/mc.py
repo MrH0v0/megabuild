@@ -7,6 +7,7 @@ Everything is auto-detected; override with environment variables:
   MC_SERVER_DIR  where the server lives         (default: <repo>/mcserver)
 """
 import glob, io, json, math, os, platform, re, secrets, shutil, socket, struct, subprocess, sys, tempfile, time, zipfile
+from collections import Counter
 
 import numpy as np
 
@@ -657,55 +658,99 @@ class WorldReader:
         """-> (ids[x,y,z] int32, palette list)."""
         x1, x2 = sorted((x1, x2)); y1, y2 = sorted((y1, y2)); z1, z2 = sorted((z1, z2))
         out = np.zeros((x2 - x1 + 1, y2 - y1 + 1, z2 - z1 + 1), np.int32)
-        gpal = ['minecraft:air']
         gidx = {'minecraft:air': 0}
+        for (ax, ay, az), indices, palette in self._box_sections(x1, y1, z1, x2, y2, z2):
+            remap = np.array([gidx.setdefault(p, len(gidx)) for p in palette], np.int32)
+            w, h, d = indices.shape
+            dx, dy, dz = ax - x1, ay - y1, az - z1
+            out[dx:dx + w, dy:dy + h, dz:dz + d] = remap[indices]
+        return out, list(gidx)
+
+    def _box_sections(self, x1, y1, z1, x2, y2, z2, *, retain_chunks=True):
         for cx in range(x1 >> 4, (x2 >> 4) + 1):
             for cz in range(z1 >> 4, (z2 >> 4) + 1):
-                c = self.chunk(cx, cz)
-                if c is None:
+                chunk = self.chunk(cx, cz)
+                if not retain_chunks:
+                    self.chunks.pop((cx, cz), None)
+                if chunk is None:
                     continue
-                for sy, (arr, pal) in c[1].items():
+                ax0, ax1 = max(x1, cx * 16), min(x2, cx * 16 + 15)
+                az0, az1 = max(z1, cz * 16), min(z2, cz * 16 + 15)
+                for sy, (arr, pal) in chunk[1].items():
                     ys0, ys1 = sy * 16, sy * 16 + 15
                     if ys1 < y1 or ys0 > y2:
                         continue
-                    remap = np.array([gidx.setdefault(p, len(gidx)) for p in pal], np.int32)
-                    for p in pal:
-                        if p not in gpal:
-                            gpal.append(p)
-                    # region of overlap
-                    ax0, ax1 = max(x1, cx * 16), min(x2, cx * 16 + 15)
-                    az0, az1 = max(z1, cz * 16), min(z2, cz * 16 + 15)
                     ay0, ay1 = max(y1, ys0), min(y2, ys1)
                     blk = arr[ay0 - ys0:ay1 - ys0 + 1, az0 - cz * 16:az1 - cz * 16 + 1, ax0 - cx * 16:ax1 - cx * 16 + 1]
-                    out[ax0 - x1:ax1 - x1 + 1, ay0 - y1:ay1 - y1 + 1, az0 - z1:az1 - z1 + 1] = \
-                        remap[blk].transpose(2, 0, 1)
-        gpal = sorted(gidx, key=gidx.get)
-        return out, gpal
+                    yield (ax0, ay0, az0), blk.transpose(2, 0, 1), pal
+
+    def summary(self, x1, y1, z1, x2, y2, z2):
+        size = [x2 - x1 + 1, y2 - y1 + 1, z2 - z1 + 1]
+        remaining = math.prod(size)
+        counts = Counter()
+        lo, hi = [x2, y2, z2], [x1, y1, z1]
+        has_blocks = False
+        air = {'minecraft:air', 'minecraft:cave_air', 'minecraft:void_air'}
+        for origin, indices, palette in self._box_sections(x1, y1, z1, x2, y2, z2, retain_chunks=False):
+            remaining -= indices.size
+            if len(palette) == 1:
+                counts[palette[0]] += indices.size
+                if palette[0] in air:
+                    continue
+                limits = [(start, start + span - 1) for start, span in zip(origin, indices.shape)]
+            else:
+                values, frequency = np.unique(indices, return_counts=True)
+                for value, count in zip(values, frequency):
+                    counts[palette[value]] += int(count)
+                occupied = np.array([name not in air for name in palette])[indices]
+                if not occupied.any():
+                    continue
+                limits = []
+                for dim, start in enumerate(origin):
+                    cells = np.flatnonzero(occupied.any(axis=tuple(i for i in range(3) if i != dim)))
+                    limits.append((start + int(cells[0]), start + int(cells[-1])))
+            has_blocks = True
+            for dim, (first, last) in enumerate(limits):
+                lo[dim] = min(lo[dim], first)
+                hi[dim] = max(hi[dim], last)
+        if remaining:
+            counts['minecraft:air'] += remaining
+        return {'size': size, 'counts': dict(counts.most_common()), 'non_air_bounds': lo + hi if has_blocks else None}
 
 
 def describe_box(x1, y1, z1, x2, y2, z2, mode='summary', limit=400):
+    if mode not in ('summary', 'list', 'layers'):
+        raise ValueError('mode must be summary | list | layers')
+    if mode == 'list' and not 0 <= limit <= 10_000:
+        raise ValueError('list limit must be between 0 and 10000')
     if is_running():
         cmd('save-all flush')
         time.sleep(0.4)
-    a, pal = WorldReader().box(x1, y1, z1, x2, y2, z2)
     x1, x2 = sorted((x1, x2)); y1, y2 = sorted((y1, y2)); z1, z2 = sorted((z1, z2))
-    u, c = np.unique(a, return_counts=True)
-    counts = {pal[i]: int(n) for i, n in sorted(zip(u, c), key=lambda t: -t[1])}
+    reader = WorldReader()
     if mode == 'summary':
-        nz = np.argwhere(a != 0)
-        bb = None
-        if len(nz):
-            lo, hi = nz.min(0), nz.max(0)
-            bb = [int(lo[0] + x1), int(lo[1] + y1), int(lo[2] + z1), int(hi[0] + x1), int(hi[1] + y1), int(hi[2] + z1)]
-        return {'size': list(a.shape), 'counts': counts, 'non_air_bounds': bb}
+        return reader.summary(x1, y1, z1, x2, y2, z2)
+    a, pal = reader.box(x1, y1, z1, x2, y2, z2)
     if mode == 'list':
-        nz = np.argwhere(a != 0)
-        items = [[int(x + x1), int(y + y1), int(z + z1), pal[a[x, y, z]]] for x, y, z in nz[:limit]]
-        return {'total_non_air': int(len(nz)), 'shown': len(items), 'blocks': items}
+        flat = a.ravel()
+        non_air = np.array([p not in ('minecraft:air', 'minecraft:cave_air', 'minecraft:void_air') for p in pal])
+        total = 0
+        items = []
+        for begin in range(0, flat.size, 65_536):
+            part = flat[begin:begin + 65_536]
+            mask = non_air[part]
+            total += int(np.count_nonzero(mask))
+            if len(items) < limit:
+                ids = np.flatnonzero(mask)[:limit - len(items)] + begin
+                for i, (x, y, z) in zip(ids, zip(*np.unravel_index(ids, a.shape))):
+                    items.append([int(x + x1), int(y + y1), int(z + z1), pal[flat[i]]])
+        return {'total_non_air': total, 'shown': len(items), 'blocks': items}
     if mode == 'layers':
         syms = '#@%&*+=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
-        used = [i for i in u if i != 0]
-        legend = {int(i): syms[k % len(syms)] for k, i in enumerate(used)}
+        used = [i for i in np.unique(a) if i != 0]
+        if len(used) > len(syms):
+            raise ValueError('too many block states for a single-character layer map; split the box or use list')
+        legend = {int(i): syms[k] for k, i in enumerate(used)}
         layers = {}
         for yy in range(a.shape[1]):
             sl = a[:, yy, :]
@@ -717,7 +762,6 @@ def describe_box(x1, y1, z1, x2, y2, z2, mode='summary', limit=400):
             layers[str(yy + y1)] = rows
         return {'note': f'rows = z from {z1} to {z2}, columns = x from {x1} to {x2}; "." = air',
                 'legend': {legend[i]: pal[i] for i in legend}, 'layers': layers}
-    raise ValueError('mode must be summary | list | layers')
 
 
 # ====================================================================== rendering
