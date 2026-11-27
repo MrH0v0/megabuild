@@ -222,7 +222,9 @@ def run(java, jar, eula):
                 assert in_flight['checkpoint'] == 64 and in_flight['pending_until'] == 128, in_flight
                 assert len(tickets(mc) - baseline) > 0
                 assert agent.request('ping', {})['result'] == {}
-                assert agent.call('job_cancel', job_id=job_id)['state'] == 'cancelling'
+                with Controller(run_dir, 'cancel-from-another-process') as caller:
+                    assert caller.proc.pid != agent.proc.pid
+                    assert caller.call('job_cancel', job_id=job_id)['state'] == 'cancelling'
                 agent.gate.touch()
                 cancelled = agent.state(job_id, 'cancelled')
                 assert cancelled['checkpoint'] == 70 and not cancelled['ticket_cleanup_pending'], cancelled
@@ -267,6 +269,7 @@ def run(java, jar, eula):
         verify_blocks(mc, cancelled_plan, written=160)
         report = {'minecraft': VERSION, 'cancel_checkpoint': cancelled['checkpoint'],
                   'cancel_cells_checked': cancelled_cells, 'cancel_resume_commands': 90,
+                  'cancel_requested_by_separate_process': True,
                   'crash_checkpoint': interrupted['checkpoint'], 'crash_acknowledged': 73,
                   'crash_resume_commands': len(replay), 'crash_cells_checked': crash_cells,
                   'preexisting_tickets': sorted(baseline), 'crash_orphan_tickets': sorted(before_kill - baseline),

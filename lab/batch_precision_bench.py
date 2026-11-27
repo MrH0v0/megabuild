@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import sys
 from tempfile import mkdtemp
 from threading import local
 from time import perf_counter
@@ -71,6 +72,8 @@ def time_job(mc, jobs, directory, *, detail):
     def measured(key, function, *args, **kwargs):
         if not getattr(scope, 'worker', False):
             return function(*args, **kwargs)
+        if key == 'sqlite_read':
+            key = getattr(scope, 'cancel_read', None) or key
         started = perf_counter()
         try:
             return function(*args, **kwargs)
@@ -102,6 +105,20 @@ def time_job(mc, jobs, directory, *, detail):
 
     def timed_auth(connection, *args, **kwargs):
         measured('rcon_handshake', auth, connection, *args, **kwargs)
+
+    def trace_read(read):
+        def observed(*args):
+            if not getattr(scope, 'worker', False) or sys._getframe(1).f_code.co_name != 'cancelled':
+                return read(*args)
+            key = 'sqlite_cancel_load' if phase == 'load' else 'sqlite_cancel_command'
+            scope.cancel_read = key
+            try:
+                result = read(*args)
+                detail_counts[key + '_queries'] += 1
+                return result
+            finally:
+                scope.cancel_read = None
+        return staticmethod(observed)
 
     def start_array(manager, *args, **kwargs):
         info['plan_start'] = perf_counter()
@@ -194,6 +211,7 @@ def time_job(mc, jobs, directory, *, detail):
         if detail:
             stack.enter_context(patch.object(mc.Rcon, '__init__', timed_auth))
             stack.enter_context(patch.object(sqlite3, 'connect', open_db))
+            stack.enter_context(patch.object(jobs.Jobs, '_read', trace_read(jobs.Jobs._read)))
         yield info
 
 

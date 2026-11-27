@@ -228,3 +228,38 @@ def test_all_skipped_tile_finishes_without_rcon(fixture):
     done = await_state(manager, started['job_id'], 'completed')
     assert done['checkpoint'] == done['total_commands'] == 0
     assert server.commands == []
+
+
+@pytest.mark.parametrize(('elapsed', 'next_is_fill', 'checkpoint'), [
+    (0.0, False, 4),
+    (0.005, False, 1),
+    (0.0, True, 1),
+])
+def test_cancel_poll_bounds_between_single_blocks_and_before_fills(fixture, monkeypatch,
+                                                                  elapsed, next_is_fill, checkpoint):
+    _, server, manager = fixture
+    operations = [{'from': [16, 70 + i, 0], 'block': 'stone'} for i in range(10)]
+    if next_is_fill:
+        operations[1]['to'] = [17, 71, 0]
+    clock = 0.0
+    monkeypatch.setattr(jobs, 'monotonic', lambda: clock)
+    send = server.command
+    caller = jobs.Jobs()
+    cancellation = []
+
+    def request_after_first_write(line):
+        nonlocal clock
+        reply = send(line)
+        if line.startswith('setblock ') and not cancellation:
+            job, = caller.list()
+            cancellation.append(caller.cancel(job['job_id'])['state'])
+            clock += elapsed
+        return reply
+
+    monkeypatch.setattr(server, 'command', request_after_first_write)
+    job_id = manager.start(operations)['job_id']
+    stopped = await_state(manager, job_id, 'cancelled')
+    assert cancellation == ['cancelling']
+    assert stopped['checkpoint'] == checkpoint and not stopped['ticket_cleanup_pending']
+    assert set(server.blocks) == {(16, 70 + i, 0) for i in range(checkpoint)}
+    assert server.tickets == {(0, 0)}

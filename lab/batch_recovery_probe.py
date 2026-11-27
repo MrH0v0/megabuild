@@ -150,7 +150,7 @@ def expected_prefix(shape, confirmed):
     return expected
 
 
-def run(java, jar, eula, *, kill_server=False):
+def run(java, jar, eula, *, kill_server=False, random_short=False):
     EVIDENCE.mkdir(parents=True, exist_ok=True)
     directory = Path(mkdtemp(prefix='batch-recovery-', dir=EVIDENCE))
     assert 'eula=true' in eula.read_text(encoding='utf-8').splitlines()
@@ -168,14 +168,19 @@ def run(java, jar, eula, *, kill_server=False):
         props.update({'server-port': str(game), 'rcon.port': str(rcon),
                       'view-distance': '3', 'simulation-distance': '3'})
         mc.write_props(props)
+        shape = (64, 32, 32) if random_short else (128, 64, 128)
+        cell = (1, 1, 1) if random_short else (8, 4, 8)
         rng = np.random.default_rng(SEED)
-        array = rng.integers(len(PALETTE), size=(16, 16, 16), dtype=np.uint8)
-        for axis, cells in enumerate((8, 4, 8)):
-            array = np.repeat(array, cells, axis=axis)
+        array = rng.integers(len(PALETTE), size=tuple(size // step for size, step in zip(shape, cell)),
+                             dtype=np.uint8)
+        for axis, step in enumerate(cell):
+            array = np.repeat(array, step, axis=axis)
         tile, colors = Path(temp) / 'tile.npy', Path(temp) / 'palette.json'
         np.save(tile, array)
         colors.write_text(json.dumps(PALETTE), encoding='utf-8')
-        baseline = {(ORIGIN[0] >> 4, ORIGIN[2] >> 4), (0, 0)}
+        # The short random plan reaches the fault in its first chunk. Reserve
+        # another in-bounds chunk so the active ticket there belongs to the job.
+        baseline = {(ORIGIN[0] >> 4, (ORIGIN[2] >> 4) + int(random_short)), (0, 0)}
 
         with vanilla(mc, java, jar, directory, 'vanilla-before', allow_forced_exit=kill_server) as proc:
             for cx, cz in baseline:
@@ -238,7 +243,7 @@ def run(java, jar, eula, *, kill_server=False):
         report = {
             'version': VERSION, 'job_id': job_id, 'shape': list(array.shape),
             'solid_voxels': int(array.size), 'material_counts': dict(zip(PALETTE, np.bincount(array.ravel()).tolist())),
-            'seed': SEED, 'material_cell_shape': [8, 4, 8],
+            'seed': SEED, 'material_cell_shape': cell,
             'total_commands': final['checkpoint'], 'checkpoint_before_crash': checkpoint,
             'acknowledged_before_crash': len(partial), 'cells_written_before_resume': int((prefix >= 0).sum()),
             'abrupt_server_exit': kill_server, 'ticket_reused_across_checkpoint': retained,
@@ -263,7 +268,10 @@ if __name__ == '__main__':
     parser.add_argument('--eula', type=Path, default=INSTALL / 'toolchain-audit/instance/server/eula.txt')
     parser.add_argument('--kill-server', action='store_true',
                         help='also terminate the disposable JVM without a final save')
+    parser.add_argument('--random-short', action='store_true',
+                        help='recover a 65,536-voxel tile with independently random materials')
     args = parser.parse_args()
     if args.java is None:
         parser.error('Supply the Java executable with --java')
-    run(args.java.resolve(), args.jar.resolve(), args.eula.resolve(), kill_server=args.kill_server)
+    run(args.java.resolve(), args.jar.resolve(), args.eula.resolve(), kill_server=args.kill_server,
+        random_short=args.random_short)
