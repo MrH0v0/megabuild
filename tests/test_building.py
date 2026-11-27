@@ -72,7 +72,12 @@ def test_place_array_compresses_rows(monkeypatch):
         def __exit__(self, *a): return False
 
     monkeypatch.setattr(mc, 'loaded_area', FakeArea)
-    monkeypatch.setattr(mc, 'cmds', lambda c: (sent.extend(c), [(x, 'Successfully filled 1 block(s)') for x in c])[1])
+    def execute(commands):
+        for command in commands:
+            sent.append(command)
+            yield command, 'Successfully filled 1 block(s)'
+
+    monkeypatch.setattr(mc, '_command_results', execute)
     monkeypatch.setattr(mc, 'fix_connections', lambda pos: len(pos))
     ids = np.zeros((5, 1, 2), np.int32)
     ids[:, 0, 0] = 1                        # a row of 5 stone -> one /fill
@@ -90,10 +95,11 @@ def test_build_layers_can_carve_without_touching_blank_cells(monkeypatch):
     monkeypatch.setattr(mc, 'loaded_area', lambda *args: nullcontext())
 
     def execute(commands):
-        sent.extend(commands)
-        return [(command, 'Changed the block at 0, 64, 0') for command in commands]
+        for command in commands:
+            sent.append(command)
+            yield command, 'Changed the block at 0, 64, 0'
 
-    monkeypatch.setattr(mc, 'cmds', execute)
+    monkeypatch.setattr(mc, '_command_results', execute)
     mcp_server.t_layers(0, 64, 0, {'a': 'air'}, [['a. ']])
     assert sent == ['setblock 0 64 0 minecraft:air']
 
@@ -108,8 +114,38 @@ def test_build_tool_rejections_set_mcp_is_error(monkeypatch, tool, arguments):
 
     monkeypatch.setattr(mc, 'loaded_area', lambda *args: nullcontext())
     monkeypatch.setattr(mc, 'fix_connections', lambda positions: 0)
-    monkeypatch.setattr(mc, 'cmds', lambda commands: [(c, 'That position is out of this world!') for c in commands])
+    monkeypatch.setattr(mc, '_command_results',
+                        lambda commands: ((c, 'That position is out of this world!') for c in commands))
     result = mcp_server.handle({'id': 1, 'method': 'tools/call',
                                 'params': {'name': tool, 'arguments': arguments}})
     assert result['isError']
     assert 'That position is out of this world!' in result['content'][0]['text']
+
+
+def test_invalid_array_is_rejected_before_acquiring_chunks(monkeypatch):
+    def unloaded(*args):
+        pytest.fail('Invalid input acquired chunk tickets')
+
+    monkeypatch.setattr(mc, 'loaded_area', unloaded)
+    for invalid in (-1, 2, 0.5):
+        with pytest.raises(ValueError, match='palette indexes|outside the palette'):
+            mc.place_array(0, 0, 0, np.array([[[invalid]]]), ['air', 'stone'])
+    report = mc.place_array(0, 0, 0, np.zeros((4, 4, 4), np.uint8), ['air'])
+    assert report['commands'] == report['error_count'] == 0
+
+
+def test_long_row_splits_at_vanilla_fill_limit(monkeypatch):
+    from contextlib import nullcontext
+
+    sent = []
+
+    def execute(commands):
+        for command in commands:
+            sent.append(command)
+            yield command, 'Changed the block'
+
+    monkeypatch.setattr(mc, 'loaded_area', lambda *args: nullcontext())
+    monkeypatch.setattr(mc, '_command_results', execute)
+    report = mc.place_array(0, 64, 0, np.zeros((32_769, 1, 1), np.uint8), ['stone'])
+    assert sent == ['fill 0 64 0 32767 64 0 minecraft:stone', 'setblock 32768 64 0 minecraft:stone']
+    assert report['commands'] == 2 and report['error_count'] == 0

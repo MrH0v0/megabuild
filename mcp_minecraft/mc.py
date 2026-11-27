@@ -8,6 +8,8 @@ Everything is auto-detected; override with environment variables:
 """
 import glob, io, json, math, os, platform, re, secrets, shutil, socket, struct, subprocess, sys, tempfile, time, uuid, zipfile
 from collections import Counter
+from contextlib import closing
+from itertools import chain
 from pathlib import Path
 
 import numpy as np
@@ -38,6 +40,7 @@ MAPS_DIR = os.path.join(ROOT, 'maps')          # bundled maps (.zip) that ship w
 GAME_PORT = 25565
 RCON_PORT = 25575
 EXPORT_MARKER = '.mcp_export'
+MAX_FILL_BLOCKS = 32_768
 
 
 class SetupError(Exception):
@@ -309,18 +312,20 @@ def cmd(command):
         r.close()
 
 
-def cmds(commands):
+def _command_results(commands):
     r = rcon()
-    out = []
     try:
         for c in commands:
             c = c.strip()
             if not c or c.startswith('#'):
                 continue
-            out.append((c, r.command(c.lstrip('/'))))
+            yield c, r.command(c.lstrip('/'))
     finally:
         r.close()
-    return out
+
+
+def cmds(commands):
+    return list(_command_results(commands))
 
 
 class loaded_area:
@@ -1117,6 +1122,31 @@ def block_write_ok(response):
                                 'No blocks were filled', 'Could not set the block'))
 
 
+def _array_commands(x0, y0, z0, ids, palette, skipped, families, connections):
+    sx, sy, sz = ids.shape
+    for y in range(sy):
+        world_y = y0 + y
+        for z in range(sz):
+            world_z = z0 + z
+            row = ids[:, y, z]
+            changes = np.flatnonzero(row[1:] != row[:-1]) + 1
+            start = 0
+            for stop in chain(changes.tolist(), (sx,)):
+                index = int(row[start])
+                if index not in skipped:
+                    block = palette[index]
+                    for offset in range(start, stop, MAX_FILL_BLOCKS):
+                        x = x0 + offset
+                        end = x0 + min(stop, offset + MAX_FILL_BLOCKS) - 1
+                        if families[index]:
+                            connections.extend((k, world_y, world_z) for k in range(x, end + 1))
+                        if x == end:
+                            yield f'setblock {x} {world_y} {world_z} {block}'
+                        else:
+                            yield f'fill {x} {world_y} {world_z} {end} {world_y} {world_z} {block}'
+                start = stop
+
+
 def place_array(x0, y0, z0, ids, palette, skip_air=True, fix=True, *, skip_indices=()):
     """Put a numpy block array ids[x, y, z] (indices into palette) on the LIVE server, lowest corner x0,y0,z0.
 
@@ -1127,38 +1157,36 @@ def place_array(x0, y0, z0, ids, palette, skip_air=True, fix=True, *, skip_indic
     persistent and fences/walls/panes get connected. Air is skipped when skip_air is set.
     skip_indices leaves selected palette entries untouched, even when writing air.
     """
+    t0 = time.monotonic()
     ids = np.asarray(ids)
+    if ids.ndim != 3 or not ids.size or ids.dtype.kind not in 'biu':
+        raise ValueError('Expected a nonempty 3D array of integer palette indexes')
     pal = [normalize_block(p if ':' in p.split('[')[0] else 'minecraft:' + p) for p in palette]
+    if int(ids.min()) < 0 or int(ids.max()) >= len(pal):
+        raise ValueError('Block array indexes fall outside the palette')
     skipped = set(skip_indices)
     if skip_air:
         skipped.update(i for i, p in enumerate(pal) if split_state(p)[0] == 'air')
-    sx, sy, sz = ids.shape
-    commands, conn = [], []
-    fam = [family(p) is not None for p in pal]
-    for y in range(sy):
-        for z in range(sz):
-            row = ids[:, y, z]
-            x = 0
-            while x < sx:
-                v = int(row[x])
-                e = x
-                while e + 1 < sx and row[e + 1] == v:
-                    e += 1
-                if v not in skipped:
-                    if e > x:
-                        commands.append(f'fill {x0 + x} {y0 + y} {z0 + z} {x0 + e} {y0 + y} {z0 + z} {pal[v]}')
-                    else:
-                        commands.append(f'setblock {x0 + x} {y0 + y} {z0 + z} {pal[v]}')
-                    if fam[v]:
-                        conn += [(x0 + k, y0 + y, z0 + z) for k in range(x, e + 1)]
-                x = e + 1
-    t0 = time.time()
-    with loaded_area((x0, z0, x0 + sx - 1, z0 + sz - 1)):
-        res = cmds(commands)
-        fixed = fix_connections(conn) if fix else 0
-    bad = [f'{c}: {o or "no RCON result"}' for c, o in res if not block_write_ok(o)]
-    return {'commands': len(commands), 'connections_fixed': fixed, 'seconds': round(time.time() - t0, 1),
-            'error_count': len(bad), 'errors': bad[:10]}
+    sx, _, sz = ids.shape
+    connections = []
+    families = [fix and family(block) is not None for block in pal]
+    planned = _array_commands(x0, y0, z0, ids, pal, skipped, families, connections)
+    first = next(planned, None)
+    count = failed = fixed = 0
+    errors = []
+    if first is not None:
+        with loaded_area((x0, z0, x0 + sx - 1, z0 + sz - 1)):
+            with closing(_command_results(chain((first,), planned))) as results:
+                for command, response in results:
+                    count += 1
+                    if not block_write_ok(response):
+                        failed += 1
+                        if len(errors) < 10:
+                            errors.append(f'{command}: {response or "no RCON result"}')
+            if connections:
+                fixed = fix_connections(connections)
+    return {'commands': count, 'connections_fixed': fixed, 'seconds': round(time.monotonic() - t0, 1),
+            'error_count': failed, 'errors': errors}
 
 
 def layers_to_array(legend, layers):

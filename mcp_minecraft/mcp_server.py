@@ -116,7 +116,7 @@ def t_cmds(commands):
     return text('\n'.join(lines))
 
 
-def _split(x1, y1, z1, x2, y2, z2, limit=32768):
+def _split(x1, y1, z1, x2, y2, z2, limit=mc.MAX_FILL_BLOCKS):
     x1, x2 = sorted((x1, x2)); y1, y2 = sorted((y1, y2)); z1, z2 = sorted((z1, z2))
     vol = (x2 - x1 + 1) * (y2 - y1 + 1) * (z2 - z1 + 1)
     if vol <= limit:
