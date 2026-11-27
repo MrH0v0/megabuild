@@ -24,7 +24,7 @@ PALETTE = ['minecraft:' + name for name in (
 
 RUN_BATCH = """
 from contextlib import contextmanager
-import json, runpy, sys, time
+import json, os, runpy, sys, time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -40,28 +40,68 @@ def lifecycle_lock():
             yield
 
 sys.modules['lab'] = SimpleNamespace(mc=mc, MIN_Y=-64, MAX_Y=319, lifecycle_lock=lifecycle_lock)
-if label in ('initial', 'resume'):
+save_boundary = {'before-save': 'before', 'after-save': 'after'}.get(label)
+if label in ('initial', 'resume', 'checkpoint-complete') or save_boundary:
     original = mc.rcon
     count = 0
-    receipt = (evidence / f'{label}-placements.jsonl').open('w', encoding='utf-8', buffering=1)
+    last_flushed = 0
+    stage = (save_boundary or label == 'checkpoint-complete') and os.environ.get('MCB_PROBE_STAGE_SAVES') == '1'
+    receipt = None if label == 'checkpoint-complete' else (
+        evidence / f'{label}-placements.jsonl').open('w', encoding='utf-8', buffering=1)
+    seconds = dict()
+    counts = dict()
+
+    def pause(marker):
+        (evidence / marker).touch()
+        while True:
+            time.sleep(.1)
+
+    def record_timing(key, elapsed):
+        if label == 'checkpoint-complete':
+            seconds[key] = seconds.get(key, 0.0) + elapsed
+            counts[key] = counts.get(key, 0) + 1
 
     def instrumented():
         connection = original()
         send = connection.command
 
         def traced(line):
-            global count
+            global count, last_flushed
+            boundary = save_boundary and count == cutoff and line == 'save-all flush'
+            if boundary and save_boundary == 'before':
+                pause(f'{label}.fault-ready')
+            if stage and line == 'save-all flush' and count > last_flushed:
+                start = time.perf_counter()
+                result = send('save-all')
+                assert 'Saved the game' in result, result
+                record_timing('stage_geometry', time.perf_counter() - start)
+            start = time.perf_counter()
             reply = send(line)
-            if line.startswith(('forceload add ', 'forceload remove ')):
+            elapsed = time.perf_counter() - start
+            if boundary and save_boundary == 'after':
+                assert 'Saved the game' in reply, reply
+                pause(f'{label}.fault-ready')
+            if receipt is not None and line.startswith(('forceload add ', 'forceload remove ')):
                 with (evidence / f'{label}-tickets.jsonl').open('a', encoding='utf-8') as out:
                     out.write(json.dumps([line, reply]) + '\\n')
             if line.startswith(('fill ', 'setblock ')) and line.endswith(' strict'):
                 count += 1
-                receipt.write(json.dumps([line, reply]) + '\\n')
-                if count == cutoff:
-                    (evidence / 'fault-ready').touch()
-                    while True:
-                        time.sleep(.1)
+                if receipt is not None:
+                    receipt.write(json.dumps([line, reply]) + '\\n')
+                if not save_boundary and count == cutoff:
+                    pause('fault-ready')
+                key = 'placement'
+            elif line == 'save-all flush':
+                key = 'save_geometry' if count > last_flushed else 'save_tickets_or_recovery'
+                last_flushed = count
+            elif line.startswith('forceload '):
+                key = 'ticket_commands'
+            else:
+                key = 'other_rcon'
+            record_timing(key, elapsed)
+            if label == 'checkpoint-complete' and key == 'placement' and count % 65536 == 0:
+                with (evidence / 'checkpoint-progress.jsonl').open('a', encoding='utf-8') as out:
+                    out.write(json.dumps({'placements': count, 'seconds': seconds}) + '\\n')
             return reply
 
         connection.command = traced
@@ -71,7 +111,12 @@ if label in ('initial', 'resume'):
 
 script = str(root / 'lab/batch.py')
 sys.argv = [script, *sys.argv[5:]]
-runpy.run_path(script, run_name='__main__')
+try:
+    runpy.run_path(script, run_name='__main__')
+finally:
+    if label == 'checkpoint-complete':
+        (evidence / 'checkpoint-complete-timings.json').write_text(
+            json.dumps({'seconds': seconds, 'count': counts}), encoding='utf-8')
 """
 
 
