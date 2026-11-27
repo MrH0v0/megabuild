@@ -301,7 +301,10 @@ def classpath():
 
 def rcon():
     p = read_props()
-    return Rcon('127.0.0.1', int(p.get('rcon.port', RCON_PORT)), p.get('rcon.password', ''))
+    password = p.get('rcon.password')
+    if not password:
+        raise RconError('RCON is not configured for this server directory')
+    return Rcon('127.0.0.1', int(p.get('rcon.port', RCON_PORT)), password)
 
 
 def is_running():
