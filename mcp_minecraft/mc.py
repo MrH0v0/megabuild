@@ -340,6 +340,23 @@ def cmds(commands):
     return list(_command_results(commands))
 
 
+def forced_chunks(connection):
+    result = connection.command('forceload query')
+    chunks = {(int(x), int(z)) for x, z in re.findall(r'\[(-?\d+), (-?\d+)\]', result)}
+    count = re.match(r'(\d+) force loaded chunk', result)
+    if result.startswith('No force loaded chunks') and not chunks:
+        return chunks
+    if count and int(count[1]) == len(chunks):
+        return chunks
+    raise RconError('Incomplete force-load query; cannot preserve existing chunk tickets')
+
+
+def flush_world(connection):
+    result = connection.command('save-all flush')
+    if 'Saved the game' not in result:
+        raise RconError(f'Could not flush block writes: {result}')
+
+
 class loaded_area:
     """Temporarily force-load the chunks of one or more XZ boxes (needed when no player is nearby)."""
 
@@ -367,33 +384,37 @@ class loaded_area:
             self.operations = operations.pop_all()
         return self
 
-    def _load_chunks(self):
+    def _load_chunks(self, *, remember=None, cancelled=None):
+        """Load with the instance lock held. Record ticket intent before sending an add."""
         self.added = []
         r = rcon()
         try:
-            already = r.command('forceload query')
-            reserved = {(int(x), int(z)) for x, z in re.findall(r'\[(-?\d+), (-?\d+)\]', already)}
-            expected = re.search(r'(\d+) force loaded chunks', already)
-            if expected and int(expected[1]) != len(reserved):
-                raise RconError('Incomplete force-load query; cannot preserve existing chunk tickets')
+            reserved = forced_chunks(r)
             pending = set()
+            batches = []
             for a, b, c, d in self.areas:
                 area = {(x, z) for x in range(a, c + 1) for z in range(b, d + 1)}
                 pending.update(area)
                 fresh = area - reserved
                 if fresh == area:
-                    batches = [(a, b, c, d)]
+                    batches.append((a, b, c, d))
                 else:
-                    batches = [(x, z, x, z) for x, z in sorted(fresh)]
-                for batch in batches:
-                    self.added.append(batch)
-                    response = self._force(r, 'add', *batch)
-                    if not response.lower().startswith('marked'):
-                        raise RconError(f'Cannot force-load chunk range {batch}: {response}')
+                    batches.extend((x, z, x, z) for x, z in sorted(fresh))
                 reserved.update(fresh)
+            if remember is not None:
+                remember(batches)
+            for batch in batches:
+                if cancelled is not None and cancelled():
+                    return
+                self.added.append(batch)
+                response = self._force(r, 'add', *batch)
+                if not response.lower().startswith('marked'):
+                    raise RconError(f'Cannot force-load chunk range {batch}: {response}')
             deadline = time.monotonic() + 30
             while pending:
                 for cx, cz in sorted(pending):
+                    if cancelled is not None and cancelled():
+                        return
                     pos = f'{cx * 16} 0 {cz * 16}'
                     # /execute if loaded tests a stronger ticking status than /fill needs in 26.3.
                     # A self-comparison succeeds once the chunk can serve block reads.
@@ -426,9 +447,7 @@ class loaded_area:
                     # Once tickets are removed, 26.3 can unload a changed chunk before
                     # a subsequent render's save-all flush sees it.
                     if os.environ.get('MC_FLUSH_BEFORE_UNLOAD') == '1':
-                        out = r.command('save-all flush')
-                        if 'Saved the game' not in out:
-                            raise RconError(f'Could not flush block writes: {out}')
+                        flush_world(r)
                 finally:
                     self._remove(r)
             finally:
