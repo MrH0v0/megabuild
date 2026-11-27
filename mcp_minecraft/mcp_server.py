@@ -1,4 +1,4 @@
-"""Minecraft MCP server (stdio, no dependencies).
+"""Minecraft MCP server over stdio.
 
 Controls a local Minecraft 26.3 dedicated server through RCON and reads the world files directly.
 Run by an MCP client (Claude Code): python mcp_server.py
@@ -8,7 +8,9 @@ import base64, json, re, sys, time, traceback, os
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mc  # noqa: E402
 
-PROTOCOL = '2025-06-18'
+PROTOCOL = '2025-11-25'
+SUPPORTED_PROTOCOLS = ('2024-11-05', '2025-03-26', '2025-06-18', PROTOCOL)
+BATCH_PROTOCOLS = ('2024-11-05', '2025-03-26')
 TOOLS = {}
 
 
@@ -16,11 +18,18 @@ class ToolError(Exception):
     """A tool ran but Minecraft rejected part or all of the operation."""
 
 
+class RpcError(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
 def tool(name, description, props=None, required=()):
     def deco(fn):
         TOOLS[name] = dict(fn=fn, spec={
             'name': name, 'description': description,
-            'inputSchema': {'type': 'object', 'properties': props or {}, 'required': list(required)}})
+            'inputSchema': {'type': 'object', 'properties': props or {}, 'required': list(required),
+                            'additionalProperties': False}})
         return fn
     return deco
 
@@ -356,16 +365,19 @@ def t_dp(pack, path, content, reload=True):
 
 # ---------------------------------------------------------------- JSON-RPC loop
 def send(msg):
-    sys.stdout.buffer.write((json.dumps(msg, ensure_ascii=False) + '\n').encode('utf-8'))
+    wire = json.dumps(msg, allow_nan=False).encode('utf-8')
+    sys.stdout.buffer.write(wire + b'\n')
     sys.stdout.buffer.flush()
 
 
 def handle(req):
     method = req.get('method')
-    rid = req.get('id')
     params = req.get('params') or {}
     if method == 'initialize':
-        return {'protocolVersion': params.get('protocolVersion', PROTOCOL),
+        requested = params.get('protocolVersion', PROTOCOL)
+        if not isinstance(requested, str):
+            raise RpcError(-32602, 'protocolVersion must be a string')
+        return {'protocolVersion': requested if requested in SUPPORTED_PROTOCOLS else PROTOCOL,
                 'capabilities': {'tools': {}},
                 'serverInfo': {'name': 'minecraft', 'version': '1.0.0'},
                 'instructions': ('Controls a LOCAL Minecraft Java server (not Realms). Start it with server_start; '
@@ -376,48 +388,94 @@ def handle(req):
         return {'tools': [t['spec'] for t in TOOLS.values()]}
     if method == 'tools/call':
         name = params.get('name')
-        args = params.get('arguments') or {}
+        args = params.get('arguments', {})
+        if not isinstance(name, str) or not isinstance(args, dict):
+            raise RpcError(-32602, 'Expected a tool name and an arguments object')
         t = TOOLS.get(name)
         if not t:
-            raise KeyError(f'unknown tool {name}')
+            raise RpcError(-32602, f'Unknown tool: {name}')
+        schema = t['spec']['inputSchema']
+        missing = sorted(set(schema.get('required', ())) - args.keys())
+        unknown = sorted(args.keys() - schema.get('properties', {}).keys())
+        if missing or unknown:
+            issues = []
+            if missing:
+                issues.append('Missing arguments: ' + ', '.join(missing))
+            if unknown:
+                issues.append('Unknown arguments: ' + ', '.join(unknown))
+            return {'content': text('. '.join(issues)), 'isError': True}
         try:
             return {'content': t['fn'](**args), 'isError': False}
-        except ToolError as e:
+        except (ToolError, ValueError) as e:
             return {'content': text(str(e)), 'isError': True}
         except mc.SetupError as e:
             return {'content': text(f'Setup problem: {e}'), 'isError': True}
-        except (mc.RconError, ConnectionRefusedError, OSError) as e:
-            hint = '' if mc.is_running() else ' (server is not running - call server_start)'
-            return {'content': text(f'{type(e).__name__}: {e}{hint}'), 'isError': True}
-        except Exception as e:
-            return {'content': text(f'{type(e).__name__}: {e}\n{traceback.format_exc(limit=3)}'), 'isError': True}
+        except (mc.RconError, OSError) as e:
+            return {'content': text(f'{type(e).__name__}: {e}'), 'isError': True}
     if method == 'ping':
         return {}
-    if rid is None:
-        return None  # notification
-    raise NotImplementedError(method)
+    raise RpcError(-32601, f'Method not found: {method}')
+
+
+def rpc_error(rid, code, message):
+    return {'jsonrpc': '2.0', 'id': rid, 'error': {'code': code, 'message': message}}
+
+
+class StdioSession:
+    """One MCP client connection. Never dispatch notifications as tool calls."""
+
+    def __init__(self):
+        self.version = None
+
+    def request(self, req):
+        if not isinstance(req, dict) or req.get('jsonrpc') != '2.0' or not isinstance(req.get('method'), str):
+            return rpc_error(None, -32600, 'Invalid request')
+        if 'id' not in req:
+            return None
+        rid = req['id']
+        if type(rid) not in (str, int):
+            return rpc_error(None, -32600, 'Invalid request ID')
+        if 'params' in req and not isinstance(req['params'], dict):
+            return rpc_error(rid, -32602, 'params must be an object')
+        method = req['method']
+        if self.version is None and method not in ('initialize', 'ping'):
+            return rpc_error(rid, -32002, 'Initialize the MCP session first')
+        if self.version is not None and method == 'initialize':
+            return rpc_error(rid, -32600, 'The MCP session is already initialized')
+        try:
+            result = handle(req)
+        except RpcError as exc:
+            return rpc_error(rid, exc.code, str(exc))
+        except Exception:
+            traceback.print_exc(file=sys.stderr)
+            return rpc_error(rid, -32603, 'Internal server error. See the MCP server log.')
+        if method == 'initialize':
+            self.version = result['protocolVersion']
+        return {'jsonrpc': '2.0', 'id': rid, 'result': result}
+
+    def receive(self, message):
+        if isinstance(message, list) and message and self.version in BATCH_PROTOCOLS:
+            return [reply for request in message if (reply := self.request(request)) is not None] or None
+        return self.request(message)
+
+
+def invalid_json_constant(value):
+    raise ValueError(f'Invalid JSON constant: {value}')
 
 
 def main():
+    session = StdioSession()
     for raw in sys.stdin.buffer:
-        line = raw.decode('utf-8', 'replace').strip()
-        if not line:
+        if not raw.strip():
             continue
         try:
-            req = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        rid = req.get('id')
-        try:
-            res = handle(req)
-            if rid is not None and res is not None:
-                send({'jsonrpc': '2.0', 'id': rid, 'result': res})
-        except NotImplementedError as e:
-            if rid is not None:
-                send({'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32601, 'message': f'method not found: {e}'}})
-        except Exception as e:
-            if rid is not None:
-                send({'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32603, 'message': str(e)}})
+            message = json.loads(raw.decode('utf-8'), parse_constant=invalid_json_constant)
+        except (ValueError, RecursionError):
+            send(rpc_error(None, -32700, 'Parse error'))
+        else:
+            response = session.receive(message)
+            if response is not None:
+                send(response)
 
 
 if __name__ == '__main__':
