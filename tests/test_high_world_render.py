@@ -11,6 +11,13 @@ import mc
 import isorender
 
 
+def patch_top_section(monkeypatch, ids, palette):
+    def section(self, x1, y1, z1, *end, **kwargs):
+        yield (x1, y1, z1), ids, palette
+
+    monkeypatch.setattr(mc.WorldReader, '_box_sections', section)
+
+
 def test_region_reads_one_chunk_without_reading_unrelated_sectors(tmp_path, monkeypatch):
     region = tmp_path / 'r.-1.0.mca'
     mc.nbt.write_region(region, {(31, 0): mc.nbt.dumps({'xPos': mc.nbt.Int(-1)}),
@@ -91,10 +98,10 @@ def test_isometric_scale_accounts_for_projected_height(tmp_path, monkeypatch):
 def test_top_render_distinguishes_redstone_blocks_from_stone(tmp_path, monkeypatch):
     monkeypatch.setattr(mc, 'SERVER_DIR', str(tmp_path))
     monkeypatch.setattr(mc, 'is_running', lambda: False)
-    monkeypatch.setattr(mc.WorldReader, 'box', lambda *args: (
+    patch_top_section(monkeypatch,
         np.array([[[1]], [[2]], [[3]]], dtype=np.int32),
         ['minecraft:air', 'minecraft:redstone_block', 'minecraft:stone', 'minecraft:redstone_ore'],
-    ))
+    )
     png, _ = mc.render(0, 2031, 0, 2, 2031, 0, view='top')
     with Image.open(io.BytesIO(png)) as image:
         assert image.getpixel((1, 1)) == (180, 20, 20)
@@ -104,11 +111,11 @@ def test_top_render_distinguishes_redstone_blocks_from_stone(tmp_path, monkeypat
 def test_top_palette_preserves_dyed_material_and_end_stone_colors(tmp_path, monkeypatch):
     monkeypatch.setattr(mc, 'SERVER_DIR', str(tmp_path))
     monkeypatch.setattr(mc, 'is_running', lambda: False)
-    monkeypatch.setattr(mc.WorldReader, 'box', lambda *args: (
+    patch_top_section(monkeypatch,
         np.arange(1, 6).reshape(5, 1, 1),
         ['minecraft:air', 'minecraft:white_wool', 'minecraft:black_wool', 'minecraft:red_concrete',
          'minecraft:blue_concrete', 'minecraft:end_stone'],
-    ))
+    )
     png, _ = mc.render(0, 64, 0, 4, 64, 0, view='top', max_px=5)
     with Image.open(io.BytesIO(png)) as image:
         assert image.size == (5, 1)
@@ -145,12 +152,24 @@ def test_elevation_keeps_half_block_height_and_world_axes(tmp_path, monkeypatch)
 def test_top_render_does_not_drop_stairs(tmp_path, monkeypatch):
     monkeypatch.setattr(mc, 'SERVER_DIR', str(tmp_path))
     monkeypatch.setattr(mc, 'is_running', lambda: False)
-    monkeypatch.setattr(mc.WorldReader, 'box', lambda *args: (
+    patch_top_section(monkeypatch,
         np.ones((1, 1, 1), dtype=np.int32), ['minecraft:air', 'minecraft:quartz_stairs'],
-    ))
+    )
     png, _ = mc.render(0, 2031, 0, 0, 2031, 0, view='top')
     with Image.open(io.BytesIO(png)) as image:
         assert image.getpixel((0, 0)) == (235, 230, 225)
+
+
+def test_top_columns_combine_sections_without_hiding_blocks_under_light(monkeypatch):
+    reader = mc.WorldReader()
+    sections = [
+        ((-1, 2030, 0), np.array([[[0], [0]], [[1], [0]]]), ['minecraft:light[level=15]', 'minecraft:gold_block']),
+        ((-1, 2028, 0), np.array([[[0], [1]], [[1], [0]]]), ['minecraft:air', 'minecraft:stone']),
+    ]
+    monkeypatch.setattr(reader, '_box_sections', lambda *args, **kwargs: iter(sections))
+    heights, ids, palette = reader.column_tops(-1, 2028, 0, 0, 2031, 0)
+    assert heights[:, 0].tolist() == [1, 2]
+    assert [palette[i] for i in ids[:, 0]] == ['minecraft:stone', 'minecraft:gold_block']
 
 
 def test_extreme_thin_iso_render_is_rejected_before_capture():

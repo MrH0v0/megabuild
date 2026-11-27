@@ -1,12 +1,14 @@
 """Measure maintainer audit fixtures without opening a live server or save."""
 import argparse
 from contextlib import nullcontext
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import sys
 import time
 import tracemalloc
+from zipfile import ZipFile
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -68,9 +70,28 @@ def array_planning(mc):
     return data
 
 
+def top_render(mc):
+    saved = EVIDENCE / 'render-bench/sky-gardens'
+    if not (saved / 'level.dat').is_file():
+        with ZipFile(ROOT / 'maps/sky-gardens.zip') as bundle:
+            bundle.extractall(saved.parent)
+    mc.SERVER_DIR = str(saved.parent)
+    mc.world_dir = lambda: str(saved)
+    mc.is_running = lambda: False
+    bounds = (-64, -64, -64, 63, 1983, 63)
+    tracemalloc.start()
+    start = time.perf_counter()
+    png, path, info = mc.render_view(*bounds, view='top', max_px=384)
+    seconds = time.perf_counter() - start
+    _, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    return {'seconds': round(seconds, 4), 'peak_mib': round(peak / 2**20, 3), 'bounds': bounds,
+            'pixels': info['pixels'], 'sha256': sha256(png).hexdigest(), 'image': path}
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    benchmarks = {'log': log_tail, 'array': array_planning}
+    benchmarks = {'log': log_tail, 'array': array_planning, 'render-top': top_render}
     parser.add_argument('case', choices=benchmarks)
     parser.add_argument('--base', type=Path, default=ROOT, help='checkout containing mcp_minecraft/')
     args = parser.parse_args()
