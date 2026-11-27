@@ -45,7 +45,15 @@ python -X utf8 lab/world_state_probe.py
 
 真实独立世界上，持黄金块旧版本的请求无法覆盖石头，原石头和票据都保留。三种同步入口使用各自的当前版本时均写入成功。两个方块、票据已存在的同尺寸填充耗时从 0.018 秒增到 0.066 秒，陈旧提交在 0.045 秒内拒绝。证据在 `mcserver/maintainer-audit/state-audit-bgvb7pb5/report.json`。
 
-版本保护的串行保证适用于使用 MCB 实例锁的调用。游戏内编辑或直接 RCON 可以绕过该锁，持续任务的提交条件仍待接入。当前保护在操作开始前做冲突检测，后续的写入序列沿用 Minecraft 自身的执行语义。
+`job_start` 和 `lab/batch.py --durable` 也接受同一包围盒的版本前置条件。条件与计划一起写入 SQLite，在世界操作锁内、申请任务票据前验证。陈旧计划可查询和重试，重试沿用原版本。任务即将发送第一条写入时消耗该条件，此后续跑通过持久检查点重放同一计划。同步批量 CLI 可独立使用 `--expected-revision`。
+
+真实 MCP 任务的陈旧提交在 0.098 秒内拒绝，检查点为零，没有申请票据。两个方块的同尺寸新提交耗时从 0.131 秒增到 0.178 秒。另一次合成随机任务在第 1,057 条命令应答后强制停止 Java，从检查点 1,024 续跑。最终逐格核对 65,536 格均匹配，临时票据已清理，两个预先存在的票据仍在。证据见 `mcserver/maintainer-audit/state-audit-sasmi9t5/report.json` 和 `mcserver/maintainer-audit/batch-recovery-vt7nve38/report.json`。
+
+版本保护适用于使用 MCB 实例锁的调用。游戏内编辑和直接 RCON 仍可绕过该锁。上游可独立采用可选工具参数及兼容旧任务库的独立条件表。
+
+```powershell
+python -X utf8 lab/batch_recovery_probe.py --kill-server --random-short --guard
+```
 
 ## 稀疏透视
 

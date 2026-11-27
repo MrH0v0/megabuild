@@ -420,10 +420,12 @@ PLACEMENTS = {'type': 'array', 'minItems': 1, 'items': {
 
 @tool('job_start', 'Start a durable background placement job in the Overworld. Each operation has from: [x,y,z], '
       'block: block ID with optional states, and optional inclusive to: [x,y,z] for a fill. Operations use Vanilla '
-      'strict placement (Java 1.21.5+) and are replayed in order. Returns a job ID. Poll job_status.',
-      {'operations': PLACEMENTS}, ('operations',))
-def t_job_start(operations):
-    return text(Jobs().start(operations))
+      'strict placement (Java 1.21.5+) and are replayed in order. '
+      'Pass expected_revision from a render of the bounding box to reject stale first writes. '
+      'Returns a job ID. Poll job_status.',
+      {'operations': PLACEMENTS, 'expected_revision': {'type': 'string', 'pattern': '^[a-f0-9]{64}$'}}, ('operations',))
+def t_job_start(operations, expected_revision=None):
+    return text(Jobs().start(operations, expected_revision=expected_revision))
 
 
 @tool('job_status', 'Get a durable job’s state, saved command count, unconfirmed batch and ticket cleanup status.',

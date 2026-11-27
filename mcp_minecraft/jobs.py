@@ -24,7 +24,7 @@ _slots = set()
 _slots_guard = Lock()
 
 
-def _commands(operations):
+def _checked_operations(operations):
     for i, operation in enumerate(operations):
         if not isinstance(operation, dict) or set(operation) - {'from', 'to', 'block'}:
             raise ValueError(f'operations[{i}] expects from, optional to, and block')
@@ -37,6 +37,11 @@ def _commands(operations):
         block = operation.get('block')
         if not isinstance(block, str) or len(block) > 1000 or not BLOCK.fullmatch(block):
             raise ValueError(f'operations[{i}].block expects a block ID with optional states')
+        yield first, last, block
+
+
+def _commands(operations):
+    for first, last, block in _checked_operations(operations):
         (x1, x2), (y1, y2), (z1, z2) = (sorted(pair) for pair in zip(first, last))
         # Split at chunk boundaries, then at the Vanilla fill-volume limit.
         for cx in range(x1 >> 4, (x2 >> 4) + 1):
@@ -51,6 +56,17 @@ def _commands(operations):
                     else:
                         command = f'fill {x} {y} {z} {end_x} {end_y} {end_z} {block} strict'
                     yield command, cx, cz
+
+
+def _enclosing_bounds(operations):
+    corners = (point for first, last, _ in _checked_operations(operations) for point in (first, last))
+    low = next(corners).copy()
+    high = low.copy()
+    for point in corners:
+        for axis, value in enumerate(point):
+            low[axis] = min(low[axis], value)
+            high[axis] = max(high[axis], value)
+    return low + high
 
 
 def _runs(changes):
@@ -115,6 +131,9 @@ class Jobs:
                     job_id TEXT NOT NULL, seq INTEGER NOT NULL, text TEXT NOT NULL,
                     cx INTEGER NOT NULL, cz INTEGER NOT NULL, PRIMARY KEY (job_id, seq)
                 );
+                CREATE TABLE IF NOT EXISTS write_precondition (
+                    job_id TEXT PRIMARY KEY, bounds TEXT NOT NULL, revision TEXT NOT NULL
+                );
             """)
 
     def _connect(self):
@@ -150,18 +169,27 @@ class Jobs:
             with _slots_guard:
                 _slots.remove(lock)
 
-    def start(self, operations):
+    def start(self, operations, *, expected_revision=None):
         if not isinstance(operations, list) or not operations:
             raise ValueError('Provide a nonempty list of block operations')
-        return self._submit(_commands(operations), 1_000_000)
+        bounds = None
+        if expected_revision is not None:
+            mc.validate_revision(expected_revision)
+            bounds = _enclosing_bounds(operations)
+        return self._submit(_commands(operations), 1_000_000, bounds, expected_revision)
 
-    def start_array(self, x, y, z, ids, palette, *, skip_air=True):
+    def start_array(self, x, y, z, ids, palette, *, skip_air=True, expected_revision=None):
         """Compile an immutable strict placement plan from a NumPy tile."""
         ids, palette, skipped = mc._array_inputs(ids, palette, skip_air)
         boxes = _array_boxes(x, y, z, ids, palette, skipped)
-        return self._submit(_commands(boxes), ids.size)
+        bounds = None
+        if expected_revision is not None:
+            mc.validate_revision(expected_revision)
+            w, h, d = ids.shape
+            bounds = (x, y, z, x + w - 1, y + h - 1, z + d - 1)
+        return self._submit(_commands(boxes), ids.size, bounds, expected_revision)
 
-    def _submit(self, commands, limit):
+    def _submit(self, commands, limit, bounds, expected_revision):
         job_id = uuid4().hex
         with worldfiles.instance_lock(mc.SERVER_DIR), closing(self._connect()) as db, db:
             world = _world_id(create=True)
@@ -172,6 +200,9 @@ class Jobs:
                     raise ValueError(f'Job exceeds {limit:,} placement commands. Divide it into jobs.')
                 db.execute('INSERT INTO command VALUES (?, ?, ?, ?, ?)', (job_id, total - 1, *command))
             db.execute('UPDATE job SET total=? WHERE id=?', (total, job_id))
+            if total and expected_revision is not None:
+                db.execute('INSERT INTO write_precondition VALUES (?, ?, ?)',
+                           (job_id, json.dumps(bounds), expected_revision))
         return self.resume(job_id)
 
     def status(self, job_id):
@@ -272,6 +303,7 @@ class Jobs:
         if other:
             raise ValueError(f'Resume or cancel job {other["id"]} to recover its tickets first')
         self._settle(db, job_id, row['checkpoint'], retain_pending=True)
+        precondition = db.execute('SELECT bounds, revision FROM write_precondition WHERE job_id=?', (job_id,)).fetchone()
         ready = set()
         r = None
 
@@ -283,6 +315,8 @@ class Jobs:
                 with db:
                     db.execute('UPDATE job SET state=? WHERE id=?', (state, job_id))
                 return
+            if precondition is not None:
+                mc.require_world_revision(json.loads(precondition['bounds']), precondition['revision'])
             first = row['checkpoint']
             batch = db.execute('SELECT * FROM command WHERE job_id=? AND seq>=? ORDER BY seq LIMIT ?',
                                (job_id, first, BATCH_SIZE + 1)).fetchall()
@@ -324,6 +358,12 @@ class Jobs:
                             break
                         next_poll = index + CANCEL_POLL_COMMANDS
                         poll_deadline = now + CANCEL_POLL_SECONDS
+                    if precondition is not None:
+                        # Once placement can be sent, recovery must use the saved
+                        # plan instead of comparing against the pre-job blocks.
+                        with db:
+                            db.execute('DELETE FROM write_precondition WHERE job_id=?', (job_id,))
+                        precondition = None
                     reply = r.command(line)
                     if reply.startswith('Could not set the block') and line.startswith('setblock '):
                         _, x, y, z, block, _ = line.split()

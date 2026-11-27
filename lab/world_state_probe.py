@@ -13,7 +13,7 @@ from unittest.mock import patch
 import numpy as np
 from PIL import Image
 
-from job_recovery_probe import tickets, vanilla
+from job_recovery_probe import tickets, vanilla, wait_for
 from maintainer_probe import EVIDENCE, INSTALL, ROOT, VERSION, available_ports
 
 
@@ -63,6 +63,40 @@ def guarded_writes(mc, stale, fresh):
     return {'stale_write_rejected': True, 'preserved_tickets': sorted(before),
             'guarded_fill_seconds': guarded_seconds, 'unguarded_fill_seconds': unguarded_seconds,
             'stale_check_seconds': stale_seconds, 'successful_guarded_writes': ['fill', 'place_blocks', 'place_array']}
+
+
+def durable_writes(mc, stale):
+    import mcp_server
+
+    before = tickets(mc)
+
+    def submit(material, **guard):
+        operations = [{'from': list(BOUNDS[:3]), 'to': list(BOUNDS[3:]), 'block': material}]
+        started = perf_counter()
+        active = json.loads(mcp_server.t_job_start(operations, **guard)[0]['text'])
+
+        def finished():
+            state = json.loads(mcp_server.t_job_status(active['job_id'])[0]['text'])
+            return state if state['state'] in ('completed', 'failed') else None
+
+        return wait_for(finished, 20, 'durable revision probe'), perf_counter() - started
+
+    stale_result, stale_time = submit('minecraft:stone', expected_revision=stale)
+    assert stale_result['state'] == 'failed' and 'revision conflict' in stale_result['error'], stale_result
+    assert stale_result['checkpoint'] == 0 and not stale_result['ticket_cleanup_pending']
+    assert tickets(mc) == before
+    preview = render(mc)
+    assert preview['colors'] == [mc.color('diamond_block')] * 2
+    guarded, guarded_time = submit('minecraft:stone', expected_revision=preview['info']['world_revision'])
+    assert guarded['state'] == 'completed' and guarded['checkpoint'] == 2, guarded
+    assert render(mc)['colors'] == [mc.color('stone')] * 2
+    plain, plain_time = submit('minecraft:diamond_block')
+    assert plain['state'] == 'completed' and plain['checkpoint'] == 2, plain
+    assert render(mc)['colors'] == [mc.color('diamond_block')] * 2
+    assert tickets(mc) == before
+    return {'stale_status': stale_result, 'guarded_status': guarded,
+            'seconds': {'stale': stale_time, 'guarded': guarded_time, 'unguarded': plain_time},
+            'preserved_tickets': sorted(before)}
 
 
 def run(java, jar, eula):
@@ -125,10 +159,12 @@ def run(java, jar, eula):
         else:
             assert during['colors'] == [mc.color('gold_block'), mc.color('stone')], during
         guarded = None
+        durable = None
         if hasattr(mc.loaded_area, 'expect_revision'):
             guarded = guarded_writes(mc, first['info']['world_revision'], last['info']['world_revision'])
+            durable = durable_writes(mc, first['info']['world_revision'])
         assert mc.cmd('forceload remove -1 0 0 0').startswith('Unmarked')
-    report = {'before': first, 'during': during, 'after': last, 'guarded_writes': guarded}
+    report = {'before': first, 'during': during, 'after': last, 'guarded_writes': guarded, 'durable_writes': durable}
     (root / 'report.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
     print(json.dumps(report), flush=True)
 
