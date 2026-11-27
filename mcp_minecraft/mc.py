@@ -6,7 +6,7 @@ Everything is auto-detected; override with environment variables:
   JAVA           path to java / java.exe        (default: launcher's bundled runtime)
   MC_SERVER_DIR  where the server lives         (default: <repo>/mcserver)
 """
-import glob, io, json, math, os, platform, re, secrets, shutil, socket, struct, subprocess, sys, time, zipfile
+import glob, io, json, math, os, platform, re, secrets, shutil, socket, struct, subprocess, sys, tempfile, time, zipfile
 
 import numpy as np
 
@@ -15,6 +15,7 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 import nbt  # noqa: E402
 from blockcolors import color  # noqa: E402
+from worldview import ORTHO_VIEWS  # noqa: E402
 
 OS = {'Windows': 'windows', 'Darwin': 'osx'}.get(platform.system(), 'linux')
 
@@ -720,21 +721,61 @@ def describe_box(x1, y1, z1, x2, y2, z2, mode='summary', limit=400):
 
 
 # ====================================================================== rendering
+RENDER_VIEWS = ('iso', 'top', *ORTHO_VIEWS)
+INVISIBLE = frozenset(('air', 'cave_air', 'void_air', 'barrier', 'light', 'structure_void'))
+
+
 def render(x1, y1, z1, x2, y2, z2, view='iso', rotation=0, max_px=1400, style='textured'):
+    """Render a box and save its PNG, preserving the historical two-item return."""
+    png, path, _ = render_view(x1, y1, z1, x2, y2, z2, view, rotation, max_px, style)
+    return png, path
+
+
+def render_view(x1, y1, z1, x2, y2, z2, view='iso', rotation=0, max_px=1400, style='textured'):
+    if view not in RENDER_VIEWS:
+        raise ValueError(f'view must be one of {", ".join(RENDER_VIEWS)}')
+    if style not in ('textured', 'flat'):
+        raise ValueError('style must be textured or flat')
+    if not 1 <= max_px <= 2048:
+        raise ValueError('max_px must be between 1 and 2048')
+    x1, x2 = sorted((x1, x2)); y1, y2 = sorted((y1, y2)); z1, z2 = sorted((z1, z2))
+    width, height, depth = x2 - x1 + 1, y2 - y1 + 1, z2 - z1 + 1
+    if width * height * depth > 40_000_000:
+        raise ValueError('box too large to render (max 40M blocks); split the bounds')
+    extent = max(width + depth, height + (width + depth) / 2)
+    scale = max(2, min(16, int(max_px / extent)))
+    # The final PNG limit does not bound the intermediate canvas on very thin boxes.
+    if view == 'iso' and ((width + depth + 2) * scale
+                          * ((width + depth) * scale // 2 + (height + 2) * scale) > 12_000_000):
+        raise ValueError('projected canvas too large; split the bounds or use a cardinal view')
+    if view in ORTHO_VIEWS:
+        horizontal = width if view in ('south', 'north') else depth
+        if horizontal * height * 4 > 12_000_000:
+            raise ValueError('elevation canvas too large; split the visible face')
+    if view == 'top' and width * depth > 12_000_000:
+        raise ValueError('top canvas too large; split the bounds')
+
     if is_running():
         cmd('save-all flush')
         time.sleep(0.4)
     from PIL import Image
     a, pal = WorldReader().box(x1, y1, z1, x2, y2, z2)
     cols = np.array([color(p) if i else (0, 0, 0) for i, p in enumerate(pal)], np.float32)
-    passthru = np.array([('air' in p or 'void' in p) for p in pal])
+    passthru = np.array([p.split('[', 1)[0].removeprefix('minecraft:') in INVISIBLE for p in pal])
+    requested_style = style
     if view == 'iso' and style == 'textured':
         try:
             import isorender  # noqa: F401  (needs the game jar for textures)
             isorender.Textures()
         except Exception:
             style = 'flat'
-    if view == 'top':
+    axes = None
+    if view in ORTHO_VIEWS:
+        from worldview import elevation
+        im = elevation(a, pal, cols, passthru, view)
+        axes = {'right': ORTHO_VIEWS[view][1], 'up': '+Y'}
+        style = 'palette'
+    elif view == 'top':
         nz = ~passthru[a]
         h = a.shape[1]
         ys = np.where(nz.any(1), h - 1 - np.argmax(nz[:, ::-1, :], axis=1), -1)
@@ -746,11 +787,10 @@ def render(x1, y1, z1, x2, y2, z2, view='iso', rotation=0, max_px=1400, style='t
         img = img * shade[..., None]
         img[ys < 0] = (25, 35, 60)
         im = Image.fromarray(np.clip(img, 0, 255).astype(np.uint8).transpose(1, 0, 2))
+        axes = {'right': '+X', 'up': '-Z'}
+        style = 'palette'
     elif style == 'textured':
         import isorender
-        w_, h_, d_ = a.shape
-        projected_extent = max(w_ + d_, h_ + (w_ + d_) / 2)
-        scale = max(2, min(16, int(max_px / projected_extent)))
         im = isorender.render(a, pal, a=scale, rotation=rotation % 4).convert('RGB')
     else:
         sub = np.rot90(a, rotation % 4, axes=(0, 2)) if rotation % 4 else a
@@ -784,14 +824,22 @@ def render(x1, y1, z1, x2, y2, z2, view='iso', rotation=0, max_px=1400, style='t
         im = im.resize((im.width * k, im.height * k), Image.NEAREST)
     if max(im.size) > max_px:
         s = max_px / max(im.size)
-        im = im.resize((int(im.width * s), int(im.height * s)), Image.LANCZOS)
+        im = im.resize((max(1, int(im.width * s)), max(1, int(im.height * s))), Image.LANCZOS)
     bio = io.BytesIO()
     im.save(bio, 'PNG')
     path = os.path.join(SERVER_DIR, 'renders')
     os.makedirs(path, exist_ok=True)
-    fn = os.path.join(path, time.strftime('render-%Y%m%d-%H%M%S.png'))
-    im.save(fn)
-    return bio.getvalue(), fn
+    raw = bio.getvalue()
+    with tempfile.NamedTemporaryFile(dir=path, prefix=time.strftime('render-%Y%m%d-%H%M%S-'),
+                                     suffix='.png', delete=False) as saved:
+        saved.write(raw)
+    info = {'view': view, 'style': style, 'requested_style': requested_style,
+            'bounds': [x1, y1, z1, x2, y2, z2], 'pixels': list(im.size)}
+    if axes:
+        info['axes'] = axes
+    else:
+        info['rotation'] = rotation % 4
+    return raw, saved.name, info
 
 
 # ====================================================================== datapacks

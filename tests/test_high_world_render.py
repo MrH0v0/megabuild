@@ -4,6 +4,7 @@ import io
 
 import numpy as np
 from PIL import Image
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'mcp_minecraft'))
 import mc
@@ -55,3 +56,37 @@ def test_top_render_distinguishes_redstone_blocks_from_stone(tmp_path, monkeypat
     with Image.open(io.BytesIO(png)) as image:
         assert image.getpixel((1, 1)) == (180, 20, 20)
         assert image.getpixel((5, 1)) == image.getpixel((9, 1)) == (125, 125, 125)
+
+
+def test_elevation_keeps_half_block_height_and_world_axes(tmp_path, monkeypatch):
+    monkeypatch.setattr(mc, 'SERVER_DIR', str(tmp_path))
+    monkeypatch.setattr(mc, 'is_running', lambda: False)
+    monkeypatch.setattr(mc.WorldReader, 'box', lambda *args: (
+        np.array([[[1]], [[2]]], dtype=np.int32),
+        ['minecraft:air', 'minecraft:quartz_slab', 'minecraft:gold_block'],
+    ))
+    png, path, info = mc.render_view(1, 2031, -1, 0, 2031, -1, view='south')
+    assert info['bounds'] == [0, 2031, -1, 1, 2031, -1]
+    assert info['axes'] == {'right': '+X', 'up': '+Y'}
+    assert Path(path).read_bytes() == png
+    with Image.open(io.BytesIO(png)) as image:
+        assert image.getpixel((1, 1)) == (25, 35, 60)
+        assert image.getpixel((1, 5)) == (235, 230, 225)
+        assert image.getpixel((9, 1)) == (240, 200, 60)
+    assert mc.render(0, 2031, -1, 1, 2031, -1, view='south')[1] != path
+
+
+def test_top_render_does_not_drop_stairs(tmp_path, monkeypatch):
+    monkeypatch.setattr(mc, 'SERVER_DIR', str(tmp_path))
+    monkeypatch.setattr(mc, 'is_running', lambda: False)
+    monkeypatch.setattr(mc.WorldReader, 'box', lambda *args: (
+        np.ones((1, 1, 1), dtype=np.int32), ['minecraft:air', 'minecraft:quartz_stairs'],
+    ))
+    png, _ = mc.render(0, 2031, 0, 0, 2031, 0, view='top')
+    with Image.open(io.BytesIO(png)) as image:
+        assert image.getpixel((0, 0)) == (235, 230, 225)
+
+
+def test_extreme_thin_iso_render_is_rejected_before_capture():
+    with pytest.raises(ValueError, match='projected canvas too large'):
+        mc.render(0, 64, 0, 99_999, 64, 0)

@@ -90,7 +90,11 @@ def run(report):
         bounds = box(-8, 2021, -21, 17, 11, 2)
         report['iso'] = render('iso', bounds, view='iso')
         report['south'] = render('south', bounds, view='south')
+        report['east_section'] = render('east-section', box(0, 2021, -21, 1, 11, 2), view='east')
         report['shape_image'] = render('shapes', box(-20, 2028, -20, 13, 3, 5))
+        report['stair_top'] = render('stair-top', box(-15, Y, -17, 1, 1, 1), view='top')
+        with Image.open(lab.STATE / 'audit-evidence' / f'{report["label"]}-stair-top.png') as im:
+            report['stair_top_pixel'] = im.getpixel((0, 0))
         report['unknown_view'] = render('unknown', bounds, view='invalid-view')
         report['oversize'] = render('oversize', box(0, 0, 0, 350, 350, 350))
         result = call('build_layers', x=-3, y=2030, z=-17, legend={'a': 'air'}, layers=[['a. ']])
