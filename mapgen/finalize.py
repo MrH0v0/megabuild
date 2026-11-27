@@ -3,23 +3,28 @@
 Usage: python mapgen/finalize.py <work_dir> [--to-saves]   (--to-saves also copies it to .minecraft/saves
 under a new name; an existing world is never overwritten)
 """
-import json, os, shutil, sys, subprocess, zipfile
+import argparse, json, os, shutil, sys, subprocess, tempfile
 import numpy as np
 from PIL import Image
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'mcp_minecraft'))
 import nbt  # noqa: E402
 import server  # noqa: E402
+from world import package_world
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SP = sys.argv[1]                      # work dir
 WORLD_NAME = 'Небесные Сады'
 import mc  # noqa: E402
 SAVES = mc.SAVES
 ROOT = os.path.dirname(HERE)
 
-srv = os.path.join(SP, 'final_srv')
-if os.path.exists(srv):
-    shutil.rmtree(srv)
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('work_dir')
+parser.add_argument('--output', default=os.path.join(ROOT, 'maps', 'sky-gardens.zip'))
+parser.add_argument('--to-saves', action='store_true')
+args = parser.parse_args()
+os.makedirs(args.work_dir, exist_ok=True)
+SP = tempfile.mkdtemp(prefix='sky-gardens-', dir=args.work_dir)
+srv = os.path.join(SP, 'server')
 os.makedirs(srv)
 open(os.path.join(srv, 'eula.txt'), 'w').write('eula=true\n')
 open(os.path.join(srv, 'server.properties'), 'w').write(r'''level-name=world
@@ -27,7 +32,8 @@ level-type=minecraft\:flat
 generator-settings={"layers"\:[{"block"\:"minecraft\:air","height"\:1}],"biome"\:"minecraft\:the_void","features"\:false,"lakes"\:false,"structure_overrides"\:[]}
 generate-structures=false
 online-mode=false
-server-port=25599
+server-ip=127.0.0.1
+server-port=0
 spawn-protection=0
 gamemode=creative
 difficulty=peaceful
@@ -51,8 +57,9 @@ for sub in ('entities', 'poi'):
     if os.path.exists(p):
         shutil.rmtree(p)
 print('== generating')
-subprocess.check_call([sys.executable, os.path.join(HERE, 'build.py'), region])
-meta = json.load(open(os.path.join(HERE, 'meta.json'), encoding='utf-8'))
+subprocess.check_call([sys.executable, os.path.join(HERE, 'build.py'), region, '--artifacts', SP])
+with open(os.path.join(SP, 'meta.json'), encoding='utf-8') as f:
+    meta = json.load(f)
 
 
 def esc(s):
@@ -121,16 +128,11 @@ except Exception as e:
     print('icon failed', e)
 
 # 5) pack into maps/sky-gardens.zip
-out = os.path.join(ROOT, 'maps', 'sky-gardens.zip')
-with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as z:
-    wroot = os.path.join(srv, 'world')
-    for base, dirs, files in os.walk(wroot):
-        for f in files:
-            full = os.path.join(base, f)
-            z.write(full, os.path.join('sky-gardens', os.path.relpath(full, wroot)))
+out = os.path.abspath(args.output)
+package_world(os.path.join(srv, 'world'), out)
 print('== packed', out, os.path.getsize(out) // 1024, 'KB')
 
-if '--to-saves' in sys.argv:
+if args.to_saves:
     dst = os.path.join(SAVES, WORLD_NAME)
     k = 2
     while os.path.exists(dst):

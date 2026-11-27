@@ -1643,13 +1643,20 @@ SPAWN = (0, P + 1, 12)
 LABEL_TEXT = {
     'N': (f'Морозный пик', 'aqua'), 'S': ('Оазис', 'yellow'), 'E': ('Сакура', 'light_purple'), 'W': ('Вулкан', 'red')}
 if __name__ == '__main__':
-    out = sys.argv[1]
-    n = W.save_regions(out)
-    print('regions written:', n, 'palette size:', len(W.palette))
-    np.save(os.path.join(os.path.dirname(__file__), 'preview_blocks.npy'), W.a)
-    with open(os.path.join(os.path.dirname(__file__), 'preview_palette.txt'), 'w') as f:
-        f.write('\n'.join(W.palette))
+    import argparse
     import json
+
+    parser = argparse.ArgumentParser(description='Generate Sky Gardens region files and preview data')
+    parser.add_argument('region')
+    parser.add_argument('--artifacts', default=os.path.dirname(__file__))
+    args = parser.parse_args()
+    n = W.save_regions(args.region)
+    print('regions written:', n, 'palette size:', len(W.palette))
+    os.makedirs(args.artifacts, exist_ok=True)
+    np.save(os.path.join(args.artifacts, 'preview_blocks.npy'), W.a)
+    with open(os.path.join(args.artifacts, 'preview_palette.txt'), 'w', encoding='utf-8') as f:
+        f.write('\n'.join(W.palette))
     meta = dict(spawn=SPAWN, labels=[(x, y, z, LABEL_TEXT[l]) for (x, y, z, l) in LABELS], P=P,
                 islands=[(i['cx'], i['cz'], i['R'], i['theme']) for i in ISLANDS if i['theme'] != 'rock'])
-    json.dump(meta, open(os.path.join(os.path.dirname(__file__), 'meta.json'), 'w', encoding='utf-8'), ensure_ascii=False)
+    with open(os.path.join(args.artifacts, 'meta.json'), 'w', encoding='utf-8') as f:
+        json.dump(meta, f, ensure_ascii=False)
