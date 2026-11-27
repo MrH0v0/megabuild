@@ -173,7 +173,7 @@ def test_render_rejects_chunk_rewritten_during_capture(tmp_path, monkeypatch):
     with monkeypatch.context() as changes:
         changes.setattr(mc.WorldReader, 'chunk', mutate_after_first_read)
         with pytest.raises(ValueError, match='World changed during capture'):
-            mc.render_view(*bounds, view='south', style='flat')
+            mc.render_view(*bounds, view='south', style='flat', max_px=200)
     assert set((tmp_path / 'renders').glob('*.png')) == published
     after = mc.render_view(*bounds, view='south', style='flat')[2]['world_revision']
     assert before != after
@@ -257,6 +257,37 @@ def test_sparse_textured_elevation_blends_in_depth_order_above_old_volume_limit(
         assert image.getpixel((8, 8)) == (99, 0, 100)
     _, _, info = mc.render_view(0, 0, -80_001, 31, 31, 16, view='south', max_px=64, style='flat')
     assert info['pixels'] == [64, 64]
+
+
+@pytest.mark.parametrize('view', ('south', 'north', 'east', 'west'))
+def test_incremental_elevation_matches_full_redraw_after_chunk_replacement(tmp_path, monkeypatch, view):
+    from worldview import _ELEVATIONS
+
+    monkeypatch.setattr(mc, 'SERVER_DIR', str(tmp_path))
+    monkeypatch.setattr(mc, 'is_running', lambda: False)
+    bounds = (0, 0, 0, 31, 0, 31)
+    layout = {(0, 0): 'minecraft:gold_block', (1, 0): 'minecraft:stone',
+              (0, 1): 'minecraft:diamond_block', (1, 1): 'minecraft:amethyst_block'}
+    _uniform_chunks(tmp_path, layout)
+
+    def render():
+        raw, _, info = mc.render_view(*bounds, view=view, max_px=64, style='flat')
+        return raw, info
+
+    before, initial = render()
+    repeat, unchanged = render()
+    assert repeat == before
+    assert unchanged['incremental'] == {'base_revision': initial['world_revision'],
+                                         'changed_chunks': 0, 'reused_columns': 32}
+    layout.pop((0, 0))
+    _uniform_chunks(tmp_path, layout)
+    changed, delta = render()
+    assert delta['world_revision'] != initial['world_revision']
+    assert delta['incremental'] == {'base_revision': initial['world_revision'],
+                                    'changed_chunks': 1, 'reused_columns': 16}
+    _ELEVATIONS.clear()
+    fresh, full = render()
+    assert fresh == changed and full['world_revision'] == delta['world_revision']
 
 
 def test_top_render_does_not_drop_stairs(tmp_path, monkeypatch):

@@ -82,3 +82,22 @@ python -X utf8 lab/sparse_render_probe.py --fixture mcserver/maintainer-audit/re
 ```powershell
 python -X utf8 lab/sparse_render_probe.py --fixture mcserver/maintainer-audit/render-audit-whz5e690 --view iso --label iso-rerun
 ```
+
+## 正交投影增量重绘与差分
+
+一份视图按同一世界、维度、范围、方向、分辨率和纹理资源复用。通过已保存的区块签名确定新增、删除和改写的区块。受影响的投影列从近到远重绘完整深度，其他列沿用上一帧。缓存随进程结束释放，最多保存八个视图，额外画布与签名按 64 MiB 估算限制。发布前仍用原始 Anvil 数据确认版本。
+
+命中同一视图时，`incremental` 元数据包含基准版本、变化区块数和复用的方块列数。四向测试删除了一个区块，增量 PNG 与冷缓存重绘逐字节一致。真实 26.3 副本更改正交宽景中的一个方块后，记录了 1 个变化区块和 112/128 列复用，重绘的 16 列与全量重绘逐像素一致。
+
+| 同一实时宽景 | 时间 |
+| --- | ---: |
+| 初次渲染 | 0.705 s |
+| 相同存档状态再次渲染 | 0.246 s |
+| 单区块更新后增量重绘 | 0.239 s |
+| 同一更新后完整重绘 | 0.415 s |
+
+均为单次测量，包含 RCON 刷新、版本校验和 PNG 编码。上游可以独立采用投影列失效和缓存，等距、透视当前仍执行完整投影。实测报告在 `mcserver/maintainer-audit/incremental-audit-p2faffdh/report.json`。
+
+```powershell
+python -X utf8 lab/incremental_render_probe.py mcserver/maintainer-audit/render-audit-whz5e690
+```
