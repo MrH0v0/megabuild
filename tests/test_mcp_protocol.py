@@ -81,3 +81,26 @@ def test_legacy_batch_has_one_response_per_request(tmp_path):
     assert [reply['id'] for reply in replies] == [2, 3]
     assert replies[0]['result'] == {}
     assert replies[1]['error']['code'] == -32602
+
+
+def test_modern_discovery_and_stateless_tool_calls(tmp_path):
+    meta = {'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+            'io.modelcontextprotocol/clientCapabilities': {}}
+    catalog, discover, invalid, missing, legacy = exchange(
+        tmp_path, rpc('tools/list', 10, _meta=meta), rpc('server/discover', 11, _meta=meta),
+        rpc('tools/list', 12, _meta={**meta, 'io.modelcontextprotocol/protocolVersion': '2099-01-01'}),
+        rpc('tools/call', 13, _meta={'io.modelcontextprotocol/protocolVersion': '2026-07-28'},
+            name='server_status'),
+        initialize('2025-11-25'),
+    )
+    assert catalog['result']['resultType'] == 'complete'
+    assert catalog['result']['ttlMs'] == 0 and catalog['result']['cacheScope'] == 'private'
+    assert 'render' in {tool['name'] for tool in catalog['result']['tools']}
+    result = discover['result']
+    assert result['supportedVersions'][:2] == ['2026-07-28', '2025-11-25']
+    assert result['_meta']['io.modelcontextprotocol/serverInfo']['name'] == 'minecraft'
+    assert invalid['error']['code'] == -32022
+    assert invalid['error']['data']['supported'] == result['supportedVersions']
+    assert missing['error']['code'] == -32602
+    assert legacy['result']['protocolVersion'] == '2025-11-25'
+    assert 'resultType' not in legacy['result']
