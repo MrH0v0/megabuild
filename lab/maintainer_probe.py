@@ -34,9 +34,14 @@ def hashes(directory, ignore=()):
 
 
 def verify(mc):
+    import numpy as np
+
     with mc.loaded_area((0, 0, 0, 0)):
         result = mc.cmd('setblock 0 70 0 minecraft:emerald_block')
         assert result.startswith('Changed the block'), result
+    template = np.array([[[1, 2]], [[1, 0]]], np.uint8)
+    placement = mc.place_array(0, 71, 2, template, ['air', 'diamond_block', 'gold_block'])
+    assert placement['commands'] == 2 and placement['error_count'] == 0, placement
     try:
         mc.export_world('fixture')
     except ValueError as exc:
@@ -108,10 +113,15 @@ def run(java, jar, eula):
         assert hashes(exported) == export_hashes
         backup, = (server / 'backups').iterdir()
         assert hashes(backup, comparable) == src_hashes
-        assert mc.WorldReader().block(0, 70, 0) == 'minecraft:emerald_block'
+        reader = mc.WorldReader()
+        assert reader.block(0, 70, 0) == 'minecraft:emerald_block'
+        assert [reader.block(*pos) for pos in ((0, 71, 2), (1, 71, 2), (0, 71, 3))] == [
+            'minecraft:diamond_block', 'minecraft:diamond_block', 'minecraft:gold_block',
+        ]
         report = {'minecraft': VERSION, 'startup_seconds': startup, 'offline_copy_hashes': len(src_hashes),
                   'online_export_refused': True, 'java_lock_verified': True, 'export_source_unchanged': True,
-                  'previous_world_preserved': True, 'roundtrip_block': 'minecraft:emerald_block'}
+                  'previous_world_preserved': True, 'roundtrip_block': 'minecraft:emerald_block',
+                  'array_fixture_blocks_verified': 3}
         (EVIDENCE / 'vanilla-world.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
         print(json.dumps(report))
 

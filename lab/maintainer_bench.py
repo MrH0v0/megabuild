@@ -1,5 +1,6 @@
 """Measure maintainer audit fixtures without opening a live server or save."""
 import argparse
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -38,13 +39,43 @@ def log_tail(mc):
     return data
 
 
+def array_planning(mc):
+    import numpy as np
+
+    class DryRun:
+        def command(self, command):
+            return 'Changed the block' if command.startswith('setblock') else 'Successfully filled 2 block(s)'
+
+        def close(self):
+            pass
+
+    mc.loaded_area = lambda *boxes: nullcontext()
+    mc.rcon = DryRun
+    cases = {'dense': (np.zeros((128, 64, 64), dtype=np.uint8), 4096),
+             'alternating': (np.indices((64, 32, 64), sparse=True)[0] % 2, 131_072)}
+    cases['alternating'] = (np.broadcast_to(cases['alternating'][0], (64, 32, 64)), 131_072)
+    data = {}
+    for name, (ids, expected_commands) in cases.items():
+        tracemalloc.start()
+        start = time.perf_counter()
+        result = mc.place_array(0, 0, 0, ids, ['stone', 'gold_block'], fix=False)
+        elapsed = time.perf_counter() - start
+        _, peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        assert result['commands'] == expected_commands and result['error_count'] == 0
+        data[name] = {'seconds': round(elapsed, 4), 'peak_mib': round(peak / 2**20, 3),
+                      'voxels': ids.size, 'commands': expected_commands}
+    return data
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('case', choices=('log',))
+    benchmarks = {'log': log_tail, 'array': array_planning}
+    parser.add_argument('case', choices=benchmarks)
     parser.add_argument('--base', type=Path, default=ROOT, help='checkout containing mcp_minecraft/')
     args = parser.parse_args()
     sys.path.insert(0, str(args.base.resolve() / 'mcp_minecraft'))
     os.environ.update(MC_DIR=str(EVIDENCE / 'game'), MC_SERVER_DIR=str(EVIDENCE / 'offline'))
     import mc
 
-    print(json.dumps(log_tail(mc), indent=2))
+    print(json.dumps(benchmarks[args.case](mc), indent=2))
