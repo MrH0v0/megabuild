@@ -196,7 +196,7 @@ def copy_world(src, dst, prepare=None):
         for name in names:
             if (Path(directory, name).lstat().st_file_attributes & 0x400):
                 raise ValueError(f'Reparse point in world copy: {Path(directory, name)}')
-        return {'session.lock'}.intersection(names)
+        return {'session.lock', mc.worldfiles.JOB_WORLD_MARKER}.intersection(names)
 
     with offline_world(src):
         try:

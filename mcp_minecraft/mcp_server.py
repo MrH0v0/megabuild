@@ -7,6 +7,7 @@ import base64, json, re, sys, time, traceback, os
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mc  # noqa: E402
+from jobs import Jobs  # noqa: E402
 
 PROTOCOL = '2025-11-25'
 LEGACY_PROTOCOLS = (PROTOCOL, '2025-06-18', '2025-03-26', '2024-11-05')
@@ -395,6 +396,48 @@ def t_dp(pack, path, content, reload=True):
             raise ToolError(f'{msg}\nReload was not accepted: {reply or "no RCON result"}')
         msg += '\nReload requested. Use server_log to check the result.'
     return text(msg)
+
+
+# ---------------------------------------------------------------- durable placement
+JOB_ID = {'type': 'string', 'pattern': '^[0-9a-f]{32}$'}
+BLOCK_POS = {'type': 'array', 'minItems': 3, 'maxItems': 3, 'items': INT}
+PLACEMENTS = {'type': 'array', 'minItems': 1, 'items': {
+    'type': 'object', 'properties': {'from': BLOCK_POS, 'to': BLOCK_POS, 'block': {'type': 'string'}},
+    'required': ['from', 'block'], 'additionalProperties': False,
+}}
+
+
+@tool('job_start', 'Start a durable background placement job in the Overworld. Each operation has from: [x,y,z], '
+      'block: block ID with optional states, and optional inclusive to: [x,y,z] for a fill. Operations use Vanilla '
+      'strict placement (Java 1.21.5+) and are replayed in order. Returns a job ID. Poll job_status.',
+      {'operations': PLACEMENTS}, ('operations',))
+def t_job_start(operations):
+    return text(Jobs().start(operations))
+
+
+@tool('job_status', 'Get a durable job’s state, saved command count, unconfirmed batch and ticket cleanup status.',
+      {'job_id': JOB_ID}, ('job_id',))
+def t_job_status(job_id):
+    return text(Jobs().status(job_id))
+
+
+@tool('job_list', 'List the 20 most recent durable jobs and their checkpoints, including after an MCP restart.')
+def t_job_list():
+    return text(Jobs().list())
+
+
+@tool('job_cancel', 'Stop a durable job at the next command boundary, save acknowledged work and release temporary '
+      'tickets. Blocks already placed stay in the world. Poll job_status for the final state.',
+      {'job_id': JOB_ID}, ('job_id',))
+def t_job_cancel(job_id):
+    return text(Jobs().cancel(job_id))
+
+
+@tool('job_resume', 'Resume a cancelled, failed or interrupted job in its original world, first recovering any '
+      'temporary tickets it acquired. Replays only commands after the durable checkpoint.',
+      {'job_id': JOB_ID}, ('job_id',))
+def t_job_resume(job_id):
+    return text(Jobs().resume(job_id))
 
 
 # ---------------------------------------------------------------- JSON-RPC loop

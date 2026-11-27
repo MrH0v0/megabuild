@@ -9,6 +9,7 @@ from threading import Lock
 
 
 _instance_guard = Lock()
+JOB_WORLD_MARKER = '.mcb-job-world-id'
 
 
 class WorldBusyError(OSError):
@@ -93,7 +94,7 @@ def copy_world(src, dst):
         for name in names:
             if is_link(Path(directory, name)):
                 raise ValueError(f'Linked world entry cannot be copied: {Path(directory, name)}')
-        return {'session.lock'}.intersection(names)
+        return {'session.lock', JOB_WORLD_MARKER}.intersection(names)
 
     with offline_world(src):
         shutil.copytree(src, dst, ignore=ignore)
