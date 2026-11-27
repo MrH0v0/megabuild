@@ -44,7 +44,7 @@ mcp_server.main()
 
 
 @contextmanager
-def vanilla(mc, java, jar, logs, label):
+def vanilla(mc, java, jar, logs, label, *, allow_forced_exit=False):
     flags = {'creationflags': subprocess.CREATE_NO_WINDOW} if os.name == 'nt' else {}
     with (logs / f'{label}.log').open('wb') as out:
         proc = subprocess.Popen(
@@ -58,7 +58,9 @@ def vanilla(mc, java, jar, logs, label):
                 return mc.is_running()
 
             wait_for(ready, 90, 'Vanilla startup')
-            yield
+            yield proc
+            if allow_forced_exit and proc.poll() is not None:
+                return
             assert mc.stop() == 'stopped'
             assert proc.wait(timeout=25) == 0
         finally:

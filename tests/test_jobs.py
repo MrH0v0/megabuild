@@ -114,6 +114,56 @@ def test_cancelling_after_a_failed_checkpoint_cleans_tickets_without_claiming_pr
     assert server.blocks == {(16, 70, 0): 'stone'}
 
 
+def test_adjacent_batches_reuse_only_the_next_ticket(fixture):
+    _, server, manager = fixture
+    operations = [{'from': [16, 70 + i, 0], 'block': 'stone'} for i in range(130)]
+    operations += [{'from': [0, 70, 0], 'block': 'stone'}, {'from': [32, 70, 0], 'block': 'gold_block'}]
+
+    job_id = manager.start(operations)['job_id']
+    done = await_state(manager, job_id, 'completed')
+    assert done['checkpoint'] == len(operations) and not done['ticket_cleanup_pending']
+    assert server.tickets == {(0, 0)} and len(server.blocks) == len(operations)
+    assert [line for line in server.commands if line.startswith('forceload add ')] == [
+        'forceload add 16 0 31 15', 'forceload add 32 0 47 15',
+    ]
+    assert server.commands.count('save-all flush') == 4
+    placements_between_saves = []
+    count = 0
+    for line in server.commands:
+        if line.startswith('setblock '):
+            count += 1
+        if line == 'save-all flush':
+            placements_between_saves.append(count)
+            count = 0
+    assert placements_between_saves == [64, 64, 4, 0]
+
+
+def test_resume_from_checkpoint_while_a_reused_ticket_is_held(fixture, monkeypatch):
+    _, server, manager = fixture
+    operations = [{'from': [16, 70 + i, 0], 'block': 'stone'} for i in range(130)]
+    original = mc.flush_world
+
+    def fail_second_batch(connection):
+        if len(server.blocks) == 128:
+            raise mc.RconError('unconfirmed second geometry save')
+        original(connection)
+
+    monkeypatch.setattr(mc, 'flush_world', fail_second_batch)
+    job_id = manager.start(operations)['job_id']
+    failed = await_state(manager, job_id, 'failed')
+    assert failed['checkpoint'] == 64 and failed['pending_until'] == 128
+    assert failed['ticket_cleanup_pending'] and server.tickets == {(0, 0), (1, 0)}
+    assert server.commands.count('forceload add 16 0 31 15') == 1
+
+    monkeypatch.setattr(mc, 'flush_world', original)
+    server.commands.clear()
+    manager.resume(job_id)
+    done = await_state(manager, job_id, 'completed')
+    assert done['checkpoint'] == len(operations) and not done['ticket_cleanup_pending']
+    assert server.tickets == {(0, 0)} and len(server.blocks) == len(operations)
+    assert len([line for line in server.commands if line.startswith('setblock ')]) == 66
+
+
 def test_plan_rejects_non_replayable_input_before_any_write(fixture):
     _, server, manager = fixture
     with pytest.raises(ValueError, match='block ID'):
