@@ -1,5 +1,6 @@
 """Restartable, ordered Overworld block placement with durable chunk leases."""
 from contextlib import closing, contextmanager, ExitStack
+from itertools import chain
 import json
 from pathlib import Path
 import re
@@ -7,6 +8,8 @@ import sqlite3
 from threading import Lock, Thread
 import time
 from uuid import uuid4
+
+import numpy as np
 
 import mc
 import worldfiles
@@ -19,8 +22,6 @@ _slots_guard = Lock()
 
 
 def _commands(operations):
-    if not isinstance(operations, list) or not operations:
-        raise ValueError('Provide a nonempty list of block operations')
     for i, operation in enumerate(operations):
         if not isinstance(operation, dict) or set(operation) - {'from', 'to', 'block'}:
             raise ValueError(f'operations[{i}] expects from, optional to, and block')
@@ -47,6 +48,33 @@ def _commands(operations):
                     else:
                         command = f'fill {x} {y} {z} {end_x} {end_y} {end_z} {block} strict'
                     yield command, cx, cz
+
+
+def _runs(changes):
+    start = 0
+    for end in chain((int(i) + 1 for i in np.flatnonzero(changes)), (len(changes) + 1,)):
+        yield start, end
+        start = end
+
+
+def _array_boxes(x0, y0, z0, ids, palette, skipped):
+    """Merge identical adjacent planes and rows within each horizontal chunk."""
+    width, _, depth = ids.shape
+    for cx in range(x0 >> 4, ((x0 + width - 1) >> 4) + 1):
+        left, right = max(x0, cx * 16), min(x0 + width, (cx + 1) * 16)
+        for cz in range(z0 >> 4, ((z0 + depth - 1) >> 4) + 1):
+            near, far = max(z0, cz * 16), min(z0 + depth, (cz + 1) * 16)
+            tile = ids[left - x0:right - x0, :, near - z0:far - z0]
+            for y, top in _runs(np.any(tile[:, 1:, :] != tile[:, :-1, :], axis=(0, 2))):
+                plane = tile[:, y, :]
+                for z, end_z in _runs(np.any(plane[:, 1:] != plane[:, :-1], axis=0)):
+                    row = plane[:, z]
+                    for x, end_x in _runs(row[1:] != row[:-1]):
+                        index = int(row[x])
+                        if index not in skipped:
+                            yield {'from': [left + x, y0 + y, near + z],
+                                   'to': [left + end_x - 1, y0 + top - 1, near + end_z - 1],
+                                   'block': palette[index]}
 
 
 def _world_id(create=False):
@@ -120,14 +148,25 @@ class Jobs:
                 _slots.remove(lock)
 
     def start(self, operations):
+        if not isinstance(operations, list) or not operations:
+            raise ValueError('Provide a nonempty list of block operations')
+        return self._submit(_commands(operations), 1_000_000)
+
+    def start_array(self, x, y, z, ids, palette, *, skip_air=True):
+        """Compile an immutable strict placement plan from a NumPy tile."""
+        ids, palette, skipped = mc._array_inputs(ids, palette, skip_air)
+        boxes = _array_boxes(x, y, z, ids, palette, skipped)
+        return self._submit(_commands(boxes), ids.size)
+
+    def _submit(self, commands, limit):
         job_id = uuid4().hex
         with worldfiles.instance_lock(mc.SERVER_DIR), closing(self._connect()) as db, db:
             world = _world_id(create=True)
             db.execute('INSERT INTO job (id, world, created) VALUES (?, ?, ?)', (job_id, world, time.time()))
             total = 0
-            for total, command in enumerate(_commands(operations), 1):
-                if total > 1_000_000:
-                    raise ValueError('Job exceeds one million placement commands. Divide it into jobs.')
+            for total, command in enumerate(commands, 1):
+                if total > limit:
+                    raise ValueError(f'Job exceeds {limit:,} placement commands. Divide it into jobs.')
                 db.execute('INSERT INTO command VALUES (?, ?, ?, ?, ?)', (job_id, total - 1, *command))
             db.execute('UPDATE job SET total=? WHERE id=?', (total, job_id))
         return self.resume(job_id)
