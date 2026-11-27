@@ -109,6 +109,33 @@ python -X utf8 lab/batch_recovery_probe.py --kill-server --random-short
 
 逐格随机 65,536 格故障测试在第 1,057 条响应后强制结束批量进程与独立 JVM。重启前读回恰好对应第 1,024 条检查点的 1,152 格，跨批持有的票据仍能从重启后的服务端查到。续跑重放 33 条此前已经响应的命令，最终 65,536 格零差异，临时票据清除，原有两张票据在再次重启后仍在。证据位于 `mcserver/maintainer-audit/batch-recovery-7c2hpv8d/report.json`。
 
+## RCON 跨批连接
+
+65,536 格逐格随机短样本分开记录写入、区块准备和独立结算的 RCON 握手。基线每批连接一次，905 次耗时 5.02 秒，占后台执行时间 65.74 秒的 7.6%。区块准备另有 8 次握手，共约 0.05 秒。握手包含 TCP 建连及认证。原始数据位于 `mcserver/maintainer-audit/batch-precision-veynv_0w/random/report.json`。
+
+新实现让一个工作进程使用一条 RCON 连接跨批写入和存盘。区块准备沿用独立连接。几何仍每 64 条命令刷新，SQLite 跨进程取消策略保持相同。连接故障时按原有的持久检查点恢复，由显式 `job_resume` 重放尚未纳入检查点的命令。
+
+| 65,536 格短样本 | 按批连接 | 跨批连接 |
+| --- | ---: | ---: |
+| 放置连接的握手 | 905 次 / 5.021 s | 1 次 / 1.154 ms |
+| 区块准备连接的握手 | 8 次 / 0.050 s | 8 次 / 0.051 s |
+| 后台执行 | 65.74 s | 64.75 s |
+| CLI 总耗时 | 67.05 s | 65.83 s |
+
+短样本的方块指纹和票据状态与基线一致，原始数据位于 `mcserver/maintainer-audit/batch-precision-7fxgyxaj/random/report.json`。
+
+逐格随机百万方块复测用时 733.03 秒，上一轮同尺寸为 760.84 秒，减少 27.81 秒（3.7%）。放置 926,038 条命令、14,470 次几何存盘和 63 次票据存盘，计数均与基线一致。重启前后 1,048,576 格逐格零差异，外围零越界，票据集合与初始一致。写入与几何存盘计时合计增加 46.05 秒，未细分开销减少 74.11 秒。总耗时来自单次实服复测，包含阶段耗时波动。原始报告位于 `mcserver/maintainer-audit/batch-precision-19br3kxr/random/report.json`。
+
+断链探针在一条连接收到第 70 条放置响应后切断套接字，并让新连接暂时无法建立。JVM 持续运行，MCP 仍响应 `ping`。检查点停在 64，Anvil 读回与该前缀一致，作业持有的两张临时票据保留。恢复 RCON 后用 `job_resume` 创建新连接，执行余下 96 条，其中 6 条已在断链前响应。214 格逐格一致，重启后票据集合仍恢复为原有三张。跨进程取消也在两份验收环境中通过，作业停在第 70 条并成功续跑。
+
+工作区的既有断链处理报告 `interrupted`，证据位于 `mcserver/maintainer-audit/jobs-20261128-022739/report.json`。独立提交快照沿用原有的 `failed` 状态，持久检查点和恢复结果完全一致，证据位于 `mcserver/maintainer-audit/batch-precision-19br3kxr/clean-evidence/jobs-20261128-022832/report.json`。
+
+```powershell
+python -X utf8 lab/batch_precision_bench.py --short --case random
+python -X utf8 lab/batch_precision_bench.py --case random
+python -X utf8 lab/job_recovery_probe.py
+```
+
 ## 城邦重建精度
 
 对照正立面、侧面剖视图板与已有的第四轮街区和山顶出图，阶梯城形态、白石蓝穹和主拱已能辨认。屋顶较第一轮丰富，但整齐重复的街屋、宽而平的台地和冠部成片平顶，仍削弱了参考图中的高差和街区密度。参考图中贯通多层台地的拱桥、次级拱门、拱上方的神殿体量和临街开间，是下一轮最值得补足的结构。第四轮记录显示主拱上方只剩约 7 格至天花，可先重新分配各层标高，给上层神殿与分级塔群留出高度。

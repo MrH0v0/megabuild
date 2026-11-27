@@ -114,8 +114,15 @@ def test_cancelling_after_a_failed_checkpoint_cleans_tickets_without_claiming_pr
     assert server.blocks == {(16, 70, 0): 'stone'}
 
 
-def test_adjacent_batches_reuse_only_the_next_ticket(fixture):
+def test_adjacent_batches_reuse_placement_connection_and_only_the_next_ticket(fixture, monkeypatch):
     _, server, manager = fixture
+    connections = []
+
+    def connect():
+        connections.append(len(server.commands))
+        return server
+
+    monkeypatch.setattr(mc, 'rcon', connect)
     operations = [{'from': [16, 70 + i, 0], 'block': 'stone'} for i in range(130)]
     operations += [{'from': [0, 70, 0], 'block': 'stone'}, {'from': [32, 70, 0], 'block': 'gold_block'}]
 
@@ -136,6 +143,9 @@ def test_adjacent_batches_reuse_only_the_next_ticket(fixture):
             placements_between_saves.append(count)
             count = 0
     assert placements_between_saves == [64, 64, 4, 0]
+    # Each visit to a new chunk needs a loading connection. The three batches
+    # use a single authenticated connection for placement and checkpointing.
+    assert len(connections) == 3
 
 
 def test_resume_from_checkpoint_while_a_reused_ticket_is_held(fixture, monkeypatch):

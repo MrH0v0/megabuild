@@ -1,10 +1,11 @@
-"""Verify job cancellation and crash recovery on a disposable Minecraft 26.3 world."""
+"""Verify cancellation, process restart and RCON recovery on a disposable Minecraft world."""
 import argparse
 from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 from queue import Empty, Queue
+import socket
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -15,15 +16,22 @@ from maintainer_probe import EVIDENCE, INSTALL, ROOT, VERSION, available_ports
 
 
 CONTROLLER = """
-import json, sys, time
+import json, socket, sys, time
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 import mc, mcp_server
 trace, gate, cutoff = Path(sys.argv[2]), Path(sys.argv[3]), int(sys.argv[4])
+blocked_port, restored = int(sys.argv[5]), Path(sys.argv[6])
 original = mc.rcon
 number = 0
+connected = 0
 def instrumented():
+    global connected
+    if blocked_port and gate.exists() and not restored.exists():
+        return mc.Rcon('127.0.0.1', blocked_port, mc.read_props()['rcon.password'], timeout=.5)
     connection = original()
+    connected += 1
+    connection_id = connected
     command = connection.command
     def observed(line):
         global number
@@ -31,10 +39,12 @@ def instrumented():
         if line.startswith(('setblock ', 'fill ')) and line.endswith(' strict'):
             number += 1
             with trace.open('a', encoding='utf-8') as out:
-                out.write(json.dumps({'line': line, 'reply': reply}) + '\\n')
+                out.write(json.dumps({'line': line, 'reply': reply, 'connection': connection_id}) + '\\n')
             if number == cutoff:
                 while not gate.exists():
                     time.sleep(.025)
+                if blocked_port and not restored.exists():
+                    connection.s.shutdown(socket.SHUT_RDWR)
         return reply
     connection.command = observed
     return connection
@@ -75,13 +85,15 @@ def vanilla(mc, java, jar, logs, label, *, allow_forced_exit=False):
 
 
 class Controller:
-    def __init__(self, directory, label, cutoff=0):
+    def __init__(self, directory, label, cutoff=0, *, blocked_port=0):
         self.trace = directory / f'{label}.jsonl'
         self.gate = directory / f'{label}.continue'
+        self.restored = directory / f'{label}.reconnect'
         self.err = (directory / f'{label}.stderr').open('w', encoding='utf-8')
         self.proc = subprocess.Popen(
             [sys.executable, '-X', 'utf8', '-u', '-c', CONTROLLER, str(ROOT / 'mcp_minecraft'),
-             str(self.trace), str(self.gate), str(cutoff)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+             str(self.trace), str(self.gate), str(cutoff), str(blocked_port), str(self.restored)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=self.err, text=True, encoding='utf-8',
         )
         self.responses = Queue()
@@ -190,6 +202,56 @@ def verify_blocks(mc, plan, written):
     return count
 
 
+def verify_link_recovery(mc, directory, baseline):
+    plan = operations(640)
+    # Reserve a loopback port without listening so fresh connections fail until
+    # the controller is pointed back at the disposable Minecraft server.
+    with socket.socket() as offline:
+        offline.bind(('127.0.0.1', 0))
+        with Controller(directory, 'rcon-disconnect', cutoff=70, blocked_port=offline.getsockname()[1]) as agent:
+            job_id = agent.call('job_start', operations=plan)['job_id']
+            wait_for(lambda: len(agent.trace_rows()) == 70, 60, '70 acknowledged placements on the same connection')
+            before = agent.trace_rows()
+            prior_connections = {row['connection'] for row in before}
+            assert len(prior_connections) == 1, prior_connections
+            in_flight = agent.call('job_status', job_id=job_id)
+            assert in_flight['checkpoint'] == 64 and in_flight['pending_until'] == 128, in_flight
+            held = tickets(mc)
+            assert held > baseline
+            agent.gate.touch()
+
+            def stopped():
+                status = agent.call('job_status', job_id=job_id)
+                return status if status['state'] in ('failed', 'interrupted') else None
+
+            dropped = wait_for(stopped, 30, 'job stopped on lost RCON connection')
+            assert dropped['checkpoint'] == 64 and dropped['pending_until'] == 128, dropped
+            assert dropped['ticket_cleanup_pending'] and dropped['error'], dropped
+            assert agent.request('ping', {})['result'] == {}
+            assert tickets(mc) == held
+            verify_blocks(mc, plan, written=64)
+
+            agent.restored.touch()
+            agent.call('job_resume', job_id=job_id)
+            completed = agent.state(job_id, 'completed')
+            assert completed['checkpoint'] == len(plan) and not completed['ticket_cleanup_pending'], completed
+            resumed = agent.trace_rows()[len(before):]
+            assert len(resumed) == len(plan) - 64
+            assert [row['line'] for row in resumed[:6]] == [row['line'] for row in before[64:]]
+            resumed_connections = {row['connection'] for row in resumed}
+            assert len(resumed_connections) == 1 and prior_connections.isdisjoint(resumed_connections)
+            assert tickets(mc) == baseline
+            return {
+                'acknowledged_before_disconnect': len(before), 'checkpoint': dropped['checkpoint'],
+                'state_on_disconnect': dropped['state'], 'writes_on_resume': len(resumed),
+                'replayed_commands': len(before) - dropped['checkpoint'],
+                'placement_connections_before_disconnect': sorted(prior_connections),
+                'placement_connections_on_resume': sorted(resumed_connections),
+                'tickets_held_while_disconnected': sorted(held),
+                'final_tickets': sorted(baseline), 'cells_checked': verify_blocks(mc, plan, written=len(plan)),
+            }
+
+
 def run(java, jar, eula):
     EVIDENCE.mkdir(parents=True, exist_ok=True)
     run_dir = EVIDENCE / ('jobs-' + time.strftime('%Y%m%d-%H%M%S'))
@@ -263,15 +325,18 @@ def run(java, jar, eula):
                     json.loads(line)['line'] for line in (run_dir / 'crash-in-flight.jsonl').read_text().splitlines()[64:]
                 ]
             assert tickets(mc) == baseline
+            link = verify_link_recovery(mc, run_dir, baseline)
         with vanilla(mc, java, jar, run_dir, 'vanilla-ticket-readback'):
             assert tickets(mc) == baseline
         crash_cells = verify_blocks(mc, crashed_plan, written=160)
         verify_blocks(mc, cancelled_plan, written=160)
+        verify_blocks(mc, operations(640), written=160)
         report = {'minecraft': VERSION, 'cancel_checkpoint': cancelled['checkpoint'],
                   'cancel_cells_checked': cancelled_cells, 'cancel_resume_commands': 90,
                   'cancel_requested_by_separate_process': True,
                   'crash_checkpoint': interrupted['checkpoint'], 'crash_acknowledged': 73,
                   'crash_resume_commands': len(replay), 'crash_cells_checked': crash_cells,
+                  'rcon_disconnect': link,
                   'preexisting_tickets': sorted(baseline), 'crash_orphan_tickets': sorted(before_kill - baseline),
                   'final_tickets_after_second_vanilla_restart': sorted(baseline)}
         (run_dir / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
