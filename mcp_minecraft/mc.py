@@ -765,23 +765,28 @@ def describe_box(x1, y1, z1, x2, y2, z2, mode='summary', limit=400):
 
 
 # ====================================================================== rendering
-RENDER_VIEWS = ('iso', 'top', *ORTHO_VIEWS)
+RENDER_VIEWS = ('iso', 'top', *ORTHO_VIEWS, 'perspective')
 INVISIBLE = frozenset(('air', 'cave_air', 'void_air', 'barrier', 'light', 'structure_void'))
 
 
-def render(x1, y1, z1, x2, y2, z2, view='iso', rotation=0, max_px=1400, style='textured'):
+def render(x1, y1, z1, x2, y2, z2, view='iso', rotation=0, max_px=1400, style='textured', *, camera=None):
     """Render a box and save its PNG, preserving the historical two-item return."""
-    png, path, _ = render_view(x1, y1, z1, x2, y2, z2, view, rotation, max_px, style)
+    png, path, _ = render_view(x1, y1, z1, x2, y2, z2, view, rotation, max_px, style, camera=camera)
     return png, path
 
 
-def render_view(x1, y1, z1, x2, y2, z2, view='iso', rotation=0, max_px=1400, style='textured'):
+def render_view(x1, y1, z1, x2, y2, z2, view='iso', rotation=0, max_px=1400, style='textured', *, camera=None):
     if view not in RENDER_VIEWS:
         raise ValueError(f'view must be one of {", ".join(RENDER_VIEWS)}')
     if style not in ('textured', 'flat'):
         raise ValueError('style must be textured or flat')
     if not 1 <= max_px <= 2048:
         raise ValueError('max_px must be between 1 and 2048')
+    if view == 'perspective':
+        from worldview import camera_parameters
+        camera = camera_parameters(camera)
+    elif camera is not None:
+        raise ValueError('camera is only used with view=perspective')
     x1, x2 = sorted((x1, x2)); y1, y2 = sorted((y1, y2)); z1, z2 = sorted((z1, z2))
     width, height, depth = x2 - x1 + 1, y2 - y1 + 1, z2 - z1 + 1
     if width * height * depth > 40_000_000:
@@ -818,6 +823,10 @@ def render_view(x1, y1, z1, x2, y2, z2, view='iso', rotation=0, max_px=1400, sty
         from worldview import elevation
         im = elevation(a, pal, cols, passthru, view)
         axes = {'right': ORTHO_VIEWS[view][1], 'up': '+Y'}
+        style = 'palette'
+    elif view == 'perspective':
+        from worldview import perspective
+        im = perspective(a, pal, cols, passthru, (x1, y1, z1), camera, max_px)
         style = 'palette'
     elif view == 'top':
         nz = ~passthru[a]
@@ -863,7 +872,7 @@ def render_view(x1, y1, z1, x2, y2, z2, view='iso', rotation=0, max_px=1400, sty
         bb = Image.fromarray((np.abs(img - img[0:1, 0:1]).sum(2) > 30).astype(np.uint8) * 255).getbbox()
         if bb:
             im = im.crop((max(bb[0] - 10, 0), max(bb[1] - 10, 0), min(bb[2] + 10, im.width), min(bb[3] + 10, im.height)))
-    k = max(1, min(4, int(max_px / max(im.size))))
+    k = 1 if view == 'perspective' else max(1, min(4, int(max_px / max(im.size))))
     if k > 1:
         im = im.resize((im.width * k, im.height * k), Image.NEAREST)
     if max(im.size) > max_px:
@@ -879,7 +888,9 @@ def render_view(x1, y1, z1, x2, y2, z2, view='iso', rotation=0, max_px=1400, sty
         saved.write(raw)
     info = {'view': view, 'style': style, 'requested_style': requested_style,
             'bounds': [x1, y1, z1, x2, y2, z2], 'pixels': list(im.size)}
-    if axes:
+    if camera:
+        info['camera'] = camera
+    elif axes:
         info['axes'] = axes
     else:
         info['rotation'] = rotation % 4
