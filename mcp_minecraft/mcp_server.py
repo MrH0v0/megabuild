@@ -9,8 +9,16 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mc  # noqa: E402
 
 PROTOCOL = '2025-11-25'
-SUPPORTED_PROTOCOLS = ('2024-11-05', '2025-03-26', '2025-06-18', PROTOCOL)
+LEGACY_PROTOCOLS = (PROTOCOL, '2025-06-18', '2025-03-26', '2024-11-05')
 BATCH_PROTOCOLS = ('2024-11-05', '2025-03-26')
+MODERN_PROTOCOL = '2026-07-28'
+PROTOCOL_KEY = 'io.modelcontextprotocol/protocolVersion'
+CLIENT_CAPABILITIES_KEY = 'io.modelcontextprotocol/clientCapabilities'
+SERVER_INFO_KEY = 'io.modelcontextprotocol/serverInfo'
+SERVER_INFO = {'name': 'minecraft', 'version': '1.0.0'}
+INSTRUCTIONS = ('Controls a local Minecraft Java server. Start it with server_start, then join localhost in '
+                'Minecraft multiplayer. Use player_info to find the player, fill or place_blocks to build, '
+                'and render to inspect. Stop the server before using world_export to hand over a save.')
 TOOLS = {}
 
 
@@ -385,13 +393,9 @@ def handle(req):
         requested = params.get('protocolVersion', PROTOCOL)
         if not isinstance(requested, str):
             raise RpcError(-32602, 'protocolVersion must be a string')
-        return {'protocolVersion': requested if requested in SUPPORTED_PROTOCOLS else PROTOCOL,
+        return {'protocolVersion': requested if requested in LEGACY_PROTOCOLS else PROTOCOL,
                 'capabilities': {'tools': {}},
-                'serverInfo': {'name': 'minecraft', 'version': '1.0.0'},
-                'instructions': ('Controls a LOCAL Minecraft Java server (not Realms). Start it with server_start; '
-                                 'the user joins via Multiplayer -> Direct Connection -> localhost. Use player_info to '
-                                 'find where the user is, fill/place_blocks to build, render to look at the result, '
-                                 'world_export to hand the map back for Realms upload.')}
+                'serverInfo': SERVER_INFO, 'instructions': INSTRUCTIONS}
     if method == 'tools/list':
         return {'tools': [t['spec'] for t in TOOLS.values()]}
     if method == 'tools/call':
@@ -425,8 +429,11 @@ def handle(req):
     raise RpcError(-32601, f'Method not found: {method}')
 
 
-def rpc_error(rid, code, message):
-    return {'jsonrpc': '2.0', 'id': rid, 'error': {'code': code, 'message': message}}
+def rpc_error(rid, code, message, *, data=None):
+    error = {'code': code, 'message': message}
+    if data is not None:
+        error['data'] = data
+    return {'jsonrpc': '2.0', 'id': rid, 'error': error}
 
 
 class StdioSession:
@@ -443,21 +450,47 @@ class StdioSession:
         rid = req['id']
         if type(rid) not in (str, int):
             return rpc_error(None, -32600, 'Invalid request ID')
-        if 'params' in req and not isinstance(req['params'], dict):
+        params = req.get('params', {})
+        if not isinstance(params, dict):
             return rpc_error(rid, -32602, 'params must be an object')
+        meta = params.get('_meta', {})
+        if not isinstance(meta, dict):
+            return rpc_error(rid, -32602, '_meta must be an object')
         method = req['method']
-        if self.version is None and method not in ('initialize', 'ping'):
-            return rpc_error(rid, -32002, 'Initialize the MCP session first')
-        if self.version is not None and method == 'initialize':
-            return rpc_error(rid, -32600, 'The MCP session is already initialized')
+        modern = method == 'server/discover' or PROTOCOL_KEY in meta
+        if modern:
+            requested = meta.get(PROTOCOL_KEY)
+            if not isinstance(requested, str):
+                return rpc_error(rid, -32602, f'Missing string metadata: {PROTOCOL_KEY}')
+            if requested != MODERN_PROTOCOL:
+                return rpc_error(rid, -32022, 'Unsupported protocol version', data={
+                    'requested': requested, 'supported': [MODERN_PROTOCOL, *LEGACY_PROTOCOLS],
+                })
+            if not isinstance(meta.get(CLIENT_CAPABILITIES_KEY), dict):
+                return rpc_error(rid, -32602, f'Missing object metadata: {CLIENT_CAPABILITIES_KEY}')
+            if method == 'initialize':
+                return rpc_error(rid, -32601, 'Use server/discover or send a self-contained request')
+        else:
+            if self.version is None and method not in ('initialize', 'ping'):
+                return rpc_error(rid, -32002, 'Initialize the MCP session first')
+            if self.version is not None and method == 'initialize':
+                return rpc_error(rid, -32600, 'The MCP session is already initialized')
         try:
-            result = handle(req)
+            if method == 'server/discover':
+                result = {'supportedVersions': [MODERN_PROTOCOL, *LEGACY_PROTOCOLS],
+                          'capabilities': {'tools': {}}, 'instructions': INSTRUCTIONS}
+            else:
+                result = handle(req)
         except RpcError as exc:
             return rpc_error(rid, exc.code, str(exc))
         except Exception:
             traceback.print_exc(file=sys.stderr)
             return rpc_error(rid, -32603, 'Internal server error. See the MCP server log.')
-        if method == 'initialize':
+        if modern:
+            result.update(resultType='complete', _meta={SERVER_INFO_KEY: SERVER_INFO})
+            if method in ('server/discover', 'tools/list'):
+                result.update(ttlMs=0, cacheScope='private')
+        elif method == 'initialize':
             self.version = result['protocolVersion']
         return {'jsonrpc': '2.0', 'id': rid, 'result': result}
 
