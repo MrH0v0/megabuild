@@ -323,10 +323,11 @@ def test_layer_map_rejects_ambiguous_palette(monkeypatch):
 def test_perspective_sees_behind_a_half_block_from_a_high_eye(tmp_path, monkeypatch):
     monkeypatch.setattr(mc, 'SERVER_DIR', str(tmp_path))
     monkeypatch.setattr(mc, 'is_running', lambda: False)
-    monkeypatch.setattr(mc.WorldReader, 'box', lambda *args: (
-        np.array([[[1, 0, 2]]], dtype=np.int32),
-        ['minecraft:air', 'minecraft:gold_block', 'minecraft:quartz_slab'],
-    ))
+    def sections(self, *bounds):
+        yield (-1, 2030, -2), np.array([[[1, 0]]], dtype=np.int32), ['minecraft:air', 'minecraft:gold_block']
+        yield (-1, 2030, 0), np.zeros((1, 1, 1), dtype=np.int32), ['minecraft:quartz_slab']
+
+    monkeypatch.setattr(mc.WorldReader, 'sections', sections)
 
     def center(y):
         camera = {'position': [-0.5, y, 2], 'target': [-0.5, y, -2]}
@@ -344,3 +345,23 @@ def test_perspective_rejects_missing_look_direction():
     with pytest.raises(ValueError, match='position and target must differ'):
         mc.render(0, 64, 0, 3, 64, 3, view='perspective',
                   camera={'position': [2, 65, 1], 'target': [2, 65, 1]})
+
+
+def test_sparse_perspective_crosses_empty_sections_and_honors_distance(tmp_path, monkeypatch):
+    monkeypatch.setattr(mc, 'SERVER_DIR', str(tmp_path))
+    monkeypatch.setattr(mc, 'is_running', lambda: False)
+    _uniform_chunks(tmp_path, {(0, 0): 'minecraft:gold_block'})
+    bounds = (0, 0, -60_000, 15, 63, 64)
+    camera = {'position': [3.5, 8.5, 48.5], 'target': [3.5, 8.5, 0.5]}
+
+    def middle(distance):
+        raw, _, info = mc.render_view(*bounds, view='perspective', max_px=33,
+                                      camera=dict(camera, max_distance=distance))
+        with Image.open(io.BytesIO(raw)) as image:
+            return image.getpixel((16, 9)), info['world_revision']
+
+    visible, revision = middle(60)
+    outside, short_revision = middle(30)
+    assert visible == (172, 144, 43)
+    assert outside == (154, 187, 228)
+    assert revision == short_revision

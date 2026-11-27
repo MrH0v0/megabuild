@@ -1,4 +1,4 @@
-"""Compare cardinal projection on a small real save and a large sparse crop."""
+"""Compare projections on a small real save and a large sparse crop."""
 import argparse
 import json
 import os
@@ -29,8 +29,11 @@ mc.is_running = lambda: False  # the parent holds the fixture's offline world lo
 mc.worldfiles.offline_world = lambda world: nullcontext()
 start = time.perf_counter()
 try:
-    raw, path, info = mc.render_view(*map(int, sys.argv[4:]), view='south',
-                                     style=sys.argv[3], max_px=512)
+    view = sys.argv[4]
+    camera = {'position': [0, 88, 12], 'target': [0, 87, -15], 'max_distance': 180}
+    raw, path, info = mc.render_view(*map(int, sys.argv[5:]), view=view, style=sys.argv[3],
+                                     max_px=256 if view == 'perspective' else 512,
+                                     camera=camera if view == 'perspective' else None)
     directory = Path(sys.argv[2])
     artifact = directory / (sys.argv[3] + '.png')
     artifact.write_bytes(raw)
@@ -92,6 +95,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--fixture', type=Path, help='reuse the probe-created world')
     parser.add_argument('--label', default='baseline')
+    parser.add_argument('--view', choices=('south', 'iso', 'perspective'), default='south')
     parser.add_argument('--java', type=Path, default=next(iter(INSTALL.glob('java25/*/bin/java.exe')), None))
     parser.add_argument('--jar', type=Path, default=INSTALL / f'server-{VERSION}.jar')
     parser.add_argument('--eula', type=Path, default=INSTALL / 'toolchain-audit/instance/server/eula.txt')
@@ -122,10 +126,10 @@ def main():
             destination = out / name
             destination.mkdir()
             result[name] = {}
-            for style in ('flat', 'textured'):
+            for style in (('flat',) if args.view == 'perspective' else ('flat', 'textured')):
                 process = subprocess.run(
                     [sys.executable, '-X', 'utf8', '-c', RENDER, str(ROOT / 'mcp_minecraft'),
-                    str(destination), style, *map(str, bounds)], capture_output=True,
+                     str(destination), style, args.view, *map(str, bounds)], capture_output=True,
                 )
                 if process.returncode:
                     raise RuntimeError(process.stderr.decode('utf-8', 'replace'))
