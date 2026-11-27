@@ -27,29 +27,76 @@ def _palette_shapes(palette, invisible, rotation=0):
     return shapes
 
 
-def elevation(ids, palette, colors, invisible, view):
-    """Render nearest occupied half-cells from the named side of the box."""
-    rotation, _ = ORTHO_VIEWS[view]
-    ids = np.rot90(ids, rotation, axes=(0, 2))
-    width, height, depth = ids.shape
-    shapes = _palette_shapes(palette, invisible, rotation)
+def elevation(reader, bounds, view, max_px, invisible, textures=None):
+    """Compose sparse world sections into a single front-to-back elevation."""
+    from blockcolors import color
+    from isorender import cube_textures, parse, stair_slab_shape
 
-    # Only expand one depth plane to half-block resolution at a time.
-    visible = np.full((2 * width, 2 * height), -1, np.int32)
-    for z in range(depth - 1, -1, -1):
-        plane = ids[:, :, z]
-        if invisible[plane].all():
+    rotation, _ = ORTHO_VIEWS[view]
+    x1, y1, z1, x2, y2, z2 = bounds
+    width = (z2 - z1 if rotation % 2 else x2 - x1) + 1
+    height = y2 - y1 + 1
+    if width * height * 4 > 12_000_000:
+        raise ValueError('elevation canvas too large; split the visible face')
+    scale = max(2, min(16, 2 * (max_px // (2 * max(width, height))))) if textures is not None else 2
+    while width * height * scale ** 2 > 12_000_000:
+        scale -= 2
+    canvas = np.zeros((height * scale, width * scale, 4), np.float32)
+    canvas[..., 3] = 1.0  # transmitted light not yet occluded by a nearer pixel
+    texel = np.arange(scale) * 16 // scale
+    tiles = {}
+
+    def tile(state):
+        if state in tiles:
+            return tiles[state]
+        name, props = parse(state)
+        rgba = np.zeros((scale, scale, 4), np.float32)
+        if name not in invisible:
+            face = None
+            if textures is not None:
+                if name.endswith('_pane'):
+                    face = textures.get(name.removesuffix('_pane'))
+                if face is None and props.get('facing') == view:
+                    face = textures.get(name + '_front')
+                if face is None:
+                    _, face = cube_textures(textures, name, props)
+            if face is None:
+                rgba[..., :3] = color(state)
+                rgba[..., 3] = 1
+            else:
+                rgba[:] = face[texel[:, None], texel]
+                rgba[..., 3] /= 255
+            shape = stair_slab_shape(name, props, rotation=rotation)
+            if shape is not None:
+                mask = shape.any(axis=2).T[::-1].repeat(scale // 2, axis=0).repeat(scale // 2, axis=1)
+                rgba[..., 3] *= mask
+            rgba[..., :3] *= rgba[..., 3:4]
+        tiles[state] = rgba
+        return rgba
+
+    sections = reader.sections(*bounds, depth_axis=0 if rotation % 2 else 1, high_first=rotation < 2)
+    for (x, y, z), ids, palette in sections:
+        w, h, d = ids.shape
+        offset = (x - x1, z2 - z - d + 1, x2 - x - w + 1, z - z1)[rotation]
+        ids = np.rot90(ids, rotation, axes=(0, 2))
+        left, top = offset * scale, (y2 - y - h + 1) * scale
+        patch = canvas[top:top + h * scale, left:left + ids.shape[0] * scale]
+        if not patch[..., 3].any():
             continue
-        covered = shapes[plane].any(axis=-1).transpose(0, 2, 1, 3).reshape(visible.shape)
-        fill = covered & (visible < 0)
-        if fill.any():
-            expanded = plane.repeat(2, axis=0).repeat(2, axis=1)
-            visible[fill] = expanded[fill]
-        if (visible >= 0).all():
-            break
-    image = colors[np.maximum(visible, 0)].astype(np.uint8)
-    image[visible < 0] = SKY
-    return Image.fromarray(image[:, ::-1].transpose(1, 0, 2))
+        samples = np.stack([tile(state) for state in palette])
+        visible = samples[..., 3].any(axis=(1, 2))
+        if not visible.any():
+            continue
+        for plane in ids.transpose(2, 1, 0)[::-1, ::-1]:
+            if not visible[plane].any():
+                continue
+            pixels = samples[plane].transpose(0, 2, 1, 3, 4).reshape(patch.shape)
+            patch[..., :3] += pixels[..., :3] * patch[..., 3:4]
+            patch[..., 3] *= 1 - pixels[..., 3]
+            if not patch[..., 3].any():
+                break
+    canvas[..., :3] += canvas[..., 3:4] * SKY
+    return Image.fromarray(np.clip(canvas[..., :3], 0, 255).astype(np.uint8))
 
 
 def camera_parameters(camera):

@@ -179,6 +179,15 @@ def save_file(path, root, name=''):
 
 
 # ---------------- region files ----------------
+def region_slots(region_path):
+    """Local coordinates of the allocated entries in an Anvil location table."""
+    with open(region_path, 'rb') as source:
+        header = source.read(4096)
+    if len(header) != 4096:
+        raise ValueError('truncated region location table')
+    return [(i & 31, i >> 5) for i, (entry,) in enumerate(struct.iter_unpack('>I', header)) if entry]
+
+
 def read_chunk(region_path, cx, cz):
     i = (cx & 31) + (cz & 31) * 32
     with open(region_path, 'rb') as f:

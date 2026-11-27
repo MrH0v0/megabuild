@@ -307,7 +307,8 @@ def t_get1(x, y, z, dimension='minecraft:overworld'):
       'The cardinal direction names the side you look from. Set equal start/end along the viewing axis for a section. '
       'For perspective, set camera.position and camera.target as world [x,y,z] coordinates. '
       'Camera position is the eye, not the feet. Only geometry within the input bounds is visible. '
-      'Rotation applies to iso. Other views are software projections with approximate palette colors. '
+      'Iso and cardinal views can use installed game textures. Top and perspective use palette colors. '
+      'Rotation applies to iso. '
       'Returns a PNG, its saved path, and coordinate and image metadata.',
       dict(BOX, view={'type': 'string', 'enum': list(mc.RENDER_VIEWS)}, rotation=INT,
            style={'type': 'string', 'enum': ['textured', 'flat']},
