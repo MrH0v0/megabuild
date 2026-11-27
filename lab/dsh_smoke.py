@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 
+import numpy as np
 from PIL import Image
 
 import lab
@@ -19,6 +20,16 @@ PROBE = 'LAB_DSH_PROBE_2031'
 FILL = {'x1': 2, 'x2': 5, 'y1': 2031, 'y2': 2031, 'z1': 2, 'z2': 5, 'block': 'diamond_block'}
 RENDER = dict(FILL, x1=0, x2=7, y1=2029, z1=0, z2=7)
 del RENDER['block']
+PALETTE = ['air', 'quartz_block', 'amethyst_block']
+TILE = np.array([[[1, 2]], [[2, 1]]], dtype=np.uint8)
+BATCH = {
+    'description': 'Write the disposable Minecraft probe tile',
+    'command': (
+        "& './.venv/Scripts/python.exe' -X utf8 'lab/batch.py' "
+        "'mcserver/lab/dsh-smoke-tile.npy' 'mcserver/lab/dsh-smoke-palette.json' 2 2029 2; "
+        "exit $LASTEXITCODE"
+    ),
+}
 
 
 def check_image(messages):
@@ -42,6 +53,8 @@ def run():
     calls = Counter()
     observed = {}
     errors = []
+    np.save(lab.STATE / 'dsh-smoke-tile.npy', TILE)
+    lab.json_file(lab.STATE / 'dsh-smoke-palette.json', PALETTE)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -72,15 +85,25 @@ def run():
             assert any(PROBE in str(m.get('content')) for m in messages if m['role'] == 'user')
             count = calls['model']
             calls['model'] += 1
-            if count == 2:
+            if count == 3:
                 observed['image_on_model_wire'] = check_image(messages)
-                return {'content': 'Verified MCP render attachment.'}, 'stop'
-            assert count in (0, 1), f'Unexpected additional tool round {count}'
-            target, arguments = [('fill', FILL), ('render', RENDER)][count]
+                return {'content': 'Verified MCP tools, batch shell, and render attachment.'}, 'stop'
+            assert count in (0, 1, 2), f'Unexpected additional tool round {count}'
+            target, arguments = [(NAMESPACE + 'fill', FILL), ('pwsh', BATCH),
+                                 (NAMESPACE + 'render', RENDER)][count]
+            tool_messages = [str(m.get('content')) for m in messages if m['role'] == 'tool']
+            assert target in names, f'DSH does not expose {target}'
             if count == 1:
-                assert any('blocks changed' in str(m.get('content')) for m in messages), messages[-2:]
+                assert 'blocks changed' in tool_messages[-1], 'Missing fill result'
+            if count == 2:
+                assert '"error_count": 0' in tool_messages[-1], 'Batch failed: ' + tool_messages[-1][:600]
+                reader = lab.mc.WorldReader()
+                for dx, dz in np.ndindex((2, 2)):
+                    expected = 'minecraft:' + PALETTE[TILE[dx, 0, dz]]
+                    assert reader.block(2 + dx, 2029, 2 + dz) == expected, 'Batch write did not persist'
+                observed['batch_blocks_verified'] = TILE.size
             return {'tool_calls': [{'index': 0, 'id': f'call_lab_{count}', 'type': 'function',
-                                    'function': {'name': NAMESPACE + target,
+                                    'function': {'name': target,
                                                  'arguments': json.dumps(arguments)}}]}, 'tool_calls'
 
     with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as endpoint:
@@ -110,7 +133,7 @@ def run():
             env = dict(os.environ, DSH_HOME=str(lab.STATE / 'dsh-smoke-home'), LAB_DSH_FIXTURE_KEY='local')
             command = ['node', str(dsh), '--profile', 'headless', '--patch', str(overlay),
                        '--patch', str(test_overlay), '--', '--approval-policy', 'never',
-                       f'{PROBE}: call the Minecraft fill and render tools for the disposable height probe']
+                       f'{PROBE}: run the fill, batch and render checks in the disposable Minecraft world']
             result = subprocess.run(command, cwd=lab.ROOT, env=env, encoding='utf-8',
                                     errors='replace', capture_output=True, timeout=120)
         finally:
@@ -120,7 +143,7 @@ def run():
     (lab.STATE / 'dsh-smoke-output.log').write_text(result.stdout + '\n' + result.stderr, encoding='utf-8')
     lab.json_file(lab.STATE / 'dsh-smoke.json', report)
     print(json.dumps(report, ensure_ascii=False))
-    if result.returncode or errors or not observed:
+    if result.returncode or errors or not {'image_on_model_wire', 'batch_blocks_verified'} <= observed.keys():
         sys.exit(1)
 
 

@@ -40,15 +40,16 @@ node lab/dsh_desktop.mjs
 
 ## 验收命令
 
-仅在可丢弃的实验世界执行。前三个动态测试会写入少量合成方块或远处基准体素，存档测试会停服并重启。
+仅在可丢弃的实验世界执行。写入测试会放置合成方块或远处基准体素，存档测试会停服并重启。
 
 ```powershell
 python -m pytest -q
 & $labPython -X utf8 lab/smoke.py --tiles 10 --report smoke
 & $labPython -X utf8 lab/dsh_smoke.py
+& $labPython -X utf8 lab/batch_probe.py --tiles 12 --report batch-mixed-online
 & $labPython -X utf8 lab/save_smoke.py
 & $labPython -X utf8 lab/render_probe.py wide --smoke-report smoke
 & $labPython -X utf8 lab/render_probe.py tall
 ```
 
-`dsh_smoke.py` 启动 DSH Headless 和回环地址上可预测的测试模型端点。它核对真正的工具调用及 PNG 模型请求，不需要密钥或费用。正式验收仍应在 Desktop 的支持图片模型上执行一次小型填充、渲染和观察任务。可以让模型先把 `(2,2031,2)` 到 `(5,2031,5)` 填成金块，再等距渲染 `(0,2029,0)` 到 `(7,2031,7)`，打开 PNG 并报告画面颜色和形状。见 [实测记录](RESULTS.md)。
+`dsh_smoke.py` 启动 DSH Headless 和回环地址上可预测的测试模型端点，核对 MCP 填充、通过 DSH PowerShell 工具调用 NumPy 批量写入、从存档读回及 PNG 进入模型请求。此测试无需模型账户。真实视觉复测时，在测试区放置四块不同颜色的方形，再让 Desktop 模型用 MCP 在另一片空地填充、用 `view=top` 渲染四色样本，并按象限报告收到的图片颜色。提交给模型的提示只包含坐标，核对时以返回 PNG 的实际像素为准。俯视图使用近似色表，检查纹理或细节时用 `view=iso`。见 [实测记录](RESULTS.md)。
