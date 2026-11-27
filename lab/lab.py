@@ -15,12 +15,17 @@ import uuid
 from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
-STATE = ROOT / 'mcserver' / 'lab'
+INSTALL = ROOT / 'mcserver' / 'lab'
+INSTANCE = os.environ.get('MC_LAB_INSTANCE', 'main')
+if INSTANCE not in ('main', 'audit'):
+    raise SystemExit('MC_LAB_INSTANCE must be main or audit')
+STATE = INSTALL if INSTANCE == 'main' else INSTALL / 'toolchain-audit' / 'instance'
+GAME_PORT, RCON_PORT = (25565, 25575) if INSTANCE == 'main' else (25566, 25576)
 SERVER = STATE / 'server'
-GAME = STATE / 'minecraft'
+GAME = INSTALL / 'minecraft'
 VERSION = '26.3'
 CLIENT_JAR = GAME / 'versions' / VERSION / f'{VERSION}.jar'
-SERVER_JAR = STATE / f'server-{VERSION}.jar'
+SERVER_JAR = INSTALL / f'server-{VERSION}.jar'
 WORLD = SERVER / 'world'
 PACK = 'lab-height'
 PACK_ID = f'file/{PACK}'
@@ -32,9 +37,17 @@ MCB_SOURCE = Path(os.environ.get('LAB_MCB_SOURCE', ROOT)).resolve()
 sys.path.insert(0, str(MCB_SOURCE / 'mcp_minecraft'))
 import mc
 
+mc.GAME_PORT, mc.RCON_PORT = GAME_PORT, RCON_PORT
+if INSTANCE == 'audit':
+    existing = mc.read_props()
+    if (existing.get('server-port', str(GAME_PORT)), existing.get('rcon.port', str(RCON_PORT))) != (
+        str(GAME_PORT), str(RCON_PORT)
+    ):
+        raise SystemExit('Audit instance must use game port 25566 and RCON port 25576')
+
 
 def java():
-    exe = next(iter(sorted((STATE / 'java25').glob('*/bin/java.exe'))), None)
+    exe = next(iter(sorted((INSTALL / 'java25').glob('*/bin/java.exe'))), None)
     if exe is None:
         exe = mc.find_java()
     if mc._java_major(str(exe)) < 25:
@@ -110,6 +123,11 @@ def start():
         mc.cmd('list')  # RCON authentication can still work while the tick thread is unresponsive.
         return 'Dedicated server already running'
     eula = SERVER / 'eula.txt'
+    if INSTANCE == 'audit' and not eula.exists():
+        accepted = INSTALL / 'server' / 'eula.txt'
+        if accepted.is_file() and 'eula=true' in accepted.read_text(encoding='utf-8').splitlines():
+            SERVER.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(accepted, eula)
     if not eula.is_file() or 'eula=true' not in eula.read_text(encoding='utf-8').splitlines():
         raise RuntimeError('Read the Minecraft EULA and run setup.ps1 -AcceptEula first')
     if not SERVER_JAR.is_file():
@@ -234,7 +252,8 @@ def import_world(source):
 
 def status():
     running = mc.is_running()
-    return {'running': running, 'version': VERSION, 'world': str(WORLD), 'address': '127.0.0.1:25565',
+    port = mc.read_props().get('server-port', GAME_PORT)
+    return {'running': running, 'version': VERSION, 'world': str(WORLD), 'address': f'127.0.0.1:{port}',
             'players': mc.players() if running else [],
             'server_jar_installed': SERVER_JAR.is_file(), 'client_jar_installed': CLIENT_JAR.is_file()}
 
@@ -261,7 +280,7 @@ def serve():
     del mcp_server.TOOLS['world_list']
     mcp_server.TOOLS['server_start']['fn'] = start_tool
     mcp_server.TOOLS['server_start']['spec'].update(
-        description='Start the isolated creative 26.3 lab. Join at localhost:25565.',
+        description=f'Start the isolated creative 26.3 lab. Join at localhost:{GAME_PORT}.',
         inputSchema={'type': 'object', 'properties': {}, 'additionalProperties': False})
     mcp_server.TOOLS['server_stop']['fn'] = stop_tool
     mcp_server.TOOLS['server_status']['fn'] = status_tool
