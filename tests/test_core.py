@@ -22,6 +22,18 @@ def test_nbt_roundtrip():
     assert name == 'root' and back == data
 
 
+def test_nbt_uses_java_modified_utf8_for_names_and_strings():
+    import nbt
+    marker = '地🧱\0'
+    java_bytes = bytes.fromhex('e59cb0 eda0be edb7b1 c080')
+    data = nbt.dumps({marker: nbt.String(marker)}, marker)
+    assert data.count(java_bytes) == 3
+    assert nbt.loads(data) == (marker, {marker: marker})
+    # Retain reads of old MCB-authored files that used four-byte UTF-8 here.
+    old = bytes.fromhex('0a0000080001760004f09fa7b100')
+    assert nbt.loads(old) == ('', {'v': '🧱'})
+
+
 def test_log_tail_preserves_utf8_and_lines_spanning_read_windows(tmp_path, monkeypatch):
     import mc
     directory = tmp_path / 'logs'

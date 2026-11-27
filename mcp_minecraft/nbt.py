@@ -1,8 +1,30 @@
 """Minimal NBT reader/writer (big-endian, Java Edition)."""
-import struct, gzip, zlib, io
+import struct, gzip, zlib, io, re
 
 TAG_END, TAG_BYTE, TAG_SHORT, TAG_INT, TAG_LONG, TAG_FLOAT, TAG_DOUBLE, \
     TAG_BYTE_ARRAY, TAG_STRING, TAG_LIST, TAG_COMPOUND, TAG_INT_ARRAY, TAG_LONG_ARRAY = range(13)
+
+NON_BMP = re.compile(r'[\U00010000-\U0010ffff]')
+
+
+def _utf16_surrogates(match):
+    code = ord(match[0]) - 0x10000
+    return chr(0xD800 + (code >> 10)) + chr(0xDC00 + (code & 0x3FF))
+
+
+def _write_utf(value):
+    # Java DataOutput.writeUTF represents supplementary characters as two
+    # UTF-16 units and uses the two-byte sequence C0 80 for U+0000.
+    if not value.isascii():
+        value = NON_BMP.sub(_utf16_surrogates, value)
+    return value.encode('utf-8', 'surrogatepass').replace(b'\0', b'\xc0\x80')
+
+
+def _read_utf(data):
+    text = data.replace(b'\xc0\x80', b'\0').decode('utf-8', 'surrogatepass')
+    if b'\xed' in data:
+        text = text.encode('utf-16-le', 'surrogatepass').decode('utf-16-le', 'surrogatepass')
+    return text
 
 
 # ---- typed wrappers so writer knows exact tag types ----
@@ -50,6 +72,8 @@ class _R:
         self.p = 0
 
     def take(self, n):
+        if n < 0 or self.p + n > len(self.b):
+            raise ValueError(f'Invalid or truncated NBT field at offset {self.p}')
         v = self.b[self.p:self.p + n]
         self.p += n
         return v
@@ -60,7 +84,7 @@ class _R:
 
     def string(self):
         n = self.u('H')
-        return self.take(n).decode('utf-8', 'replace')
+        return _read_utf(self.take(n))
 
     def payload(self, t):
         if t == TAG_BYTE: return Byte(self.u('b'))
@@ -116,7 +140,11 @@ def _wp(out, t, v):
     elif t == TAG_BYTE_ARRAY:
         out.write(struct.pack('>i', len(v))); out.write(bytes(v))
     elif t == TAG_STRING:
-        b = v.encode('utf-8'); out.write(struct.pack('>H', len(b))); out.write(b)
+        raw = _write_utf(v)
+        if len(raw) > 65535:
+            raise ValueError('NBT string exceeds 65535 encoded bytes')
+        out.write(struct.pack('>H', len(raw)))
+        out.write(raw)
     elif t == TAG_LIST:
         et = v.elem_tag if isinstance(v, List) else (tag_of(v[0]) if v else TAG_END)
         out.write(struct.pack('>bi', et if v else (et if isinstance(v, List) else TAG_END), len(v)))
