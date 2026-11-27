@@ -53,3 +53,27 @@ def test_failed_readiness_cleans_temporary_tickets(monkeypatch):
         with mc.loaded_area((0, 0, 31, 31)):
             pytest.fail('unready area must not be used')
     assert commands[-1] == 'forceload remove 0 0 31 31'
+
+
+def test_opt_in_flushes_while_tickets_are_still_held(monkeypatch):
+    commands = []
+
+    class Rcon:
+        def command(self, command):
+            commands.append(command)
+            if command == 'forceload query':
+                return 'No force loaded chunks were found'
+            if command.startswith('execute if blocks'):
+                return 'Test passed. Count: 1'
+            if command == 'save-all flush':
+                return 'Saved the game'
+            return 'Marked chunk'
+
+        def close(self):
+            pass
+
+    monkeypatch.setenv('MC_FLUSH_BEFORE_UNLOAD', '1')
+    monkeypatch.setattr(mc, 'rcon', Rcon)
+    with mc.loaded_area((0, 0, 15, 15)):
+        commands.append('write')
+    assert commands[-3:] == ['write', 'save-all flush', 'forceload remove 0 0 15 15']

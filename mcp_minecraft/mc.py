@@ -392,7 +392,15 @@ class loaded_area:
         if self.added:
             r = rcon()
             try:
-                self._remove(r)
+                try:
+                    # Once tickets are removed, 26.3 can unload a changed chunk before
+                    # a subsequent render's save-all flush sees it.
+                    if os.environ.get('MC_FLUSH_BEFORE_UNLOAD') == '1':
+                        out = r.command('save-all flush')
+                        if 'Saved the game' not in out:
+                            raise RconError(f'Could not flush block writes: {out}')
+                finally:
+                    self._remove(r)
             finally:
                 r.close()
 
