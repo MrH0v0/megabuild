@@ -979,7 +979,9 @@ class WorldSnapshot(WorldReader):
     def _read_chunk(self, path, cx, cz):
         payload = nbt.chunk_payload(path, cx, cz)
         if payload is not None:
-            self.signatures[cx, cz] = sha256(payload).digest()
+            signature = sha256(payload).digest()
+            if self.signatures.setdefault((cx, cz), signature) != signature:
+                raise ValueError('World changed during capture. Refresh the snapshot and retry.')
         return nbt.decode_chunk(payload)
 
     def _box_sections(self, x1, y1, z1, x2, y2, z2, *, retain_chunks=True, chunks=None):
@@ -1116,8 +1118,9 @@ def _render_snapshot(reader, bounds, view, rotation, max_px, style, camera):
     from PIL import Image
     requested_style = style
     axes = None
+    revision = delta = None
     if view in ORTHO_VIEWS:
-        from worldview import elevation
+        from worldview import incremental_elevation
 
         textures = None
         if style == 'textured':
@@ -1130,7 +1133,7 @@ def _render_snapshot(reader, bounds, view, rotation, max_px, style, camera):
         with ExitStack() as resources:
             if textures is not None:
                 resources.callback(textures.z.close)
-            im = elevation(reader, (x1, y1, z1, x2, y2, z2), view, max_px, INVISIBLE, textures)
+            im, revision, delta = incremental_elevation(reader, bounds, view, max_px, INVISIBLE, textures)
         axes = {'right': ORTHO_VIEWS[view][1], 'up': '+Y'}
         style = 'textured' if textures is not None else 'palette'
     elif view == 'perspective':
@@ -1160,7 +1163,8 @@ def _render_snapshot(reader, bounds, view, rotation, max_px, style, camera):
     if max(im.size) > max_px:
         s = max_px / max(im.size)
         im = im.resize((max(1, int(im.width * s)), max(1, int(im.height * s))), Image.LANCZOS)
-    revision = reader.revision()
+    if revision is None:
+        revision = reader.revision()
     bio = io.BytesIO()
     im.save(bio, 'PNG')
     path = os.path.join(SERVER_DIR, 'renders')
@@ -1171,6 +1175,8 @@ def _render_snapshot(reader, bounds, view, rotation, max_px, style, camera):
         saved.write(raw)
     info = {'view': view, 'style': style, 'requested_style': requested_style,
             'bounds': list(bounds), 'pixels': list(im.size), 'dimension': reader.dimension, 'world_revision': revision}
+    if delta is not None:
+        info['incremental'] = delta
     if camera:
         info['camera'] = camera
     elif axes:

@@ -20,9 +20,9 @@ from maintainer_probe import EVIDENCE, INSTALL, ROOT, VERSION, available_ports
 BOUNDS = (-1, 80, 0, 0, 80, 0)
 
 
-def render(mc):
+def render(mc, max_px=16):
     started = perf_counter()
-    raw, path, info = mc.render_view(*BOUNDS, view='south', max_px=16, style='flat')
+    raw, path, info = mc.render_view(*BOUNDS, view='south', max_px=max_px, style='flat')
     with Image.open(io.BytesIO(raw)) as pixels:
         colors = [pixels.getpixel((x, pixels.height // 2)) for x in (pixels.width // 4, 3 * pixels.width // 4)]
     return {'colors': colors, 'seconds': perf_counter() - started, 'info': info, 'path': path}
@@ -110,7 +110,7 @@ def run(java, jar, eula):
         images_before = set((server / 'renders').glob('*.png'))
         with patch.object(mc.WorldReader, 'chunk', concurrent_write):
             try:
-                during = render(mc)
+                during = render(mc, max_px=20)
             except ValueError as exc:
                 during = {'error': str(exc), 'published_images': len(set((server / 'renders').glob('*.png')) - images_before)}
         assert overwritten

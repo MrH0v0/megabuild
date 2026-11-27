@@ -1,5 +1,7 @@
 """Orthographic and eye-level projections of saved block geometry."""
+from collections import OrderedDict
 import math
+import os
 
 import numpy as np
 from PIL import Image
@@ -12,6 +14,8 @@ ORTHO_VIEWS = {
     'west': (3, '+Z'),
 }
 SKY = (25, 35, 60)
+_ELEVATIONS = OrderedDict()
+_ELEVATION_CACHE_BYTES = 64 * 1024 * 1024
 
 
 def composite_front(target, source):
@@ -33,7 +37,19 @@ def _palette_shapes(palette, invisible, rotation=0):
     return shapes
 
 
-def elevation(reader, bounds, view, max_px, invisible, textures=None):
+def _elevation_scale(bounds, view, max_px, textured):
+    x1, y1, z1, x2, y2, z2 = bounds
+    width = (z2 - z1 if ORTHO_VIEWS[view][0] % 2 else x2 - x1) + 1
+    height = y2 - y1 + 1
+    if width * height * 4 > 12_000_000:
+        raise ValueError('elevation canvas too large; split the visible face')
+    scale = max(2, min(16, 2 * (max_px // (2 * max(width, height))))) if textured else 2
+    while width * height * scale ** 2 > 12_000_000:
+        scale -= 2
+    return scale
+
+
+def elevation(reader, bounds, view, max_px, invisible, textures=None, *, scale=None):
     """Compose sparse world sections into a single front-to-back elevation."""
     from blockcolors import color
     from isorender import cube_textures, parse, stair_slab_shape
@@ -42,11 +58,8 @@ def elevation(reader, bounds, view, max_px, invisible, textures=None):
     x1, y1, z1, x2, y2, z2 = bounds
     width = (z2 - z1 if rotation % 2 else x2 - x1) + 1
     height = y2 - y1 + 1
-    if width * height * 4 > 12_000_000:
-        raise ValueError('elevation canvas too large; split the visible face')
-    scale = max(2, min(16, 2 * (max_px // (2 * max(width, height))))) if textures is not None else 2
-    while width * height * scale ** 2 > 12_000_000:
-        scale -= 2
+    if scale is None:
+        scale = _elevation_scale(bounds, view, max_px, textures is not None)
     canvas = np.zeros((height * scale, width * scale, 4), np.float32)
     canvas[..., 3] = 1.0  # transmitted light not yet occluded by a nearer pixel
     texel = np.arange(scale) * 16 // scale
@@ -102,6 +115,58 @@ def elevation(reader, bounds, view, max_px, invisible, textures=None):
                 break
     canvas[..., :3] += canvas[..., 3:4] * SKY
     return Image.fromarray(np.clip(canvas[..., :3], 0, 255).astype(np.uint8))
+
+
+def _changed_spans(chunks, horizontal_axis, lo, hi):
+    spans = []
+    for column in sorted({chunk[horizontal_axis] for chunk in chunks}):
+        low, high = max(lo, column * 16), min(hi, column * 16 + 15)
+        if spans and low == spans[-1][1] + 1:
+            spans[-1] = spans[-1][0], high
+        else:
+            spans.append((low, high))
+    return spans
+
+
+def incremental_elevation(reader, bounds, view, max_px, invisible, textures=None):
+    """Reuse complete projected columns whose source chunk signatures are stable."""
+    texture_id = None
+    if textures is not None:
+        stat = os.fstat(textures.z.fp.fileno())
+        texture_id = stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size
+    key = reader.identity, reader.dimension, bounds, view, max_px, texture_id, frozenset(invisible)
+    previous = _ELEVATIONS.get(key)
+    delta = None
+    if previous is None:
+        image = elevation(reader, bounds, view, max_px, invisible, textures)
+    else:
+        image, base_revision, signatures, _ = previous
+        reader._capture_unread()
+        changed = {chunk for chunk in signatures.keys() | reader.signatures.keys()
+                   if signatures.get(chunk) != reader.signatures.get(chunk)}
+        rotation, direction = ORTHO_VIEWS[view]
+        axis = 2 if rotation % 2 else 0
+        lo, hi = bounds[axis], bounds[axis + 3]
+        spans = _changed_spans(changed, axis // 2, lo, hi)
+        scale = _elevation_scale(bounds, view, max_px, textures is not None)
+        if spans:
+            image = image.copy()
+            for first, last in spans:
+                cut = list(bounds)
+                cut[axis], cut[axis + 3] = first, last
+                strip = elevation(reader, cut, view, max_px, invisible, textures, scale=scale)
+                left = first - lo if direction.startswith('+') else hi - last
+                image.paste(strip, (left * scale, 0))
+        delta = {'base_revision': base_revision, 'changed_chunks': len(changed),
+                 'reused_columns': hi - lo + 1 - sum(last - first + 1 for first, last in spans)}
+    revision = reader.revision()
+    size = image.width * image.height * 3 + len(reader.signatures) * 200
+    if size <= _ELEVATION_CACHE_BYTES:
+        _ELEVATIONS[key] = image, revision, reader.signatures.copy(), size
+        _ELEVATIONS.move_to_end(key)
+        while len(_ELEVATIONS) > 8 or sum(item[3] for item in _ELEVATIONS.values()) > _ELEVATION_CACHE_BYTES:
+            _ELEVATIONS.popitem(last=False)
+    return image, revision, delta
 
 
 def camera_parameters(camera):
