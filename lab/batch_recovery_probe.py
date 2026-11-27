@@ -150,7 +150,7 @@ def expected_prefix(shape, confirmed):
     return expected
 
 
-def run(java, jar, eula, *, kill_server=False, random_short=False):
+def run(java, jar, eula, *, kill_server=False, random_short=False, guard=False):
     EVIDENCE.mkdir(parents=True, exist_ok=True)
     directory = Path(mkdtemp(prefix='batch-recovery-', dir=EVIDENCE))
     assert 'eula=true' in eula.read_text(encoding='utf-8').splitlines()
@@ -195,8 +195,21 @@ def run(java, jar, eula, *, kill_server=False, random_short=False):
             mc.cmd('save-all flush')
             readback(mc, sync_args[2:], small, PALETTE)
             assert tickets(mc) == baseline
+            placement_args = (tile, colors, *ORIGIN)
+            if guard:
+                position = ' '.join(map(str, ORIGIN))
+                probe = f'execute if blocks {position} {position} {position} all'
+                # With a short random tile the baseline ticket is in the second
+                # chunk. Use its exact coordinates for the read readiness probe.
+                if random_short:
+                    position = f'{ORIGIN[0]} {ORIGIN[1]} {ORIGIN[2] + 16}'
+                    probe = f'execute if blocks {position} {position} {position} all'
+                wait_for(lambda: mc.cmd(probe).startswith('Test passed'), 30, 'reserved chunk')
+                end = tuple(start + size - 1 for start, size in zip(ORIGIN, array.shape))
+                preview = mc.render_view(*ORIGIN, *end, view='top', max_px=32)[2]
+                placement_args += ('--expected-revision', preview['world_revision'])
             started = time.perf_counter()
-            initial, submit_seconds, initial_seconds = stop_at_fault(directory, (tile, colors, *ORIGIN))
+            initial, submit_seconds, initial_seconds = stop_at_fault(directory, placement_args)
             killed = time.perf_counter()
             job_id = initial['job_id']
             crash = json.loads(finish(launch(directory, 'status', ('--status', job_id)), directory, 'status'))
@@ -244,6 +257,7 @@ def run(java, jar, eula, *, kill_server=False, random_short=False):
             'version': VERSION, 'job_id': job_id, 'shape': list(array.shape),
             'solid_voxels': int(array.size), 'material_counts': dict(zip(PALETTE, np.bincount(array.ravel()).tolist())),
             'seed': SEED, 'material_cell_shape': cell,
+            'guarded_first_write': guard,
             'total_commands': final['checkpoint'], 'checkpoint_before_crash': checkpoint,
             'acknowledged_before_crash': len(partial), 'cells_written_before_resume': int((prefix >= 0).sum()),
             'abrupt_server_exit': kill_server, 'ticket_reused_across_checkpoint': retained,
@@ -270,8 +284,9 @@ if __name__ == '__main__':
                         help='also terminate the disposable JVM without a final save')
     parser.add_argument('--random-short', action='store_true',
                         help='recover a 65,536-voxel tile with independently random materials')
+    parser.add_argument('--guard', action='store_true', help='require a preview revision for the first write')
     args = parser.parse_args()
     if args.java is None:
         parser.error('Supply the Java executable with --java')
     run(args.java.resolve(), args.jar.resolve(), args.eula.resolve(), kill_server=args.kill_server,
-        random_short=args.random_short)
+        random_short=args.random_short, guard=args.guard)

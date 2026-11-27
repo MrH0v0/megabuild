@@ -273,3 +273,46 @@ def test_cancel_poll_bounds_between_single_blocks_and_before_fills(fixture, monk
     assert stopped['checkpoint'] == checkpoint and not stopped['ticket_cleanup_pending']
     assert set(server.blocks) == {(16, 70 + i, 0) for i in range(checkpoint)}
     assert server.tickets == {(0, 0)}
+
+
+def test_durable_revision_is_checked_again_if_first_write_was_rejected(fixture, monkeypatch):
+    _, server, manager = fixture
+    calls = []
+    token = '0' * 64
+
+    def check(bounds, expected):
+        calls.append((bounds, expected))
+        raise ValueError('World revision conflict')
+
+    monkeypatch.setattr(mc, 'require_world_revision', check)
+    job_id = manager.start([{'from': [17, 71, 2], 'to': [16, 70, 2], 'block': 'stone'}],
+                           expected_revision=token)['job_id']
+    stopped = await_state(manager, job_id, 'failed')
+    assert stopped['checkpoint'] == 0 and not stopped['ticket_cleanup_pending']
+    manager.resume(job_id)
+    await_state(manager, job_id, 'failed')
+    assert calls == [([16, 70, 2, 17, 71, 2], token)] * 2
+    assert server.commands == [] and server.tickets == {(0, 0)}
+
+
+def test_durable_array_resume_uses_saved_plan_after_guarded_first_write(fixture, monkeypatch):
+    _, server, manager = fixture
+    checked = []
+    token = '1' * 64
+
+    def check(bounds, expected):
+        checked.append((bounds, expected))
+
+    monkeypatch.setattr(mc, 'require_world_revision', check)
+    server.reject_flush = True
+    job_id = manager.start_array(16, 70, 0, np.ones((1, 1, 1), np.uint8), ['air', 'stone'],
+                                 expected_revision=token)['job_id']
+    failed = await_state(manager, job_id, 'failed')
+    assert failed['checkpoint'] == 0 and failed['ticket_cleanup_pending']
+    assert server.blocks == {(16, 70, 0): 'minecraft:stone'}
+    server.reject_flush = False
+    jobs.Jobs().resume(job_id)
+    completed = await_state(manager, job_id, 'completed')
+    assert completed['checkpoint'] == 1 and not completed['ticket_cleanup_pending']
+    assert checked == [([16, 70, 0, 16, 70, 0], token)]
+    assert server.tickets == {(0, 0)}

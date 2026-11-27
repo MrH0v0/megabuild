@@ -380,19 +380,14 @@ class loaded_area:
             self._force(r, 'remove', *area)
 
     def expect_revision(self, bounds, revision):
-        if not isinstance(revision, str) or not re.fullmatch(r'[a-f0-9]{64}', revision):
-            raise ValueError('expected_revision must be the world_revision from a render of the write bounds')
+        validate_revision(revision)
         self.expected_snapshot = bounds, revision
 
     def __enter__(self):
         with ExitStack() as operations:
             operations.enter_context(worldfiles.instance_lock(SERVER_DIR))
             if self.expected_snapshot is not None:
-                bounds, expected = self.expected_snapshot
-                with closing(rcon()) as connection:
-                    flush_world(connection)
-                if WorldSnapshot(bounds, 'minecraft:overworld').capture_revision() != expected:
-                    raise ValueError('World revision conflict. Render the write bounds again before replacing blocks.')
+                require_world_revision(*self.expected_snapshot)
             self._load_chunks()
             self.operations = operations.pop_all()
         return self
@@ -1020,6 +1015,19 @@ class WorldSnapshot(WorldReader):
             revision.update(f'{cx},{cz}:'.encode())
             revision.update(self.signatures[cx, cz])
         return revision.hexdigest()
+
+
+def validate_revision(revision):
+    if not isinstance(revision, str) or not re.fullmatch(r'[a-f0-9]{64}', revision):
+        raise ValueError('expected_revision must be the world_revision from a render of the write bounds')
+
+
+def require_world_revision(bounds, expected):
+    """Check a write precondition while the caller holds the world operation lock."""
+    with closing(rcon()) as connection:
+        flush_world(connection)
+    if WorldSnapshot(bounds, 'minecraft:overworld').capture_revision() != expected:
+        raise ValueError('World revision conflict. Render the write bounds again before replacing blocks.')
 
 
 def describe_box(x1, y1, z1, x2, y2, z2, mode='summary', limit=400, *, dimension='minecraft:overworld'):

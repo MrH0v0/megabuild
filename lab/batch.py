@@ -56,6 +56,7 @@ def main(argv=None):
     for axis in 'xyz':
         parser.add_argument(axis, type=int, nargs='?')
     parser.add_argument('--write-air', action='store_true')
+    parser.add_argument('--expected-revision', help='world_revision from a render of these exact tile bounds')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--durable', action='store_true', help='save the plan before placing blocks')
     mode.add_argument('--resume', metavar='JOB_ID', help='resume from the stored plan')
@@ -64,7 +65,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     tile_args = (args.voxels, args.palette, args.x, args.y, args.z)
     if any(value is not None for value in (args.resume, args.status, args.cancel)):
-        if any(value is not None for value in tile_args) or args.write_air:
+        if any(value is not None for value in tile_args) or args.write_air or args.expected_revision is not None:
             parser.error('job control requires only a job ID')
         from jobs import Jobs
 
@@ -88,13 +89,15 @@ def main(argv=None):
         with lab.lifecycle_lock():
             require_server()
             manager = Jobs()
-            status = manager.start_array(args.x, args.y, args.z, array, palette, skip_air=not args.write_air)
+            status = manager.start_array(args.x, args.y, args.z, array, palette, skip_air=not args.write_air,
+                                         expected_revision=args.expected_revision)
         del array
         return wait_for_job(manager, status)
 
     with lab.lifecycle_lock():
         require_server()
-        result = lab.mc.place_array(args.x, args.y, args.z, array, palette, skip_air=not args.write_air)
+        result = lab.mc.place_array(args.x, args.y, args.z, array, palette, skip_air=not args.write_air,
+                                    expected_revision=args.expected_revision)
     print(json.dumps(result, ensure_ascii=False, indent=2), flush=True)
     return 1 if result['error_count'] else 0
 
