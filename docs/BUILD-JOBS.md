@@ -1,0 +1,40 @@
+# Durable placement jobs
+
+Use these Minecraft MCP tools for ordered block placement that needs a checkpoint and a restart path. The job runs in the background while the same MCP connection can answer status, ping and cancel requests.
+
+| Tool | What it does |
+| --- | --- |
+| `job_start` | Saves the plan and starts a worker. Returns a job ID. |
+| `job_status` | Reports the state, saved command count, in-flight range and whether ticket cleanup is pending. |
+| `job_list` | Finds the 20 most recent jobs after reconnecting to the same server directory. |
+| `job_cancel` | Requests cancellation at a command boundary. It can also clean up the tickets left by an interrupted worker. |
+| `job_resume` | Checks the original world, recovers pending tickets and starts at the stored checkpoint. |
+
+Example arguments for `job_start`. The first operation fills an inclusive region and the second places a single block.
+
+```json
+{
+  "operations": [
+    {"from": [0, 80, 0], "to": [31, 80, 31], "block": "minecraft:quartz_block"},
+    {"from": [7, 81, 9], "block": "minecraft:quartz_stairs[facing=north,half=bottom]"}
+  ]
+}
+```
+
+Use absolute Overworld coordinates. A plan supports block IDs and block states. It uses Java Edition strict placement so repeated commands can set the same geometry without firing block and shape updates. This behavior is available from Java Edition 1.21.5. [Minecraft Java Edition release notes](https://feedback.minecraft.net/hc/en-us/articles/35298208390797-Minecraft-Java-Edition-1-21-5-Spring-to-Life)
+
+## Cancellation and recovery
+
+- Poll until `cancelled` appears. Blocks already placed stay in the world. A command already in flight can finish before the checkpoint is saved.
+- On reconnect, `interrupted` means the previous worker exited without finishing. Start Minecraft on the same world and call `job_resume` to recover and continue. Use `job_cancel` to recover tickets and leave the current blocks in place.
+- `checkpoint` counts placement commands acknowledged and flushed to disk. Commands are split at chunk boundaries and the Vanilla fill limit. Each batch has up to 64 commands. `pending_until` gives the end of a batch with possible unconfirmed work, counted from the start of the plan. Resume can reapply that unconfirmed range.
+- Each batch records its new chunk tickets before requesting them. A successful checkpoint follows a block flush and a confirmed, persisted ticket cleanup. Tickets that predate the batch are preserved. A crash can leave temporary tickets until an explicit resume or cancel.
+- Job state lives in `.mcb-jobs/jobs.sqlite3` in the configured server directory. Recovery binds the plan to its original world directory and identity. Work cooperates with MCB’s world lock. Avoid gameplay and direct RCON edits to job regions, ticket state and save settings while a job is active or awaiting recovery. Complete ticket recovery before copying a world for handoff.
+
+Existing synchronous calls such as `fill` and `mc.place_array` remain available. To use the long-task workflow, submit placement operations through the job tools.
+
+## Live acceptance
+
+Run `python lab/job_recovery_probe.py` from the repository. It uses a newly created world and dynamic loopback ports, with an installed server JAR and an already accepted EULA file. Results and command receipts go to `mcserver/maintainer-audit/jobs-*/`. Options `--java`, `--jar` and `--eula` let the probe use other installed paths.
+
+The Minecraft 26.3 test used two 160-command plans. During the cancellation scenario, the MCP process answered a ping and accepted cancel while the worker was stopped at a confirmed game response. The job stopped at checkpoint 70 and resumed with 90 commands. In the crash scenario the test forced its own MCP process to exit after the 73rd response while checkpoint 64 was durable. The test restarted Minecraft with the orphan tickets still present. Resume replayed nine previously applied commands, then finished the remaining work. Each plan checked 214 cells. The final ticket set contained the three pre-existing tickets and persisted through another Minecraft restart.

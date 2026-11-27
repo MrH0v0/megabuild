@@ -153,6 +153,8 @@ Fences, walls and panes are connected automatically and leaves never decay unles
 
 ## Big procedural builds
 
+Use [durable placement jobs](docs/BUILD-JOBS.md) when a build needs cancellation, checkpoints or recovery after an MCP restart.
+
 Tool calls are perfect for buildings. For organic terrain — islands, mountains, forests — an agent with a
 shell (Claude Code, Codex) writes a generator script and streams the result to the live server with
 `mc.place_array`: runs of blocks become `/fill`, so thousands of blocks land in about a second.
