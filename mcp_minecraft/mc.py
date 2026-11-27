@@ -141,12 +141,16 @@ class Rcon:
 
     def __init__(self, host, port, password, timeout=10):
         self.s = socket.create_connection((host, port), timeout=timeout)
-        self.s.settimeout(timeout)
         self.next_id = 1
-        rid = self._send(3, password)
-        pid, _, _ = self._recv()
-        if pid == -1 or pid != rid:
-            raise RconError('RCON auth failed')
+        try:
+            self.s.settimeout(timeout)
+            rid = self._send(3, password)
+            pid, _, _ = self._recv()
+            if pid != rid:
+                raise RconError('RCON auth failed')
+        except BaseException:
+            self.close()
+            raise
 
     def _send(self, typ, body):
         rid = self.next_id
@@ -156,17 +160,21 @@ class Rcon:
         return rid
 
     def _read(self, n):
-        buf = b''
+        buf = bytearray()
         while len(buf) < n:
             chunk = self.s.recv(n - len(buf))
             if not chunk:
                 raise RconError('connection closed')
-            buf += chunk
+            buf.extend(chunk)
         return buf
 
     def _recv(self):
         (ln,) = struct.unpack('<i', self._read(4))
+        if not 10 <= ln <= 65_536:
+            raise RconError(f'Invalid RCON packet length: {ln}')
         data = self._read(ln)
+        if data[-2:] != b'\x00\x00':
+            raise RconError('Invalid RCON packet terminator')
         rid, typ = struct.unpack('<ii', data[:8])
         return rid, typ, data[8:-2].decode('utf-8', 'replace')
 
@@ -174,7 +182,8 @@ class Rcon:
         if len(cmd.encode('utf-8')) > 1440:
             raise RconError('command too long for RCON (max ~1440 bytes); split it or use a datapack function')
         # Minecraft reads one packet per socket read, so never pipeline packets.
-        # Long outputs come split into 4096-byte packets; a shorter packet is the last one.
+        # Vanilla splits replies at 4096 Java String units, not at 4096 UTF-8 bytes.
+        timeout = self.s.gettimeout()
         rid = self._send(2, cmd)
         out = []
         try:
@@ -183,14 +192,14 @@ class Rcon:
                 if pid != rid:
                     continue
                 out.append(body)
-                if len(body.encode('utf-8')) < 4096:
+                if len(body.encode('utf-16-le')) < 8192:
                     break
-                self.s.settimeout(0.5)   # a full packet: maybe more follow
+                self.s.settimeout(0.5 if timeout is None else min(timeout, 0.5))
         except socket.timeout:
             if not out:
                 raise
         finally:
-            self.s.settimeout(10)
+            self.s.settimeout(timeout)
         return ''.join(out)
 
     def close(self):

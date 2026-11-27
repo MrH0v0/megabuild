@@ -1,5 +1,6 @@
 """Verify upstream MCB world I/O against a disposable local Minecraft JVM."""
 import argparse
+from contextlib import closing
 from hashlib import file_digest
 import json
 import os
@@ -57,7 +58,41 @@ def verify(mc):
         raise AssertionError('World file lock did not detect the live JVM')
 
 
-def run(java, jar, eula):
+def measure_rcon(mc):
+    props = mc.read_props()
+    report = {'requested_timeout': 1.25}
+    with closing(mc.Rcon('127.0.0.1', int(props['rcon.port']), props['rcon.password'], timeout=1.25)) as conn:
+        conn.command('list')
+        report['retained_timeout'] = conn.s.gettimeout()
+        for label, character, width, count in (('ascii', 'A', 900, 6), ('unicode', '地', 340, 5),
+                                                ('unicode_multi', '地', 340, 13)):
+            conn.command('data modify storage maintainer:wire rows set value []')
+            for index in range(count):
+                tag = f'{label}-{index:02d}'
+                conn.command(f'data modify storage maintainer:wire rows append value "{tag}{character * width}"')
+            receive = conn._recv
+            packets = []
+
+            def trace():
+                packet = receive()
+                body = packet[2]
+                packets.append({'utf8': len(body.encode('utf-8')), 'utf16': len(body.encode('utf-16-le')) // 2})
+                return packet
+
+            conn._recv = trace
+            try:
+                start = time.perf_counter()
+                value = conn.command('data get storage maintainer:wire rows')
+                seconds = round(time.perf_counter() - start, 4)
+            finally:
+                conn._recv = receive
+            markers = sum(f'{label}-{index:02d}' in value for index in range(count))
+            assert count == markers, (label, packets, markers)
+            report[label] = {'seconds': seconds, 'packets': packets, 'markers': markers}
+    return report
+
+
+def run(java, jar, eula, source=ROOT, rcon_benchmark=False):
     EVIDENCE.mkdir(parents=True, exist_ok=True)
     assert 'eula=true' in eula.read_text(encoding='utf-8').splitlines(), 'Use an existing accepted EULA file'
     with TemporaryDirectory(prefix='vanilla-', dir=EVIDENCE) as directory:
@@ -66,7 +101,7 @@ def run(java, jar, eula):
         server.mkdir()
         (server / 'eula.txt').write_bytes(eula.read_bytes())
         os.environ.update(MC_DIR=str(base / 'game'), MC_SERVER_DIR=str(server), MC_VERSION=VERSION)
-        sys.path.insert(0, str(ROOT / 'mcp_minecraft'))
+        sys.path.insert(0, str(source / 'mcp_minecraft'))
         import mc
 
         props = mc.ensure_server_dir()
@@ -88,6 +123,8 @@ def run(java, jar, eula):
                     time.sleep(0.3)
                 startup = round(time.monotonic() - start, 3)
                 verify(mc)
+                if rcon_benchmark:
+                    print(json.dumps({'rcon': measure_rcon(mc)}))
                 assert mc.stop() == 'stopped'
                 assert process.wait(timeout=25) == 0
             finally:
@@ -131,7 +168,9 @@ if __name__ == '__main__':
     parser.add_argument('--java', type=Path, default=next(iter(INSTALL.glob('java25/*/bin/java.exe')), None))
     parser.add_argument('--jar', type=Path, default=INSTALL / f'server-{VERSION}.jar')
     parser.add_argument('--eula', type=Path, default=INSTALL / 'toolchain-audit/instance/server/eula.txt')
+    parser.add_argument('--source', type=Path, default=ROOT)
+    parser.add_argument('--rcon', action='store_true', help='Measure actual single- and multi-packet RCON replies')
     args = parser.parse_args()
     if not args.java:
         parser.error('Supply the Java executable with --java')
-    run(args.java.resolve(), args.jar.resolve(), args.eula.resolve())
+    run(args.java.resolve(), args.jar.resolve(), args.eula.resolve(), args.source.resolve(), args.rcon)
