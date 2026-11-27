@@ -172,11 +172,17 @@ def t_place(blocks, mode='replace'):
     with mc.loaded_area(*[(cx * 16, cz * 16, cx * 16 + 15, cz * 16 + 15) for cx, cz in chunks]):
         res = mc.cmds(commands)
         fixed = mc.fix_connections([(b[0], b[1], b[2]) for b in blocks if mc.family(b[3])])
-    bad = [f'{c}: {o}' for c, o in res if o and 'Changed the block' not in o]
-    msg = f'{len(commands) - len(bad)}/{len(commands)} placed'
+    bad = [f'{c}: {o or "no RCON result"}' for c, o in res if not mc.block_write_ok(o)]
+    changed = sum(o.startswith('Changed the block') for _, o in res)
+    unchanged = len(res) - changed - len(bad)
+    msg = f'{changed}/{len(commands)} placed'
+    if unchanged:
+        msg += f', {unchanged} unchanged'
     if fixed:
         msg += f', {fixed} fence/wall/pane connections fixed'
-    return text(msg + ('\n' + '\n'.join(bad[:15]) if bad else ''))
+    if bad:
+        raise ToolError(msg + f'\n{len(bad)} problems:\n' + '\n'.join(bad[:15]))
+    return text(msg)
 
 
 @tool('build_layers', 'Build a whole structure in one call, drawn as ASCII layers. '
@@ -191,12 +197,12 @@ def t_place(blocks, mode='replace'):
       ('x', 'y', 'z', 'legend', 'layers'))
 def t_layers(x, y, z, legend, layers):
     ids, pal = mc.layers_to_array(legend, layers)
-    r = mc.place_array(x, y, z, ids, pal)
+    r = mc.place_array(x, y, z, ids, pal, skip_air=False, skip_indices=(0,))
     sx, sy, sz = ids.shape
     msg = (f'built {sx}x{sy}x{sz} (x*y*z) at {x},{y},{z} with {r["commands"]} commands in {r["seconds"]}s'
            + (f', {r["connections_fixed"]} connections fixed' if r['connections_fixed'] else ''))
     if r['error_count']:
-        msg += f'\n{r["error_count"]} problems:\n' + '\n'.join(r['errors'])
+        raise ToolError(msg + f'\n{r["error_count"]} problems:\n' + '\n'.join(r['errors']))
     return text(msg)
 
 

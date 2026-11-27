@@ -80,3 +80,36 @@ def test_place_array_compresses_rows(monkeypatch):
     r = mc.place_array(10, 64, 20, ids, ['air', 'stone', 'oak_fence'])
     assert sent == ['fill 10 64 20 14 64 20 minecraft:stone', 'setblock 12 64 21 minecraft:oak_fence']
     assert r['connections_fixed'] == 1 and r['error_count'] == 0
+
+
+def test_build_layers_can_carve_without_touching_blank_cells(monkeypatch):
+    from contextlib import nullcontext
+    import mcp_server
+
+    sent = []
+    monkeypatch.setattr(mc, 'loaded_area', lambda *args: nullcontext())
+
+    def execute(commands):
+        sent.extend(commands)
+        return [(command, 'Changed the block at 0, 64, 0') for command in commands]
+
+    monkeypatch.setattr(mc, 'cmds', execute)
+    mcp_server.t_layers(0, 64, 0, {'a': 'air'}, [['a. ']])
+    assert sent == ['setblock 0 64 0 minecraft:air']
+
+
+@pytest.mark.parametrize(('tool', 'arguments'), [
+    ('place_blocks', {'blocks': [[0, 2032, 0, 'stone']]}),
+    ('build_layers', {'x': 0, 'y': 2032, 'z': 0, 'legend': {'s': 'stone'}, 'layers': [['s']]}),
+])
+def test_build_tool_rejections_set_mcp_is_error(monkeypatch, tool, arguments):
+    from contextlib import nullcontext
+    import mcp_server
+
+    monkeypatch.setattr(mc, 'loaded_area', lambda *args: nullcontext())
+    monkeypatch.setattr(mc, 'fix_connections', lambda positions: 0)
+    monkeypatch.setattr(mc, 'cmds', lambda commands: [(c, 'That position is out of this world!') for c in commands])
+    result = mcp_server.handle({'id': 1, 'method': 'tools/call',
+                                'params': {'name': tool, 'arguments': arguments}})
+    assert result['isError']
+    assert 'That position is out of this world!' in result['content'][0]['text']
