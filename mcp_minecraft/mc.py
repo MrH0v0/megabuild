@@ -363,6 +363,7 @@ class loaded_area:
 
     def __init__(self, *boxes):
         self.areas = []
+        self.expected_snapshot = None
         for (x1, z1, x2, z2) in boxes:
             x1, x2 = sorted((x1, x2)); z1, z2 = sorted((z1, z2))
             cx1, cx2, cz1, cz2 = x1 >> 4, x2 >> 4, z1 >> 4, z2 >> 4
@@ -378,9 +379,20 @@ class loaded_area:
         for area in self.added:
             self._force(r, 'remove', *area)
 
+    def expect_revision(self, bounds, revision):
+        if not isinstance(revision, str) or not re.fullmatch(r'[a-f0-9]{64}', revision):
+            raise ValueError('expected_revision must be the world_revision from a render of the write bounds')
+        self.expected_snapshot = bounds, revision
+
     def __enter__(self):
         with ExitStack() as operations:
             operations.enter_context(worldfiles.instance_lock(SERVER_DIR))
+            if self.expected_snapshot is not None:
+                bounds, expected = self.expected_snapshot
+                with closing(rcon()) as connection:
+                    flush_world(connection)
+                if WorldSnapshot(bounds, 'minecraft:overworld').capture_revision() != expected:
+                    raise ValueError('World revision conflict. Render the write bounds again before replacing blocks.')
             self._load_chunks()
             self.operations = operations.pop_all()
         return self
@@ -975,6 +987,16 @@ class WorldSnapshot(WorldReader):
             chunks = self._allocated_chunks(x1, z1, x2, z2)
         yield from super()._box_sections(x1, y1, z1, x2, y2, z2, retain_chunks=retain_chunks, chunks=chunks)
 
+    def _signature(self, cx, cz):
+        path = os.path.join(self.rdir, f'r.{cx >> 5}.{cz >> 5}.mca')
+        payload = nbt.chunk_payload(path, cx, cz)
+        return sha256(payload).digest() if payload is not None else None
+
+    def capture_revision(self):
+        """Verify and return a revision without expanding NBT into voxel arrays."""
+        self.signatures = {(cx, cz): self._signature(cx, cz) for cx, cz in self.keys}
+        return self.revision()
+
     def revision(self):
         message = 'World changed during capture. Refresh the snapshot and retry.'
         current = set(super()._allocated_chunks(*self.footprint))
@@ -982,12 +1004,11 @@ class WorldSnapshot(WorldReader):
             raise ValueError(message)
         revision = sha256(json.dumps([self.identity, self.dimension, self.bounds]).encode())
         for cx, cz in sorted(current):
-            path = os.path.join(self.rdir, f'r.{cx >> 5}.{cz >> 5}.mca')
             try:
-                payload = nbt.chunk_payload(path, cx, cz)
+                signature = self._signature(cx, cz)
             except (OSError, ValueError) as exc:
                 raise ValueError(message) from exc
-            if payload is None or sha256(payload).digest() != self.signatures[cx, cz]:
+            if signature is None or signature != self.signatures[cx, cz]:
                 raise ValueError(message)
             revision.update(f'{cx},{cz}:'.encode())
             revision.update(self.signatures[cx, cz])
@@ -1394,7 +1415,7 @@ def _array_inputs(ids, palette, skip_air, skip_indices=()):
     return ids, pal, skipped
 
 
-def place_array(x0, y0, z0, ids, palette, skip_air=True, fix=True, *, skip_indices=()):
+def place_array(x0, y0, z0, ids, palette, skip_air=True, fix=True, *, skip_indices=(), expected_revision=None):
     """Put a numpy block array ids[x, y, z] (indices into palette) on the LIVE server, lowest corner x0,y0,z0.
 
     For scripts / procedural generators (run from Claude Code or Codex):
@@ -1403,10 +1424,11 @@ def place_array(x0, y0, z0, ids, palette, skip_air=True, fix=True, *, skip_indic
     Runs of equal blocks along X become one /fill, chunks are loaded automatically, leaves are made
     persistent and fences/walls/panes get connected. Air is skipped when skip_air is set.
     skip_indices leaves selected palette entries untouched, even when writing air.
+    expected_revision optionally requires the world_revision of a render of the same tile bounds.
     """
     t0 = time.monotonic()
     ids, pal, skipped = _array_inputs(ids, palette, skip_air, skip_indices)
-    sx, _, sz = ids.shape
+    sx, sy, sz = ids.shape
     connections = []
     families = [fix and family(block) is not None for block in pal]
     planned = _array_commands(x0, y0, z0, ids, pal, skipped, families, connections)
@@ -1414,7 +1436,11 @@ def place_array(x0, y0, z0, ids, palette, skip_air=True, fix=True, *, skip_indic
     count = failed = fixed = 0
     errors = []
     if first is not None:
-        with loaded_area((x0, z0, x0 + sx - 1, z0 + sz - 1)):
+        x1, y1, z1 = x0 + sx - 1, y0 + sy - 1, z0 + sz - 1
+        area = loaded_area((x0, z0, x1, z1))
+        if expected_revision is not None:
+            area.expect_revision((x0, y0, z0, x1, y1, z1), expected_revision)
+        with area:
             with closing(_command_results(chain((first,), planned))) as results:
                 for command, response in results:
                     count += 1

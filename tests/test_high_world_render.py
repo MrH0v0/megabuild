@@ -204,6 +204,29 @@ def test_online_render_requires_acknowledged_save(tmp_path, monkeypatch):
     assert not (tmp_path / 'renders').exists()
 
 
+def test_numpy_write_rejects_stale_render_before_loading_tickets(tmp_path, monkeypatch):
+    monkeypatch.setattr(mc, 'SERVER_DIR', str(tmp_path))
+    monkeypatch.setattr(mc, 'is_running', lambda: False)
+    bounds = (0, 0, 0, 0, 0, 0)
+    _uniform_chunks(tmp_path, {(0, 0): 'minecraft:gold_block'})
+    stale = mc.render_view(*bounds, view='top')[2]['world_revision']
+    _uniform_chunks(tmp_path, {(0, 0): 'minecraft:stone'})
+
+    class Connection:
+        def command(self, command):
+            assert command == 'save-all flush'
+            return 'Saved the game'
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(mc, 'rcon', Connection)
+    monkeypatch.setattr(mc.loaded_area, '_load_chunks', lambda self: pytest.fail('stale write loaded tickets'))
+    with pytest.raises(ValueError, match='World revision conflict'):
+        mc.place_array(0, 0, 0, np.zeros((1, 1, 1), int), ['diamond_block'], expected_revision=stale)
+    assert mc.WorldReader().block(0, 0, 0) == 'minecraft:stone'
+
+
 @pytest.mark.parametrize(('view', 'expected'), [
     ('south', ('diamond_block', 'amethyst_block')),
     ('north', ('stone', 'gold_block')),

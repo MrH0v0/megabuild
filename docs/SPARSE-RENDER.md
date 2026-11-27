@@ -29,7 +29,7 @@ python -X utf8 lab/sparse_render_probe.py --fixture mcserver/maintainer-audit/re
 
 ## 世界读取版本
 
-用真实 26.3 服务端在两个区块先写黄金块，读取第一个区块后将两处都改成石头并存盘。旧版在一次渲染中出版了左金右石的混合图。当次写入也验证了无前置条件的覆盖行为。基准证据在 `mcserver/maintainer-audit/state-audit-phq5hzyh/report.json`。
+用真实 26.3 服务端在两个区块先写黄金块，读取第一个区块后将两处都改成石头并存盘。旧版在一次渲染中发布了左金右石的混合图。当次写入也验证了无前置条件的覆盖行为。基准证据在 `mcserver/maintainer-audit/state-audit-phq5hzyh/report.json`。
 
 渲染现在持有 MCB 世界操作锁，并要求在线服务端确认 `save-all flush`。读取期间记录原始 Anvil 区块数据的 SHA-256，出图前复核占用表和区块签名。若区块在扫描期间变化，报告可重试错误并丢弃画面。成功图像返回 `world_revision`，它绑定世界、维度、取景范围和水平覆盖区块。签名覆盖整个相交区块，旁侧方块或区块元数据的更新也可能触发重试。
 
@@ -38,3 +38,11 @@ python -X utf8 lab/sparse_render_probe.py --fixture mcserver/maintainer-audit/re
 ```powershell
 python -X utf8 lab/world_state_probe.py
 ```
+
+## 重复覆盖保护
+
+同步 `fill`、`place_blocks` 和 Python `mc.place_array` 接受可选的 `expected_revision`。先渲染与写入范围完全相同的 Overworld 取景，再把返回的 `world_revision` 作为前置条件。对 `place_blocks` 使用全部坐标的最小包围盒。前置条件位于 MCB 世界操作锁内，在申请票据和写入方块之前检查。无前置条件的调用沿用原有覆盖语义。
+
+真实独立世界上，持黄金块旧版本的请求无法覆盖石头，原石头和票据都保留。三种同步入口使用各自的当前版本时均写入成功。两个方块、票据已存在的同尺寸填充耗时从 0.018 秒增到 0.066 秒，陈旧提交在 0.045 秒内拒绝。证据在 `mcserver/maintainer-audit/state-audit-bgvb7pb5/report.json`。
+
+版本保护的串行保证适用于使用 MCB 实例锁的调用。游戏内编辑或直接 RCON 可以绕过该锁，持续任务的提交条件仍待接入。当前保护在操作开始前做冲突检测，后续的写入序列沿用 Minecraft 自身的执行语义。
