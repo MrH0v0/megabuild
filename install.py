@@ -7,7 +7,10 @@
 
 Claude Code needs nothing: it reads .mcp.json when opened in this folder.
 """
-import glob, json, os, shutil, subprocess, sys, time
+import glob, json, os, shutil, subprocess, sys, time, uuid
+from pathlib import Path
+
+from mcp_minecraft.worldfiles import atomic_write
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 SERVER = os.path.join(ROOT, 'mcp_minecraft', 'mcp_server.py')
@@ -27,7 +30,7 @@ def ensure_deps():
 
 def backup(path):
     if os.path.exists(path):
-        b = f'{path}.bak-{time.strftime("%Y%m%d-%H%M%S")}'
+        b = f'{path}.bak-{time.strftime("%Y%m%d-%H%M%S")}-{uuid.uuid4().hex[:8]}'
         shutil.copy2(path, b)
         return b
 
@@ -47,11 +50,11 @@ def find_codex():
 
 
 def codex_toml():
-    srv = SERVER.replace('\\', '/')
-    py = PY.replace('\\', '/')
+    srv = json.dumps(SERVER.replace('\\', '/'), ensure_ascii=False)
+    py = json.dumps(PY.replace('\\', '/'), ensure_ascii=False)
     return (f'[mcp_servers.{NAME}]\n'
-            f'command = "{py}"\n'
-            f'args = ["{srv}"]\n'
+            f'command = {py}\n'
+            f'args = [{srv}]\n'
             f'tool_timeout_sec = {TOOL_TIMEOUT}\n'
             f'env = {{ PYTHONIOENCODING = "utf-8" }}\n')
 
@@ -77,23 +80,24 @@ def install_codex():
         return
     b = backup(cfg)
     if codex:
-        subprocess.run([codex, 'mcp', 'remove', NAME], capture_output=True)
+        # Codex add replaces an existing entry itself. A separate remove can
+        # lose the working registration if add fails.
         r = subprocess.run([codex, 'mcp', 'add', NAME, '--env', 'PYTHONIOENCODING=utf-8', '--', PY, SERVER],
                            capture_output=True, text=True)
         if r.returncode != 0:
             print('[!!] codex mcp add failed:', r.stderr.strip() or r.stdout.strip())
-            return
+            return False
         # add a longer tool timeout under the section codex just wrote
         text = open(cfg, encoding='utf-8').read()
         hdr = f'[mcp_servers.{NAME}]'
         if hdr in text and 'tool_timeout_sec' not in text.split(hdr, 1)[1].split('\n[', 1)[0]:
             text = text.replace(hdr, f'{hdr}\ntool_timeout_sec = {TOOL_TIMEOUT}', 1)
-            open(cfg, 'w', encoding='utf-8').write(text)
+            atomic_write(Path(cfg), text.encode('utf-8'))
     else:
         os.makedirs(home, exist_ok=True)
         text = open(cfg, encoding='utf-8').read() if os.path.exists(cfg) else ''
         text = _strip_section(text, f'[mcp_servers.{NAME}]').rstrip() + '\n\n' + codex_toml()
-        open(cfg, 'w', encoding='utf-8').write(text)
+        atomic_write(Path(cfg), text.encode('utf-8'))
     print(f'[ok] Codex: registered "{NAME}" in {cfg}' + (f' (backup: {os.path.basename(b)})' if b else ''))
 
 
@@ -118,13 +122,16 @@ def install_claude_desktop():
     data = {}
     if os.path.exists(cfg):
         try:
-            data = json.load(open(cfg, encoding='utf-8'))
+            data = json.loads(Path(cfg).read_text(encoding='utf-8'))
         except json.JSONDecodeError:
             print(f'[!!] {cfg} is not valid JSON, not touching it')
-            return
+            return False
+    if not isinstance(data, dict) or not isinstance(data.get('mcpServers', {}), dict):
+        print(f'[!!] {cfg} must contain a JSON object with an optional mcpServers object')
+        return False
     b = backup(cfg)
     data.setdefault('mcpServers', {})[NAME] = claude_entry()
-    json.dump(data, open(cfg, 'w', encoding='utf-8'), indent=2, ensure_ascii=False)
+    atomic_write(Path(cfg), json.dumps(data, indent=2, ensure_ascii=False).encode('utf-8'))
     print(f'[ok] Claude Desktop: registered "{NAME}" in {cfg}' + (f' (backup: {os.path.basename(b)})' if b else '')
           + ' - restart the app')
 
@@ -139,12 +146,14 @@ def main():
         return
     ensure_deps()
     only = args & {'--codex', '--claude-desktop'}
+    failed = False
     if not only or '--codex' in only:
-        install_codex()
+        failed = install_codex() is False
     if not only or '--claude-desktop' in only:
-        install_claude_desktop()
+        failed = (install_claude_desktop() is False) or failed
     print('[ok] Claude Code: open Claude Code in this folder, .mcp.json is picked up automatically')
+    return 1 if failed else 0
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())
