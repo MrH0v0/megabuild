@@ -248,16 +248,20 @@ def t_get1(x, y, z):
 
 
 @tool('render', 'Render a picture of a box from the world files so you can SEE the build. '
-      'view: iso (isometric, default) | top (map). rotation 0-3 turns the iso camera by 90°. '
-      'style: textured (real block textures from the installed game, default) | flat (fast colours). Returns a PNG.',
-      dict(BOX, view={'type': 'string'}, rotation=INT, style={'type': 'string'}), BOXREQ)
-def t_render(x1, y1, z1, x2, y2, z2, view='iso', rotation=0, style='textured'):
-    vol = (abs(x2 - x1) + 1) * (abs(y2 - y1) + 1) * (abs(z2 - z1) + 1)
-    if vol > 40_000_000:
-        return text('box too large to render (max 40M blocks)')
-    png, path = mc.render(x1, y1, z1, x2, y2, z2, view, rotation, style=style)
+      'Use iso (default) for textured overview, top for a map, or north/east/south/west for axis-aligned elevations. '
+      'The cardinal direction names the side you look from. Set equal start/end along the viewing axis for a section. '
+      'Rotation applies to iso. Map and elevations use approximate palette colors. '
+      'Returns a PNG, its saved path, and coordinate and image metadata.',
+      dict(BOX, view={'type': 'string', 'enum': list(mc.RENDER_VIEWS)}, rotation=INT,
+           style={'type': 'string', 'enum': ['textured', 'flat']},
+           max_px={'type': 'integer', 'minimum': 1, 'maximum': 2048}), BOXREQ)
+def t_render(x1, y1, z1, x2, y2, z2, view='iso', rotation=0, style='textured', max_px=1400):
+    try:
+        png, path, info = mc.render_view(x1, y1, z1, x2, y2, z2, view, rotation, max_px, style)
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
     return [{'type': 'image', 'data': base64.b64encode(png).decode(), 'mimeType': 'image/png'},
-            {'type': 'text', 'text': f'saved: {path}'}]
+            {'type': 'text', 'text': f'saved: {path}'}, *text(info)]
 
 
 # ---------------------------------------------------------------- players & chat
