@@ -8,7 +8,7 @@ Everything is auto-detected; override with environment variables:
 """
 import glob, io, json, math, os, platform, re, secrets, shutil, socket, struct, subprocess, sys, tempfile, time, uuid, zipfile
 from collections import Counter
-from contextlib import closing
+from contextlib import closing, ExitStack
 from itertools import chain
 from pathlib import Path
 
@@ -358,6 +358,13 @@ class loaded_area:
             self._force(r, 'remove', *area)
 
     def __enter__(self):
+        with ExitStack() as operations:
+            operations.enter_context(worldfiles.instance_lock(SERVER_DIR))
+            self._load_chunks()
+            self.operations = operations.pop_all()
+        return self
+
+    def _load_chunks(self):
         self.added = []
         r = rcon()
         try:
@@ -404,9 +411,11 @@ class loaded_area:
             raise
         finally:
             r.close()
-        return self
-
     def __exit__(self, *exc):
+        with self.operations:
+            self._unload_chunks()
+
+    def _unload_chunks(self):
         if self.added:
             r = rcon()
             try:

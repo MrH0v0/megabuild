@@ -1,10 +1,18 @@
 """Local world copies and their file locks."""
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import os
 from pathlib import Path
 import shutil
 import stat
 from tempfile import NamedTemporaryFile
+from threading import Lock
+
+
+_instance_guard = Lock()
+
+
+class WorldBusyError(OSError):
+    """Another MCB operation is using the world."""
 
 
 def leaf_name(name, label):
@@ -51,9 +59,18 @@ def file_lock(handle, *, shared):
 def instance_lock(server_dir):
     directory = Path(server_dir)
     directory.mkdir(parents=True, exist_ok=True)
-    with (directory / '.mcb-world-operation.lock').open('a+b') as lock:
-        with file_lock(lock, shared=False):
+    message = 'Another Minecraft world operation is active. Retry after it finishes.'
+    if not _instance_guard.acquire(blocking=False):
+        raise WorldBusyError(message)
+    try:
+        with (directory / '.mcb-world-operation.lock').open('a+b') as lock, ExitStack() as stack:
+            try:
+                stack.enter_context(file_lock(lock, shared=False))
+            except OSError as exc:
+                raise WorldBusyError(message) from exc
             yield
+    finally:
+        _instance_guard.release()
 
 
 @contextmanager
