@@ -613,7 +613,8 @@ def camera_suite(bounds):
     span = max(b - a + 1 for a, b in zip(box[:3], box[3:]))
     cameras = {}
     for name, dx, dz in (('southeast', 1, 1), ('southwest', -1, 1), ('northeast', 1, -1), ('northwest', -1, -1)):
-        cameras[name] = {'eye': [x + span * dx, y + span * .40, z + span * dz], 'target': target, 'fov': 48}
+        cameras[name] = {'eye': [x + span * 1.20 * dx, y + span * .46, z + span * 1.20 * dz],
+                         'target': target, 'fov': 48}
     return cameras
 
 

@@ -1,0 +1,73 @@
+# Megabuild 下游建造手册
+
+Megabuild 面向 Minecraft Java 26.3 的千格级白石山城。用稀疏 section 生成地形、构件和建筑图层，再离线合成到 `.mca`。成图标准以 `wish/` 参考为准，重点看自然崖壁、贯通拱洞、真凹进的窗廊、承重接触和远近光影。
+
+## 启动独立 MCP
+
+在仓库根目录将以下命令配置为 stdio 服务，客户端工作目录也设为仓库根目录。
+
+```powershell
+.\.venv\Scripts\python.exe lab/lab.py mega-mcp
+```
+
+服务名为 `megabuild`。用 `mega_world_init` 声明包含两端的 `[x0,y0,z0,x1,y1,z1]` 场地盒。它会在 `mcserver/megabuild-audit/<world_id>/` 新建工作世界和 `layers.sqlite3`。本机需要已安装的 26.3 客户端 JAR、服务端 JAR 与 Java 25。服务器冷启只用于隔离工作世界的初始化和验服。
+
+## 五步建造流程
+
+### 1. 逐件制作并验收资产
+
+- 用 `mega_prefab_save` 保存小样。单件格式为 `{ "primitive": "...", "params": {...} }`，组合件用对象数组并可为每件指定 `at`、`turns`、`mirror`、`strategy`。为组合件传入建筑锚点 `anchor` 和入口等连接口 `ports`。
+- 用 `mega_prefab_inspect` 查看四向转台和几何体检。确认透视里的拱券有深度，门窗能看出开孔、窗台与后置窗棂，塔冠有收分且屋面有真实台阶。
+- 审图和体检都通过后以 `accept: true` 复调检查工具，写入 `verified` 与审图路径。用 `mega_prefab_list` 核对入库状态。
+
+### 2. 落位地形和主骨架
+
+- 用 `mega_layer_commit` 提交 `00_terrain`。地形参数含 `bounds`、`seed`、`relief`、`talus`、`terraces`、`channels`。台地参数为 `x,z,y,radius_x,radius_z,shoulder`，峡谷为 `path`、`half_width`、`depth`、`wall_slope`。
+- 先画主拱、次拱、登山轴线和崖壁排水路径。给塔座与桥墩规划承重区，给开孔和可行走台阶预留净空。用不规则岩肩、碎坡和坡面植被保持山体连续。
+- 在脚本里用 `TerrainField.sections(palette)` 把实际地形流入 `LayerStore.replace_layer`。用 `ground_at(x, z)` 取最终实岩顶面，台地和峡谷的后续改动要重算受影响的脚位。
+
+### 3. 贴地装配并离线提交
+
+- 小规模装配可向 `mega_layer_commit` 传层名和 `placements`。每项含已验收资产的 `name` 和 `at`，可附整数四分之一圈 `turns`、`mirror` 和 `palette_swap`。靠地的承重列由 `ground_skirt` 延伸进实岩，架上的屋顶等附件传 `grounded: false`。
+- 大型布局可在 Python 中调用 `Assembler.place/grid/arc/curve`，按 `10_foundations`、`20_landmarks`、`30_districts`、`40_details`、`50_foliage_water` 顺序分层。图层按名字排序。相同名称的新版本会重算受影响的区块及连接邻居。用该层之前的 `layer_version` 可回滚。
+- 小心区分 `UNSET` 与空气。前者透出下层，后者通过 `carve_air` 真实切掉窗洞、门洞和通道。普通资产覆盖用 `overwrite`，保留已存在材料用 `keep_solid`。每次记录 `world_revision`。
+- 区块格式固定为 DataVersion 5023、`yPos=-4`、Y=-64…2031。局部修改不重新编码同 Region 的其它区块。保持工作世界停服再提交。
+
+### 4. 清零几何问题
+
+- 用 `mega_audit` 查越界、悬空簇、台阶和拱洞。对未落盘的超界设计传 `intents`（包围盒数组）。在图层里登记拱洞全深净空和台阶路径，并用 `landings` 标明上下出口应接的实地。
+- 按报告 `closeup_camera` 查找缺陷。处理完整承重、开口与路线后重新验算，保持 `out_of_bounds=0` 和 `floating_components=0`。四面空白墙和条码式重复是视觉警告，逐面看图决定修整范围。
+
+### 5. 远近景终审并冷启交付
+
+- 用 `mega_render` 输出远景、南/东/北或四向立面、俯视及重点特写。透视参数使用 `eye`、`target`、`fov`，`max_distance` 可省略。工具同时返回 PNG 与路径、机位、用时等元数据。
+- 终审用 `quality: "final"`。默认 2× 超采样，可用 `use_chunky: true` 选择路径追踪。将 `CHUNKY_JAR` 指向已安装的 `chunky-core-*.jar`，依赖 JAR 放在同一目录。没有可用核心或场景渲染失败时，结果记录原因并使用软件 2× 超采样。核对 `engine`、`chunky.enabled` 和实际图片。
+- 看全图的体量、层次和远近雾，再看拱洞是否贯通、立面阴影能否显示柱廊进深、塔基和阶梯是否落地。用 `mega_world_finalize` 声明安全的 `spawn`、输出名和实服 `checks`。26.3 冷启回读成功后，完整存档位于该运行目录的 `exports/`。
+
+## 原语选型
+
+| 用途 | 原语 |
+| --- | --- |
+| 多层圆拱和尖拱 | `arch_vault` |
+| 内凹柳叶窗与拱窗 | `recessed_window` |
+| 直走或弧形多层券廊 | `arcade_colonnade` |
+| 收分主塔与圆穹顶 | `spire_tower`、`rotunda_dome` |
+| 双坡屋顶和四坡屋顶 | `pitched_roof` |
+| 有颊墙与承重的台阶 | `grounded_stairway` |
+| 树池与崖壁多级瀑布 | `foliage_cluster`、`waterfall` |
+
+## 复现实验
+
+```powershell
+python -m pytest -q tests
+.\.venv\Scripts\python.exe lab/mega_scale_probe.py
+.\.venv\Scripts\python.exe lab/mega_asset_probe.py
+.\.venv\Scripts\python.exe lab/mega_audit_probe.py
+.\.venv\Scripts\python.exe lab/mega_render_probe.py --scale-run <scale-run> --chunky-jar <optional-core-jar>
+.\.venv\Scripts\python.exe lab/mega_slice_probe.py assets
+.\.venv\Scripts\python.exe lab/mega_slice_probe.py stage --world-id <id> --accept-assets
+.\.venv\Scripts\python.exe lab/mega_slice_probe.py render --world-id <id>
+.\.venv\Scripts\python.exe lab/mega_slice_probe.py finish --world-id <id>
+```
+
+在 `stage --accept-assets` 前查看五张资产图，在 `finish` 前查看远景、立面、特写和终审图。规模探针、V7 校准、渲染探针和切片探针都将 JSON 与图写入各自的 `mcserver/megabuild-audit/` 运行目录。V7 体检读取实际 Region 和施工拒写日志，前者用于组件连通性，后者用于已被服务端拒收的越界体素。

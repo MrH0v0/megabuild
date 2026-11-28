@@ -303,13 +303,18 @@ def serve():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest='action', required=True)
-    for action in ('start', 'stop', 'mcp', 'status'):
+    for action in ('start', 'stop', 'mcp', 'mega-mcp', 'status'):
         actions.add_parser(action)
     actions.add_parser('export').add_argument('name')
     actions.add_parser('import-world').add_argument('source', type=Path)
     args = parser.parse_args()
     if args.action == 'mcp':
         serve()
+    elif args.action == 'mega-mcp':
+        sys.path.insert(0, str(ROOT))
+        from megabuild.mcp_server import main as mega_main
+
+        mega_main()
     elif args.action == 'status':
         print(json.dumps(status(), ensure_ascii=False))
     elif args.action == 'import-world':

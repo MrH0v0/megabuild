@@ -11,9 +11,16 @@ import sys
 import time
 from uuid import uuid4
 
-import lab
+ROOT = Path(__file__).resolve().parents[1]
+AUDIT = ROOT / 'mcserver' / 'megabuild-audit'
 
-AUDIT = lab.ROOT / 'mcserver' / 'megabuild-audit'
+
+def lab_config():
+    if __package__:
+        from . import lab
+    else:
+        import lab
+    return lab
 
 
 def new_run(prefix):
@@ -52,7 +59,7 @@ def _ports():
 class IsolatedServer:
     """A disposable server under a run directory, using the installed Mojang JAR."""
 
-    def __init__(self, run):
+    def __init__(self, run, *, existing=False):
         self.run = Path(run).resolve()
         if not self.run.is_relative_to(AUDIT.resolve()) or self.run == AUDIT.resolve():
             raise ValueError('Probe server requires an isolated megabuild audit run directory')
@@ -60,10 +67,30 @@ class IsolatedServer:
         self.world = self.server / 'world'
         self.console = self.server / 'console.log'
         self.temp = self.run / 'java-tmp'
-        self.game_port, self.rcon_port = _ports()
-        self._secret = secrets.token_hex(16)
+        if existing:
+            props = dict(line.split('=', 1) for line in (self.server / 'server.properties').read_text(
+                encoding='utf-8').splitlines() if '=' in line and not line.startswith('#'))
+            self.game_port, self.rcon_port = int(props['server-port']), int(props['rcon.port'])
+            self._secret = props['rcon.password']
+        else:
+            self.game_port, self.rcon_port = _ports()
+            self._secret = secrets.token_hex(16)
+
+    def set_spawn(self, point, *, yaw=180):
+        from megabuild.anvil import nbt, worldfiles
+
+        with worldfiles.offline_world(self.world):
+            path = self.world / 'level.dat'
+            name, root = nbt.load_file(path)
+            spawn = nbt.Compound(pos=nbt.IntArray(point), dimension=nbt.String('minecraft:overworld'),
+                                 yaw=nbt.Float(yaw), pitch=nbt.Float(0))
+            root['Data']['spawn'] = spawn
+            import gzip
+
+            worldfiles.atomic_write(path, gzip.compress(nbt.dumps(root, name)))
 
     def prepare(self):
+        lab = lab_config()
         accepted = lab.INSTALL / 'server' / 'eula.txt'
         if not accepted.is_file() or 'eula=true' not in accepted.read_text(encoding='utf-8').splitlines():
             raise RuntimeError('The local lab must already have an accepted Minecraft EULA')
@@ -100,6 +127,7 @@ class IsolatedServer:
 
     @contextmanager
     def running(self, wait=150):
+        lab = lab_config()
         command = [lab.java(), f'-Djava.io.tmpdir={self.temp}', f'-Djna.tmpdir={self.temp}',
                    '-Doshi.os.windows.hkeyperfdata=false',
                    '-Xms512M', lab.mc.server_heap('6G'), '-XX:ActiveProcessorCount=6',

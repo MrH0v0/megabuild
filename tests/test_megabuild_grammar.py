@@ -6,6 +6,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from megabuild.anvil import AIR, MAX_Y
+from megabuild.audit import audit
 from megabuild.grammar import (arch_vault, arcade_colonnade, foliage_cluster, grounded_stairway,
                                pitched_roof, recessed_window, rotunda_dome, spire_tower, waterfall)
 from megabuild.prefab import Assembler, Prefab
@@ -83,7 +84,7 @@ def test_roof_has_opposed_stairs_and_ridge(hipped):
     assert 'facing=west' in p.state(13, 0, 7)
     assert 'facing=east' in p.state(0, 1, 7)
     if not hipped:
-        assert 'slab' in p.state(6, 7, 7)
+        assert 'slab[type=bottom' in p.state(6, 7, 7)
 
 
 @pytest.mark.parametrize('reverse', [False, True])
@@ -111,3 +112,17 @@ def test_foliage_and_falls_have_root_and_drop_geometry():
     assert falls.state(2, 20, 0) == 'minecraft:water[level=0]'
     assert all(falls.state(4, y, 0) == 'minecraft:water[level=8]' for y in range(13, 20))
     assert falls.state(7, 5, 0) == 'minecraft:water[level=8]'
+
+
+def test_tall_tower_collars_and_curved_arcade_rails_connect_to_footings():
+    for patch in (spire_tower(49, 287, stages=4), spire_tower(31, 177), spire_tower(29, 176),
+                  arcade_colonnade(5, 14, 18, 8, stories=2, radius=56)):
+        report = audit(patch, patch.bounds(solid=True), facade_span=None)
+        assert report['passed'], report['errors']
+        assert report['stats']['components'] == 1
+
+
+def test_overlapping_canopies_keep_trunks_attached():
+    grove = foliage_cluster(35, 26, radius=8, height=12)
+    report = audit(grove, grove.bounds(solid=True), facade_span=None)
+    assert report['passed'], report['errors']
