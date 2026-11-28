@@ -167,6 +167,8 @@ def test_arch_includes_outer_portal_at_both_ends_and_full_height(tmp_path):
 def test_surface_coverage_counts_occlusion_and_locates_exposed_terrain():
     p = VoxelPatch()
     p.paint((0, 0, 0, 15, 0, 15), 'stone')
+    p.paint((8, 0, 8, 11, 0, 15), 'basalt[axis=y]')
+    p.paint((12, 0, 8, 15, 0, 15), 'smooth_basalt')
     p.paint((0, 1, 0, 3, 1, 3), 'smooth_sandstone')
     p.put(5, 1, 3, 'spruce_leaves')
     report = audit(p, (0, 0, 0, 15, 2, 15), facade_span=4)
