@@ -99,7 +99,7 @@ def arch_vault(span, rise, spring, depth, *, rings=3, ring_width=2, gothic=False
                for z in range(z0, z1 + 1)]
     clearance = [((x, 1, z), (x, _arch_height(x, radius, spring, rise, gothic), z))
                  for x in range(-math.floor(radius), math.floor(radius) + 1)
-                 for z in range(z0, z1 + 1)]
+                 for z in range(z0 - rings, z1 + rings + 1)]
     patch.features.append({'kind': 'arch', 'cells': passage, 'clearance_spans': clearance})
     return patch
 
@@ -332,10 +332,13 @@ def grounded_stairway(start, end, width, terrain=None, *, materials=WHITE, palet
     facing = {(1, 0): 'east', (-1, 0): 'west', (0, 1): 'south', (0, -1): 'north'}[fx, fz]
     patch = VoxelPatch(palette)
     levels = [y0 + round((y1 - y0) * step / length) for step in range(length + 1)]
-    cells = []
+    cells, treads = [], []
+    first_tread, last_tread = 1 - width // 2, width - width // 2 - 2
     for step, y in enumerate(levels):
         x, z = x0 + dx * step, z0 + dz * step
         cells.append((x, y, z))
+        treads.append(((x - dz * first_tread, y, z + dx * first_tread),
+                       (x - dz * last_tread, y, z + dx * last_tread)))
         previous = step - 1 if ascending else step + 1
         lower_neighbor = 0 <= previous <= length and levels[previous] < y
         for across in range(-(width // 2), width - width // 2):
@@ -348,7 +351,7 @@ def grounded_stairway(start, end, width, terrain=None, *, materials=WHITE, palet
             patch.put(bx, y, bz, state)
             if side:
                 patch.put(bx, y + 1, bz, materials.wall)
-    patch.features.append({'kind': 'stairs', 'cells': cells})
+    patch.features.append({'kind': 'stairs', 'cells': cells, 'treads': treads})
     if terrain is not None:
         footing = ground_skirt(patch, terrain)
         for part in footing:

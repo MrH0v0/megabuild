@@ -6,9 +6,11 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from megabuild.audit import audit
+from megabuild.anvil import AnvilWorld
 from megabuild.geometry import VoxelPatch
 from megabuild.grammar import arch_vault, grounded_stairway
 from megabuild.prefab import Assembler, Prefab
+from megabuild.world_store import LayerStore
 
 
 def by_kind(result, name):
@@ -70,8 +72,49 @@ def test_stair_reports_gap_blocked_headroom_and_missing_landing():
     p.features[0]['landings'] = [(16, 9, 0)]
     report = audit(p, (-2, 1, -3, 17, 16, 3), facade_span=None, support_y=8)
     stairs, = by_kind(report, 'broken_stairway')
-    assert stairs['voxel_count'] == 3
+    obstruction, = by_kind(report, 'blocked_stairway')
+    assert stairs['voxel_count'] == 2
     assert stairs['first_cells'][-1] == [16, 9, 0]
+    assert obstruction['first_cells'] == [[5, 2 + round(7 * 5 / 15) + 2, 0]]
+
+
+def test_stored_stair_checks_edge_at_fourth_block_and_keeps_rails(tmp_path):
+    a = Assembler()
+    stairs = grounded_stairway((0, 0, 0), (9, 4, 0), 8)
+    a.place(Prefab(stairs), (16, 29, 16), turns=1, mirror='z', strategy='carve_air')
+    feature, = a.patch.features
+    edge, _ = feature['treads'][5]
+    x, y, z = edge
+    obstruction = (x, y + 4, z)
+    a.patch.put(*obstruction, 'barrier')
+    store = LayerStore(AnvilWorld(tmp_path))
+    store.replace_layer('fixture', a.patch, a.patch.palette)
+    store.commit()
+
+    report = audit(tmp_path, (6, 28, 11, 26, 40, 30), support_y=34, facade_span=None,
+                   features=[feature])
+    blocked, = by_kind(report, 'blocked_stairway')
+    assert blocked['first_cells'] == [list(obstruction)]
+    assert blocked['block_counts'] == {'barrier': 1}
+    assert not by_kind(report, 'broken_stairway')
+
+
+def test_stair_checks_explicit_open_cut_above_minimum_headroom():
+    p = grounded_stairway((0, 4, 0), (0, 4, 8), 7)
+    p.features[0]['clearance_spans'] = [((4, 5, 5), (4, 19, 5))]
+    p.put(4, 17, 5, 'grass_block')
+    report = audit(p, (-5, 3, 0, 5, 21, 8), support_y=18, facade_span=None)
+    hit, = by_kind(report, 'blocked_stairway')
+    assert hit['bbox'] == [4, 17, 5, 4, 17, 5]
+    assert hit['block_counts'] == {'grass_block': 1}
+
+
+def test_legacy_centerline_alone_cannot_pass_stair_check():
+    p = grounded_stairway((0, 2, 0), (5, 3, 0), 7)
+    del p.features[0]['treads']
+    report = audit(p, (-1, 1, -4, 6, 9, 4), support_y=3, facade_span=None)
+    assert not report['passed']
+    assert len(by_kind(report, 'incomplete_stairway_clearance')) == 1
 
 
 def test_arch_checks_unsampled_aperture_voxel_after_asset_rotation():
@@ -85,6 +128,56 @@ def test_arch_checks_unsampled_aperture_voxel_after_asset_rotation():
     report = audit(p, (-10, 0, -40, 10, 70, 40), facade_span=None)
     arch, = by_kind(report, 'blocked_arch')
     assert arch['bbox'] == [0, 4, 0, 0, 4, 0]
+
+
+def test_stored_arch_clearance_and_occupied_bounds_include_section_edges(tmp_path):
+    p = VoxelPatch()
+    p.put(15, 31, 16, 'stone')
+    p.put(15, 32, 16, 'water')
+    p.put(15, 34, 16, 'cave_air')
+    p.put(16, 32, 16, 'stone')
+    world = AnvilWorld(tmp_path)
+    store = LayerStore(world)
+    store.replace_layer('fixture', p, p.palette)
+    store.commit()
+    report = audit(tmp_path, (0, 0, 0, 31, 47, 31), facade_span=None, support_y=32, features=[
+        {'kind': 'arch', 'cells': [], 'clearance_spans': [((15, 31, 16), (15, 34, 16))]}])
+    blocked, = by_kind(report, 'blocked_arch')
+    assert blocked['first_cells'] == [[15, 31, 16], [15, 32, 16]]
+    assert report['stats']['non_air_voxels'] == 3
+    assert report['stats']['occupied_chunks'] == 2
+    assert report['stats']['occupied_bounds'] == (15, 31, 16, 16, 32, 16)
+
+
+def test_arch_includes_outer_portal_at_both_ends_and_full_height(tmp_path):
+    p = arch_vault(21, 18, 12, 7, rings=3)
+    obstructions = [(0, 29, -6), (9, 15, 6)]
+    for point in obstructions:
+        p.put(*point, 'coarse_dirt')
+    store = LayerStore(AnvilWorld(tmp_path))
+    store.replace_layer('fixture', p, p.palette)
+    store.commit()
+
+    report = audit(tmp_path, p.bounds(), support_y=31, facade_span=None, features=p.features)
+    hit, = by_kind(report, 'blocked_arch')
+    assert hit['first_cells'] == [list(point) for point in obstructions]
+    assert hit['block_counts'] == {'coarse_dirt': 2}
+
+
+def test_surface_coverage_counts_occlusion_and_locates_exposed_terrain():
+    p = VoxelPatch()
+    p.paint((0, 0, 0, 15, 0, 15), 'stone')
+    p.paint((0, 1, 0, 3, 1, 3), 'smooth_sandstone')
+    p.put(5, 1, 3, 'spruce_leaves')
+    report = audit(p, (0, 0, 0, 15, 2, 15), facade_span=4)
+    top = report['coverage']['top']
+    assert top['visible_cells'] == 256
+    assert top['counts'] == {'building': 16, 'bare_terrain': 239, 'vegetation': 1, 'water': 0, 'other': 0}
+    assert top['building_share'] == 16 / 256
+    assert top['bare_terrain_share'] == 239 / 256
+    assert report['coverage']['south']['counts']['building'] == 4
+    exposed = by_kind(report, 'exposed_terrain')
+    assert any(item['view'] == 'top' and item['bbox'] == [8, 0, 8, 15, 0, 15] for item in exposed)
 
 
 def test_rear_blank_facade_and_striped_facade_are_located():

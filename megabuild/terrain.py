@@ -116,6 +116,7 @@ class TerrainField:
         if self.relief <= 0 or self.relief > y1 - y0 or not 0 <= self.talus <= 1:
             raise ValueError('Terrain relief or talus is outside the available range')
         self.undulation = min(13.0, 0.06 * self.relief)
+        self._column_data = lru_cache(maxsize=128)(self._column_data)
         self._ground_chunk = lru_cache(maxsize=128)(self._ground_chunk)
 
     def height(self, x, z):
@@ -191,6 +192,13 @@ class TerrainField:
     def ground_at(self, x, z):
         top = int(self._ground_chunk(x >> 4, z >> 4)[x & 15, z & 15])
         return top if top >= self.bounds[1] else None
+
+    def solid_section(self, origin):
+        """Return the terrain mask for a section-aligned XYZ origin."""
+        x0, y0, z0 = origin
+        x, z, height = self._column_data(x0 >> 4, z0 >> 4)
+        y = np.arange(y0, y0 + 16)[None, :, None]
+        return self._occupied(x, y, z, height) & (y >= self.bounds[1]) & (y <= self.bounds[4])
 
     def sections(self, palette=None):
         """Yield the same terrain used by ground_at, retaining only one chunk at a time."""
