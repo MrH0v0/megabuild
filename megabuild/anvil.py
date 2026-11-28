@@ -1,0 +1,374 @@
+"""Sparse Minecraft 26.3 chunks and atomic, payload-preserving Anvil updates."""
+from __future__ import annotations
+
+from collections.abc import Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass
+from functools import lru_cache
+from numbers import Integral
+import os
+from pathlib import Path
+import re
+import struct
+from tempfile import NamedTemporaryFile
+import time
+import zlib
+
+import numpy as np
+
+from mcp_minecraft import mc
+
+nbt = mc.nbt
+worldfiles = mc.worldfiles
+DATA_VERSION = 5023
+MIN_SECTION, MAX_SECTION = -4, 126
+MIN_Y, MAX_Y = MIN_SECTION * 16, MAX_SECTION * 16 + 15
+SECTION_COUNT = MAX_SECTION - MIN_SECTION + 1
+SECTION_SHAPE = (16, 16, 16)
+AIR = 'minecraft:air'
+UNSET = 65535
+_AIR_NAMES = {AIR, 'minecraft:cave_air', 'minecraft:void_air'}
+_STATE = re.compile(r'([a-z0-9_.-]+:)?([a-z0-9_./-]+)(?:\[([a-z0-9_]+=[a-z0-9_]+(?:,[a-z0-9_]+=[a-z0-9_]+)*)\])?')
+
+
+def section_y(value):
+    if not isinstance(value, Integral) or not MIN_SECTION <= value <= MAX_SECTION:
+        raise ValueError(f'Section Y {value} outside [{MIN_SECTION}, {MAX_SECTION}]')
+    return int(value)
+
+
+def block_y(value):
+    if not isinstance(value, Integral) or not MIN_Y <= value <= MAX_Y:
+        raise ValueError(f'Block Y {value} outside [{MIN_Y}, {MAX_Y}]')
+    return int(value)
+
+
+@lru_cache(maxsize=8192)
+def canonical_state(state):
+    if not isinstance(state, str) or not (match := _STATE.fullmatch(state)):
+        raise ValueError(f'Invalid block state {state!r}')
+    namespace, name, pairs = match.groups()
+    base = (namespace or 'minecraft:') + name
+    props = dict(pair.split('=') for pair in pairs.split(',')) if pairs else {}
+    if pairs and len(props) != pairs.count(',') + 1:
+        raise ValueError(f'Duplicate property in block state {state!r}')
+    if namespace in (None, 'minecraft:'):
+        _, props = mc.split_state(mc.normalize_block(mc.join_state(name, props)))
+        if base in _AIR_NAMES:
+            return AIR
+    return mc.join_state(base, dict(sorted(props.items())))
+
+
+class Palette:
+    """Intern block states. ID 0 is air and 65535 is reserved for patch holes."""
+
+    def __init__(self, states=()):
+        self.states = [AIR]
+        self._ids = {AIR: 0}
+        for state in states:
+            self.id(state)
+
+    def id(self, state):
+        return self.intern(canonical_state(state))
+
+    def intern(self, state):
+        """Intern an already canonical state."""
+        index = self._ids.get(state)
+        if index is None:
+            index = len(self.states)
+            if index >= UNSET:
+                raise ValueError('World palette exceeds 65535 block states')
+            self._ids[state] = index
+            self.states.append(state)
+        return index
+
+    def __getitem__(self, index):
+        return self.states[index]
+
+    def __len__(self):
+        return len(self.states)
+
+
+@dataclass(frozen=True, slots=True)
+class SparseSection:
+    """A chunk-aligned 16³ patch, indexed in [x, y, z] order."""
+
+    cx: int
+    sy: int
+    cz: int
+    ids: np.ndarray
+
+    def __post_init__(self):
+        section_y(self.sy)
+        if not all(isinstance(v, Integral) for v in (self.cx, self.cz)):
+            raise ValueError('Chunk coordinates must be integers')
+        if self.ids.shape != SECTION_SHAPE or self.ids.dtype != np.uint16:
+            raise ValueError('Expected a 16×16×16 uint16 section')
+
+
+def pack_indices(indices, bits):
+    per_long = 64 // bits
+    indices = np.asarray(indices, dtype=np.uint64).reshape(-1)
+    words = (indices.size + per_long - 1) // per_long
+    padded = np.zeros(words * per_long, dtype=np.uint64)
+    padded[:indices.size] = indices
+    shifts = np.arange(per_long, dtype=np.uint64) * bits
+    packed = np.bitwise_or.reduce(padded.reshape(words, per_long) << shifts, axis=1)
+    return nbt.LongArray(packed.view(np.int64).tolist())
+
+
+def unpack_indices(words, bits, size=4096):
+    per_long = 64 // bits
+    if len(words) != (size + per_long - 1) // per_long:
+        raise ValueError('Invalid section palette data length')
+    packed = np.asarray(words, dtype=np.int64).view(np.uint64)
+    shifts = np.arange(per_long, dtype=np.uint64) * bits
+    return ((packed[:, None] >> shifts) & np.uint64((1 << bits) - 1)).reshape(-1)[:size]
+
+
+@lru_cache(maxsize=8192)
+def _state_tag(state):
+    name, sep, pairs = state.partition('[')
+    if not sep:
+        return nbt.String(name)
+    return nbt.Compound(id=nbt.String(name), properties=nbt.Compound(
+        (key, nbt.String(value)) for key, value in (p.split('=') for p in pairs[:-1].split(','))))
+
+
+_AIR_STATES = nbt.Compound(palette=nbt.List(nbt.TAG_STRING, [_state_tag(AIR)]))
+
+
+class ChunkBuffer:
+    """Retain occupied sections only. Preserve unrelated metadata on an existing chunk."""
+
+    def __init__(self, cx, cz, palette=None, *, biome='minecraft:the_void'):
+        self.cx, self.cz = cx, cz
+        self.palette = palette if palette is not None else Palette()
+        self.sections = {}
+        self.biome = nbt.Compound(palette=nbt.List(nbt.TAG_STRING, [nbt.String(biome)]))
+        self.original = None
+
+    def get(self, x, y, z):
+        if y < MIN_Y or y > MAX_Y or x >> 4 != self.cx or z >> 4 != self.cz:
+            return 0
+        section = self.sections.get(y >> 4)
+        return int(section[x & 15, y & 15, z & 15]) if section is not None else 0
+
+    def set_block(self, x, y, z, state):
+        sy = block_y(y) >> 4
+        if (x >> 4, z >> 4) != (self.cx, self.cz):
+            raise ValueError(f'Block ({x}, {z}) is outside chunk ({self.cx}, {self.cz})')
+        index = self.palette.id(state)
+        section = self.sections.get(sy)
+        if section is None:
+            if not index:
+                return
+            section = self.sections[sy] = np.zeros(SECTION_SHAPE, dtype=np.uint16)
+        section[x & 15, y & 15, z & 15] = index
+        if not index and not section.any():
+            del self.sections[sy]
+
+    def apply(self, patch):
+        if (patch.cx, patch.cz) != (self.cx, self.cz):
+            raise ValueError('Patch belongs to another chunk')
+        active = patch.ids != UNSET
+        if not active.any():
+            return
+        if int(patch.ids[active].max()) >= len(self.palette):
+            raise ValueError('Section contains an unknown block state ID')
+        section = self.sections.get(patch.sy)
+        if section is None or active.all():
+            section = patch.ids.copy()
+            section[~active] = 0
+        else:
+            np.copyto(section, patch.ids, where=active)
+        if section.any():
+            self.sections[patch.sy] = section
+        else:
+            self.sections.pop(patch.sy, None)
+
+    @classmethod
+    def from_nbt(cls, chunk, palette=None, *, normalize=False):
+        if (chunk.get('DataVersion'), chunk.get('yPos')) != (DATA_VERSION, MIN_SECTION):
+            raise ValueError('Existing chunk requires the Minecraft 26.3 Anvil format')
+        out = cls(int(chunk['xPos']), int(chunk['zPos']), palette)
+        out.original = chunk
+        seen = set()
+        for section in chunk.get('sections', ()):
+            sy = section_y(section['Y'])
+            if sy in seen:
+                raise ValueError(f'Duplicate section Y {sy}')
+            seen.add(sy)
+            states = section.get('block_states')
+            if not states:
+                continue
+            names = [mc._entry_name(entry) for entry in states['palette']]
+            remap = [0 if name in _AIR_NAMES else out.palette.id(name) if normalize else out.palette.intern(name)
+                     for name in names]
+            if not any(remap):
+                continue
+            if 'data' not in states and len(remap) == 1:
+                ids = np.full(SECTION_SHAPE, remap[0], dtype=np.uint16)
+            else:
+                indices = unpack_indices(states['data'], max(4, (len(remap) - 1).bit_length()))
+                ids = np.ascontiguousarray(np.asarray(remap, dtype=np.uint16)[indices].reshape(SECTION_SHAPE)
+                                           .transpose(2, 0, 1))
+            if ids.any():
+                out.sections[sy] = ids
+        return out
+
+    def _block_states(self, sy):
+        ids = self.sections.get(sy)
+        if ids is None:
+            return _AIR_STATES
+        flat = np.ascontiguousarray(ids.transpose(1, 2, 0)).reshape(-1)
+        unique, inverse = np.unique(flat, return_inverse=True)
+        tags = [_state_tag(self.palette[index]) for index in unique]
+        if any(isinstance(tag, nbt.Compound) for tag in tags):
+            # NbtOps wraps the strings to store both entries in a compound list.
+            palette = nbt.List(nbt.TAG_COMPOUND,
+                               [nbt.Compound({'': tag}) if isinstance(tag, str) else tag for tag in tags])
+        else:
+            palette = nbt.List(nbt.TAG_STRING, tags)
+        states = nbt.Compound(palette=palette)
+        if len(unique) > 1:
+            states['data'] = pack_indices(inverse, max(4, (len(unique) - 1).bit_length()))
+        return states
+
+    def to_nbt(self):
+        original = self.original or {}
+        old_sections = {int(s['Y']): s for s in original.get('sections', ())}
+        sections = nbt.List(nbt.TAG_COMPOUND)
+        for sy in range(MIN_SECTION, MAX_SECTION + 1):
+            old = old_sections.get(sy, {})
+            sections.append(nbt.Compound(Y=nbt.Byte(section_y(sy)), block_states=self._block_states(sy),
+                                         biomes=old.get('biomes', self.biome)))
+        chunk = nbt.Compound(original)
+        chunk.pop('Heightmaps', None)
+        chunk.update(DataVersion=nbt.Int(DATA_VERSION), xPos=nbt.Int(self.cx), zPos=nbt.Int(self.cz),
+                     yPos=nbt.Int(MIN_SECTION), Status=nbt.String('minecraft:full'), isLightOn=nbt.Byte(0),
+                     LastUpdate=original.get('LastUpdate', nbt.Long(0)),
+                     InhabitedTime=original.get('InhabitedTime', nbt.Long(0)), sections=sections)
+        for key in ('block_entities', 'block_ticks', 'fluid_ticks'):
+            chunk.setdefault(key, nbt.List(nbt.TAG_COMPOUND))
+        chunk.setdefault('PostProcessing', nbt.List(nbt.TAG_LIST, [nbt.List(nbt.TAG_SHORT)] * SECTION_COUNT))
+        chunk.setdefault('structures', nbt.Compound(References=nbt.Compound(), starts=nbt.Compound()))
+        return chunk
+
+    def payload(self, level=2):
+        return b'\x02' + zlib.compress(nbt.dumps(self.to_nbt()), level)
+
+
+def _rewrite_region(path, rx, rz, changes, timestamp):
+    """Rewrite one region without decoding any unchanged chunk. None deletes a slot."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    old_times = bytes(4096)
+    old_slots = set()
+    if path.exists():
+        old_slots = {(rx * 32 + x, rz * 32 + z) for x, z in nbt.region_slots(path)}
+        with path.open('rb') as source:
+            source.seek(4096)
+            old_times = source.read(4096)
+        if len(old_times) != 4096:
+            raise ValueError(f'Truncated region timestamps in {path}')
+    header = bytearray(8192)
+    temporary = None
+    try:
+        with NamedTemporaryFile(dir=path.parent, prefix=f'.{path.name}-', suffix='.partial', delete=False) as target:
+            temporary = Path(target.name)
+            target.write(header)
+            sector = 2
+            for cx, cz in sorted(old_slots | changes.keys(), key=lambda key: (key[1], key[0])):
+                changed = (cx, cz) in changes
+                payload = changes[cx, cz] if changed else nbt.chunk_payload(path, cx, cz)
+                if payload is None:
+                    continue
+                if not payload:
+                    raise ValueError(f'Empty chunk payload for ({cx}, {cz})')
+                size = len(payload) + 4
+                count = (size + 4095) // 4096
+                if count > 255:
+                    raise ValueError(f'Chunk ({cx}, {cz}) requires {count} sectors, maximum is 255')
+                if sector >= 1 << 24:
+                    raise ValueError(f'Region {path} exceeds Anvil sector address range')
+                slot = ((cx & 31) + (cz & 31) * 32) * 4
+                header[slot:slot + 4] = struct.pack('>I', sector << 8 | count)
+                header[4096 + slot:4100 + slot] = (struct.pack('>I', timestamp) if changed
+                                                   else old_times[slot:slot + 4])
+                target.write(struct.pack('>I', len(payload)))
+                target.write(payload)
+                target.write(bytes(count * 4096 - size))
+                sector += count
+            target.seek(0)
+            target.write(header)
+            target.flush()
+            os.fsync(target.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+class AnvilWorld:
+    def __init__(self, world, *, instance_dir=None, compression=2):
+        self.world = Path(world).absolute()
+        self.instance_dir = Path(instance_dir) if instance_dir is not None else self.world.parent
+        _, region = mc.dimension_region(self.world, 'minecraft:overworld')
+        self.region_dir = Path(region)
+        if self.region_dir == self.world / 'region':
+            raise ValueError('Offline writes require the Minecraft 26.3 dimension region layout')
+        if not isinstance(compression, int) or not 0 <= compression <= 9:
+            raise ValueError('Compression level must be an integer from 0 to 9')
+        self.compression = compression
+
+    def region_path(self, rx, rz):
+        return self.region_dir / f'r.{rx}.{rz}.mca'
+
+    def payload(self, cx, cz):
+        path = self.region_path(cx >> 5, cz >> 5)
+        try:
+            return nbt.chunk_payload(path, cx, cz)
+        except FileNotFoundError:
+            return None
+
+    @contextmanager
+    def edit(self):
+        """Hold both platform locks continuously across a sequence of region updates."""
+        with worldfiles.instance_lock(self.instance_dir):
+            if not self.world.is_dir():
+                raise ValueError(f'World directory does not exist: {self.world}')
+            for path in (self.world, *self.world.parents, self.region_dir,
+                         self.region_dir.parent, self.region_dir.parent.parent,
+                         self.region_dir.parent.parent.parent):
+                if worldfiles.is_link(path):
+                    raise ValueError(f'Linked world path is unavailable: {path}')
+            lock = self.world / 'session.lock'
+            if not os.path.lexists(lock):
+                try:
+                    with lock.open('xb') as handle:
+                        handle.write('☃'.encode())
+                except FileExistsError:
+                    pass
+            with worldfiles.offline_world(self.world):
+                editor = _WorldEdit(self)
+                try:
+                    yield editor
+                finally:
+                    editor._active = False
+
+
+class _WorldEdit:
+    def __init__(self, world):
+        self._world = world
+        self._active = True
+
+    def write_region(self, rx, rz, changes: Mapping, *, timestamp=None):
+        if not self._active:
+            raise RuntimeError('Anvil world edit requires active instance and session locks')
+        if any((cx >> 5, cz >> 5) != (rx, rz) for cx, cz in changes):
+            raise ValueError('Chunk coordinates outside target region')
+        path = self._world.region_path(rx, rz)
+        if worldfiles.is_link(path):
+            raise ValueError(f'Linked region path is unavailable: {path}')
+        if changes:
+            _rewrite_region(path, rx, rz, changes, int(time.time()) if timestamp is None else timestamp)

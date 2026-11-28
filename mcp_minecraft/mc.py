@@ -5,6 +5,8 @@ Everything is auto-detected; override with environment variables:
   MC_VERSION     game version to run, e.g. 26.3 (default: newest installed release)
   JAVA           path to java / java.exe        (default: launcher's bundled runtime)
   MC_SERVER_DIR  where the server lives         (default: <repo>/mcserver)
+  MC_MEMORY      maximum server heap           (default: 4G)
+  MC_DISABLE_WATCHDOG=1 sets max-tick-time=-1
 """
 import glob, io, json, math, os, platform, re, secrets, shutil, socket, struct, subprocess, sys, tempfile, time, uuid, zipfile
 from collections import Counter
@@ -262,6 +264,8 @@ def ensure_server_dir():
     for k, v in defaults.items():
         p.setdefault(k, v)
     p['enable-rcon'] = 'true'
+    if os.environ.get('MC_DISABLE_WATCHDOG') == '1':
+        p['max-tick-time'] = '-1'
     if not p.get('rcon.password'):
         p['rcon.password'] = secrets.token_hex(12)
     write_props(p)
@@ -563,11 +567,19 @@ def start(world=None, wait=180):
         return _start(world, wait)
 
 
+def server_heap(default='4G'):
+    value = os.environ.get('MC_MEMORY', default)
+    if not re.fullmatch(r'[1-9]\d*[kKmMgG]?', value):
+        raise SetupError('MC_MEMORY must be a positive Java heap size, such as 8G')
+    return '-Xmx' + value
+
+
 def _start(world, wait):
     if is_running():
         return 'already running'
     java = find_java()
     cp = classpath()
+    heap = server_heap()
     ensure_server_dir()
     if world:
         _import_world(world)
@@ -578,17 +590,19 @@ def _start(world, wait):
         kw['creationflags'] = 0x08000000 | 0x00000200  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
     else:
         kw['start_new_session'] = True
-    proc = subprocess.Popen([java, '-Xms1G', '-Xmx4G', '-cp', cp, 'net.minecraft.server.Main', '--nogui'],
-                            cwd=SERVER_DIR, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL, **kw)
+    error_log = Path(SERVER_DIR, 'stderr.log')
+    with error_log.open('ab') as stderr:
+        proc = subprocess.Popen([java, '-Xms1G', heap, '-cp', cp, 'net.minecraft.server.Main', '--nogui'],
+                                cwd=SERVER_DIR, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=stderr, **kw)
     t0 = time.time()
     while time.time() - t0 < wait:
         if proc.poll() is not None:
-            raise RuntimeError('server exited:\n' + '\n'.join(log_tail(30)))
+            raise RuntimeError(f'Server exited. See {error_log}\n' + '\n'.join(log_tail(30)))
         if is_running():
             return f'started in {time.time() - t0:.0f}s (pid {proc.pid})'
         time.sleep(1)
-    raise TimeoutError('server did not come up:\n' + '\n'.join(log_tail(30)))
+    raise TimeoutError(f'Server did not come up. See {error_log}\n' + '\n'.join(log_tail(30)))
 
 
 def stop(wait=60):
