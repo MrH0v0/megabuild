@@ -92,6 +92,10 @@ def _move_features(features, convert):
     for item in features:
         moved = dict(item)
         moved['cells'] = [convert(p) for p in item['cells']]
+        if 'clearance_spans' in item:
+            moved['clearance_spans'] = [(convert(a), convert(b)) for a, b in item['clearance_spans']]
+        if 'landings' in item:
+            moved['landings'] = [convert(p) for p in item['landings']]
         yield moved
 
 

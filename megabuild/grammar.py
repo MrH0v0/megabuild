@@ -97,7 +97,10 @@ def arch_vault(span, rise, spring, depth, *, rings=3, ring_width=2, gothic=False
                for y in range(1, _arch_height(x, radius, spring, rise, gothic) + 1,
                               max(1, (spring + rise) // 24))
                for z in range(z0, z1 + 1)]
-    patch.features.append({'kind': 'arch', 'cells': passage})
+    clearance = [((x, 1, z), (x, _arch_height(x, radius, spring, rise, gothic), z))
+                 for x in range(-math.floor(radius), math.floor(radius) + 1)
+                 for z in range(z0, z1 + 1)]
+    patch.features.append({'kind': 'arch', 'cells': passage, 'clearance_spans': clearance})
     return patch
 
 
