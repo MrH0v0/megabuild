@@ -1,0 +1,395 @@
+"""Standalone stdio tool surface for the isolated offline megabuild workflow."""
+from __future__ import annotations
+
+import base64
+from collections import defaultdict
+from contextlib import contextmanager
+import io
+import json
+from pathlib import Path
+import re
+import time
+
+from . import grammar
+from .anvil import DATA_VERSION, MAX_Y, MIN_Y, AnvilWorld, Palette, canonical_state, nbt, worldfiles
+from .audit import audit
+from .chunky import final_render, render_chunky
+from .geometry import VoxelPatch, box_bounds
+from .prefab import Assembler, Prefab
+from .renderer import Light, Renderer, asset_turntable, camera_suite
+from .terrain import Channel, TerrainField, Terrace
+from .world_store import LayerStore
+from lab.mega_runtime import AUDIT, IsolatedServer, lab_config, new_run, peak_mib
+
+PRIMITIVES = {name: getattr(grammar, name) for name in (
+    'arch_vault', 'recessed_window', 'arcade_colonnade', 'spire_tower', 'rotunda_dome',
+    'pitched_roof', 'grounded_stairway', 'foliage_cluster', 'waterfall')}
+_NAME = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}')
+
+
+def _name(name):
+    if not isinstance(name, str) or not _NAME.fullmatch(name):
+        raise ValueError('Use 1 to 64 letters, digits, underscores or hyphens')
+    return name
+
+
+def _bounds(bounds):
+    bounds = box_bounds(bounds)
+    if bounds[1] < MIN_Y or bounds[4] > MAX_Y:
+        raise ValueError('Site bounds must fit Minecraft 26.3 height -64..2031')
+    return bounds
+
+
+def _inside(inner, outer):
+    return all(outer[i] <= inner[i] <= inner[i + 3] <= outer[i + 3] for i in range(3))
+
+
+def _json(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    worldfiles.atomic_write(path, (json.dumps(data, ensure_ascii=False, indent=2) + '\n').encode('utf-8'))
+
+
+def _read(path):
+    return json.loads(path.read_text(encoding='utf-8'))
+
+
+def _folder(world_id):
+    root = AUDIT.resolve()
+    path = (root / _name(world_id)).resolve()
+    if path.parent != root or not (path / 'site.json').is_file():
+        raise ValueError(f'Unknown megabuild world {world_id!r}')
+    return path
+
+
+def _world(folder):
+    return folder / 'server' / 'world'
+
+
+def _store(folder):
+    return LayerStore(AnvilWorld(_world(folder)), folder / 'layers.sqlite3')
+
+
+def _terrain(spec):
+    if not isinstance(spec, dict):
+        raise ValueError('Terrain requires a parameter object')
+    options = dict(spec)
+    options['bounds'] = _bounds(options['bounds'])
+    options['terraces'] = [Terrace(**item) for item in options.get('terraces', ())]
+    options['channels'] = [Channel(**item) for item in options.get('channels', ())]
+    return TerrainField(**options)
+
+
+def _part(spec):
+    if not isinstance(spec, dict):
+        raise ValueError('Primitive specification must be an object')
+    kind = spec.get('primitive')
+    options = dict(spec.get('params', {}))
+    if kind not in PRIMITIVES or set(options) & {'terrain', 'palette'}:
+        raise ValueError(f'Unsupported primitive or internal parameter {kind!r}')
+    if isinstance(options.get('materials'), dict):
+        options['materials'] = grammar.Masonry(**options['materials'])
+    try:
+        return PRIMITIVES[kind](**options)
+    except TypeError as exc:
+        raise ValueError(f'Invalid parameters for {kind}: {exc}') from exc
+
+
+class MegaBuild:
+    def __init__(self):
+        self.cached = None
+
+    def init(self, name, bounds):
+        bounds = _bounds(bounds)
+        run = new_run(_name(name)[:28])
+        server = IsolatedServer(run)
+        server.prepare()
+        with server.running():
+            pass
+        meta = nbt.load_file(server.world / 'level.dat')[1]['Data']
+        if meta.get('DataVersion') != DATA_VERSION or 'file/lab-height' not in meta['DataPacks']['Enabled']:
+            raise ValueError('Native 26.3 high-world creation failed')
+        _json(run / 'site.json', {'bounds': bounds, 'features': {}, 'terrain': None, 'revisions': {}})
+        revision = _store(run).commit()['world_revision']
+        return {'world_id': run.name, 'bounds': bounds, 'world': str(server.world), 'run': str(run),
+                'data_version': DATA_VERSION, 'world_revision': revision}
+
+    def save_prefab(self, world_id, name, recipe, anchor=None, ports=None):
+        folder = _folder(world_id)
+        if isinstance(recipe, dict):
+            patch = _part(recipe)
+        elif isinstance(recipe, list) and recipe:
+            combined = Assembler()
+            for piece in recipe:
+                part = Prefab(_part(piece), tuple(piece.get('anchor', (0, 0, 0))))
+                old_supports = len(combined.patch.features)
+                combined.place(part, piece.get('at', (0, 0, 0)), turns=piece.get('turns', 0),
+                               mirror=piece.get('mirror'), strategy=piece.get('strategy', 'carve_air'), grounded=False)
+                # Individual features remain auditable after assembly; inferred feet belong to the result.
+                for item in combined.patch.features[old_supports:]:
+                    item.setdefault('name', piece.get('name', piece['primitive']))
+            patch = combined.patch
+        else:
+            raise ValueError('Prefab recipe must contain one or more architectural primitives')
+        prefab = Prefab(patch, tuple(anchor or (0, 0, 0)), ports or {})
+        files = prefab.save(folder / 'prefabs', _name(name))
+        return {'name': name, 'bounds': patch.bounds(solid=True), 'verified': False, 'files': list(map(str, files))}
+
+    def inspect_prefab(self, world_id, name, *, accept=False, size=360):
+        folder = _folder(world_id)
+        directory = folder / 'prefabs'
+        prefab = Prefab.load(directory, _name(name))
+        bounds = prefab.patch.bounds(solid=True)
+        if bounds is None:
+            raise ValueError('Cannot inspect an empty prefab')
+        report = audit(prefab.patch, bounds, facade_span=None, support_y=bounds[1])
+        if accept:
+            path = folder / 'prefab-renders' / f'{name}.png'
+            if not path.is_file() or not report['passed']:
+                raise ValueError('Accept only after inspecting a saved turntable with a passing geometry audit')
+            _, manifest = Prefab.paths(directory, name)
+            record = _read(manifest)
+            record.update(verified=True, renders=[str(path)])
+            _json(manifest, record)
+        else:
+            if not isinstance(size, int) or not 160 <= size <= 900:
+                raise ValueError('Turntable tile size must be 160–900 pixels')
+            path = folder / 'prefab-renders' / f'{name}.png'
+            path.parent.mkdir(exist_ok=True)
+            picture = asset_turntable(Renderer(prefab.patch, bounds, client_jar=lab_config().CLIENT_JAR), size=size)
+            picture.save(path)
+        return {'name': name, 'verified': accept or prefab.verified, 'audit': report, 'image': str(path)}, path
+
+    def list_prefabs(self, world_id):
+        directory = _folder(world_id) / 'prefabs'
+        return [{k: record[k] for k in ('name', 'bounds', 'anchor', 'ports', 'verified', 'renders')}
+                for manifest in sorted(directory.glob('*.json')) for record in (_read(manifest),)
+                if (directory / f"{record['name']}.mbprefab.npz").is_file()]
+
+    def layer_commit(self, world_id, *, layer=None, terrain=None, placements=None, features=None, rollback=None):
+        folder = _folder(world_id)
+        site_path = folder / 'site.json'
+        site = _read(site_path)
+        bounds = tuple(site['bounds'])
+        store = _store(folder)
+        version = None
+        primary = [value is not None for value in (terrain, placements, rollback)]
+        if sum(primary) > 1 or (any(primary) and layer is None):
+            raise ValueError('Terrain, placements and rollback each require a layer and are mutually exclusive')
+        if layer is not None:
+            _name(layer)
+        if terrain is not None:
+            land = _terrain(terrain)
+            if not _inside(land.bounds, bounds):
+                raise ValueError('Terrain bounds are outside the declared site')
+            palette = Palette()
+            version = store.replace_layer(layer, land.sections(palette), palette)
+            site['terrain'] = terrain
+        elif placements is not None:
+            land = _terrain(site['terrain']) if site['terrain'] is not None else None
+            assembler = Assembler(land)
+            for spec in placements:
+                asset = Prefab.load(folder / 'prefabs', _name(spec['name']))
+                if not asset.verified:
+                    raise ValueError(f"Review and accept prefab {spec['name']} before site placement")
+                options = {key: spec[key] for key in ('turns', 'mirror', 'palette_swap', 'strategy', 'grounded')
+                           if key in spec}
+                assembler.place(asset, spec['at'], **options)
+            for patch in (assembler.patch, assembler.foundations):
+                if (occupied := patch.bounds()) is not None and not _inside(occupied, bounds):
+                    raise ValueError('Assembly would edit outside the declared site')
+            combined = assembler.foundations
+            for part in assembler.patch:
+                combined.write((part.cx * 16, part.sy * 16, part.cz * 16), part.ids, 'carve_air')
+            version = store.replace_layer(layer, combined, assembler.patch.palette)
+            site['features'][layer] = assembler.patch.features
+        elif rollback is not None:
+            store.rollback_layer(layer, rollback)
+            if record := site['revisions'].get(layer, {}).get(str(rollback)):
+                site['features'][layer] = record['features']
+                if record['terrain'] is not None:
+                    site['terrain'] = record['terrain']
+        if features is not None:
+            if layer is None or not isinstance(features, list):
+                raise ValueError('Registered features require a named layer and a list')
+            site['features'][layer] = features
+        if version is not None:
+            site['revisions'].setdefault(layer, {})[str(version)] = {
+                'features': site['features'].get(layer, []), 'terrain': terrain}
+        self.cached = None
+        started = time.perf_counter()
+        result = store.commit()
+        _json(site_path, site)
+        return {**result, 'layer_version': version, 'commit_seconds': round(time.perf_counter() - started, 3)}
+
+    def audit(self, world_id, *, intents=(), facade_span=28, support_y=None):
+        folder = _folder(world_id)
+        site = _read(folder / 'site.json')
+        terrain = _terrain(site['terrain']) if site['terrain'] is not None else None
+        started = time.perf_counter()
+        with worldfiles.offline_world(_world(folder)):
+            result = audit(_world(folder), site['bounds'], site=site['bounds'], terrain=terrain, support_y=support_y,
+                           intents=intents, facade_span=facade_span,
+                           features=[entry for group in site['features'].values() for entry in group])
+        path = folder / 'audit.json'
+        result.update(seconds=round(time.perf_counter() - started, 3), report=str(path), peak_mib=round(peak_mib(), 2))
+        _json(path, result)
+        return result
+
+    def render(self, world_id, *, name, view='perspective', bounds=None, camera=None, width=1600, height=900,
+               quality='draft', use_chunky=False, spp=24, sun=None):
+        lab = lab_config()
+        folder = _folder(world_id)
+        name = _name(name)
+        if quality not in ('draft', 'final'):
+            raise ValueError('Quality must be draft or final')
+        if not isinstance(width, int) or not isinstance(height, int) or not 1 <= width <= 4096 or not 1 <= height <= 4096:
+            raise ValueError('Requested render dimensions must be between 1 and 4096')
+        if not isinstance(spp, int) or not 1 <= spp <= 128:
+            raise ValueError('Chunky sample count must be an integer from 1 to 128')
+        declared = tuple(_read(folder / 'site.json')['bounds'])
+        box = _bounds(bounds) if bounds is not None else declared
+        if not _inside(box, declared):
+            raise ValueError('Render bounds must be within the declared site')
+        light = Light(**(sun or {}))
+        start = time.perf_counter()
+        key = (world_id, box, light)
+        world = _world(folder)
+        with worldfiles.instance_lock(world.parent):
+            with worldfiles.offline_world(world):
+                if self.cached is None or self.cached[0] != key:
+                    self.cached = None
+                    self.cached = key, Renderer(world, box, client_jar=lab.CLIENT_JAR, light=light)
+                renderer = self.cached[1]
+            index_time = time.perf_counter()
+            camera = camera or camera_suite(box)['southeast']
+            ssaa = 2 if quality == 'final' else 1
+            info = {'engine': 'megabuild', 'ssaa': ssaa, 'chunky': None}
+            if view == 'perspective' and quality == 'final':
+                chunky = None
+                if use_chunky:
+                    out = folder / 'chunky' / f'{name}-{time.time_ns()}'
+                    chunky = render_chunky(world, box, camera, out, java=lab.java(), client_jar=lab.CLIENT_JAR,
+                                           width=width, height=height, spp=spp, light=light, timeout=360)
+                picture, info = final_render(renderer, camera, width=width, height=height, chunky=chunky)
+            elif view == 'perspective':
+                picture = renderer.perspective(camera, width=width, height=height)
+            else:
+                picture = renderer.elevation(view, width=width, height=height, ssaa=ssaa)
+        path = folder / 'renders' / f'{name}.png'
+        path.parent.mkdir(exist_ok=True)
+        buffer = io.BytesIO()
+        picture.save(buffer, 'PNG')
+        worldfiles.atomic_write(path, buffer.getvalue())
+        report = {**info, 'image': str(path), 'view': view, 'bounds': box, 'pixels': picture.size,
+                  'index_seconds': round(index_time - start, 3), 'seconds': round(time.perf_counter() - start, 3),
+                  'peak_mib': round(peak_mib(), 2)}
+        if view == 'perspective':
+            report['camera'] = camera
+        _json(path.with_suffix('.json'), report)
+        return report, path
+
+    def finalize(self, world_id, export_name, *, spawn=None, checks=()):
+        lab = lab_config()
+        folder = _folder(world_id)
+        site = _read(folder / 'site.json')
+        runtime = IsolatedServer(folder, existing=True)
+        output = folder / 'exports' / _name(export_name)
+        if output.exists():
+            raise FileExistsError(output)
+        if spawn is not None:
+            spawn = tuple(spawn)
+            if (len(spawn) != 3 or any(type(axis) is not int for axis in spawn)
+                    or not _inside((*spawn, *spawn), site['bounds'])):
+                raise ValueError('Spawn requires three coordinates within the site')
+        from lab.mega_scale_probe import verify
+
+        samples = defaultdict(dict)
+        if not isinstance(checks, (list, tuple)) or len(checks) > 2_000:
+            raise ValueError('Use up to 2000 native readback checks')
+        for check in checks:
+            position = tuple(check['xyz'])
+            if len(position) != 3 or any(type(axis) is not int for axis in position):
+                raise ValueError('Readback checks require integer XYZ coordinates')
+            if not _inside((*position, *position), site['bounds']):
+                raise ValueError('Readback point is outside the site')
+            samples[position[0] >> 4, position[2] >> 4][position] = canonical_state(check['state'])
+        with worldfiles.instance_lock(runtime.server):
+            if spawn is not None:
+                runtime.set_spawn(spawn)
+            start = time.perf_counter()
+            with runtime.running() as connection:
+                cold = time.perf_counter()
+                outcomes = verify(connection, samples)
+            errors, lines = runtime.log_errors()
+            good = sum(result['matched'] for result in outcomes)
+            report = {'version': lab.VERSION, 'data_version': DATA_VERSION,
+                      'cold_start_seconds': round(cold - start, 3),
+                      'validation_seconds': round(time.perf_counter() - start, 3),
+                      'samples': len(outcomes), 'matches': good,
+                      'log_error_count': errors, 'log_error_first_lines': lines}
+            _json(folder / 'finalize-samples.json', outcomes)
+            _json(folder / 'finalize-report.json', report)
+            if errors or good != len(outcomes):
+                raise ValueError('Native cold verification failed. See finalize-report.json and finalize-samples.json.')
+            self.cached = None
+            output.parent.mkdir(exist_ok=True)
+            worldfiles.copy_world(runtime.world, output)
+        report['export'] = str(output)
+        _json(folder / 'finalize-report.json', report)
+        return report
+
+
+def main():
+    from mcp_minecraft import mcp_server as rpc
+
+    rpc.TOOLS.clear()
+    rpc.SERVER_INFO = {'name': 'megabuild', 'version': '1.0.0'}
+    rpc.INSTRUCTIONS = ('Minecraft 26.3 offline construction. Verify prefabs first, stage terrain and foundations, '
+                        'compose layers, audit geometry, then render and cold-export an isolated world.')
+    app = MegaBuild()
+    obj, string, integer = {'type': 'object'}, {'type': 'string'}, {'type': 'integer'}
+    boolean = {'type': 'boolean'}
+    array = {'type': 'array'}
+    bounds = {'type': 'array', 'items': integer, 'minItems': 6, 'maxItems': 6}
+    world = {'world_id': string}
+
+    def register(name, label, fn, fields, required, image=False):
+        def call(**kwargs):
+            try:
+                data = fn(**kwargs)
+            except (KeyError, TypeError, RuntimeError) as exc:
+                raise rpc.ToolError(str(exc)) from exc
+            if image:
+                report, file = data
+                content = {'type': 'image', 'mimeType': 'image/png',
+                           'data': base64.b64encode(file.read_bytes()).decode('ascii')}
+                return [*rpc.text(report), content]
+            return rpc.text(data)
+        rpc.tool(name, label, fields, required)(call)
+
+    register('mega_world_init', 'Create an isolated high-world worksite and empty layer store.', app.init,
+             {'name': string, 'bounds': bounds}, ('name', 'bounds'))
+    register('mega_prefab_save', 'Create a sparse .mbprefab.npz asset from one or more architectural primitives.',
+             app.save_prefab, {**world, 'name': string, 'recipe': {'oneOf': [obj, array]}, 'anchor': array,
+                               'ports': obj}, ('world_id', 'name', 'recipe'))
+    register('mega_prefab_inspect', 'Audit and render a four-angle asset turntable. Accept after reviewing it.',
+             app.inspect_prefab, {**world, 'name': string, 'accept': boolean, 'size': integer},
+             ('world_id', 'name'), image=True)
+    register('mega_prefab_list', 'List the site asset library and verification status.', app.list_prefabs,
+             world, ('world_id',))
+    register('mega_layer_commit', 'Compose staged layers into atomic Minecraft 26.3 region updates.',
+             app.layer_commit, {**world, 'layer': string, 'terrain': obj, 'placements': array, 'features': array,
+                                'rollback': integer}, ('world_id',))
+    register('mega_audit', 'Find world bounds defects, unsupported geometry and obstructed openings.',
+             app.audit, {**world, 'intents': array, 'facade_span': integer, 'support_y': integer}, ('world_id',))
+    register('mega_render', 'Render a saved scene in warm sun and cool shade. Final mode supports 2× or Chunky.',
+             app.render, {**world, 'name': string, 'view': string, 'bounds': bounds, 'camera': obj,
+                          'width': integer, 'height': integer, 'quality': string, 'use_chunky': boolean,
+                          'spp': integer, 'sun': obj}, ('world_id', 'name'), image=True)
+    register('mega_world_finalize', 'Cold-boot a saved worksite, check blocks and export the playable world.',
+             app.finalize, {**world, 'export_name': string, 'spawn': array, 'checks': array}, ('world_id', 'export_name'))
+    rpc.main()
+
+
+if __name__ == '__main__':
+    main()

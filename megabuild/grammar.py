@@ -167,7 +167,7 @@ def arcade_colonnade(bays, span, story_height, depth, *, stories=1, radius=None,
             return domain & ring & ~aperture & (y < stories * story_height) & (rel > 1)
         if layer == 'trim':
             return (u >= 0) & (u <= total) & (axial <= depth / 2 + 0.5) & trim & (
-                (~aperture) | (rel >= story_height - 2))
+                (~aperture) | (rel >= story_height - 2) | (y == stories * story_height))
         return domain & (axial >= depth / 2 - 0.8) & (y == stories * story_height + 1)
 
     for state, layer in ((_AIR, 'air'), (materials.body, 'body'), (materials.rib, 'rib'),
@@ -195,7 +195,7 @@ def spire_tower(width, height, *, stages=3, materials=WHITE, palette=None):
         outer = math.ceil(r + 2)
         bounds = (-outer, low, -outer, outer, high, outer)
         patch.paint(bounds, materials.body, lambda x, y, z: (
-            (_octagon(x, z) <= r) & ((_octagon(x, z) >= r - 3) | (y <= low + 1))))
+            (_octagon(x, z) <= r) & ((_octagon(x, z) >= r - 3) | (y <= low + 1) | (y == high))))
         patch.paint(bounds, materials.rib, lambda x, y, z: (
             (_octagon(x, z) <= r + 1) & (_octagon(x, z) >= r - 1)
             & ((y == low + 2) | (y == high - 1))))
@@ -228,6 +228,7 @@ def spire_tower(width, height, *, stages=3, materials=WHITE, palette=None):
                 flight = math.floor(r) + gap
                 height_at_wall = round(high * 0.86)
                 height_at_pier = round(high * 0.44)
+                thickness = 3 + math.ceil((height_at_wall - height_at_pier) / gap)
                 for axis in (0, 2):
                     for side in (-1, 1):
                         def buttress(x, y, z):
@@ -235,10 +236,10 @@ def spire_tower(width, height, *, stages=3, materials=WHITE, palette=None):
                             outward = side * outward
                             trans = (flight - outward) / gap
                             top = height_at_pier + (height_at_wall - height_at_pier) * np.clip(trans, 0, 1)
-                            soffit = top - 2 - np.sin(np.pi * np.clip(trans, 0, 1)) * 2
+                            soffit = top - thickness - np.sin(np.pi * np.clip(trans, 0, 1)) * 2
                             pier = (outward >= flight - 1) & (outward <= flight + 1)
                             beam = (outward >= r - 1) & (outward <= flight) & (y >= soffit)
-                            attach = ((outward >= r - 3) & (outward < r) & (y >= height_at_wall - 4))
+                            attach = ((outward >= r - 5) & (outward < r) & (y >= height_at_wall - thickness))
                             return (np.abs(lateral - side * round(r / 3)) <= 1) & (y <= top) & (pier | beam | attach)
 
                         reach = flight + 1
@@ -301,7 +302,7 @@ def pitched_roof(width, depth, *, hipped=False, eaves=1, materials=WHITE, palett
             y = min(distances)
             side = distances.index(y)
             if y == (x1 - x0) // 2 and not hipped:
-                state = _slab(materials.roof_slab)
+                state = _slab(materials.roof_slab, 'bottom')
             else:
                 shape = 'outer_left' if hipped and distances.count(y) == 2 else 'straight'
                 state = _stair(materials.roof_stairs, ('east', 'west', 'south', 'north')[side], shape=shape)
@@ -357,11 +358,12 @@ def grounded_stairway(start, end, width, terrain=None, *, materials=WHITE, palet
 
 def foliage_cluster(seed, count=9, *, radius=7, height=10, species='cypress', palette=None):
     """A small grove of conifers or clipped bushes rooted at y=0."""
-    if radius < 1 or height < 2 or count < 1 or species not in ('cypress', 'pine', 'shrub'):
+    if radius < 0 or height < 2 or count < 1 or species not in ('cypress', 'pine', 'shrub'):
         raise ValueError('Invalid foliage-cluster dimensions or species')
     rng = np.random.default_rng(seed)
     patch = VoxelPatch(palette)
     occupied = set()
+    trunks = []
     for x, z in rng.integers(-radius, radius + 1, size=(count, 2)):
         x, z = int(x), int(z)
         if x * x + z * z > radius * radius or (x, z) in occupied:
@@ -370,7 +372,7 @@ def foliage_cluster(seed, count=9, *, radius=7, height=10, species='cypress', pa
         h = max(2, height + int(rng.integers(-2, 3)))
         if species == 'shrub':
             h = max(2, h // 3)
-        patch.paint((x, 0, z, x, h - 1, z), 'spruce_log[axis=y]')
+        trunks.append((x, z, h))
         patch.support(x, 0, z)
         for y in range(max(1, h // 4), h + 1):
             fraction = y / h
@@ -382,6 +384,8 @@ def foliage_cluster(seed, count=9, *, radius=7, height=10, species='cypress', pa
             patch.paint((x - span, y, z - span, x + span, y, z + span), 'spruce_leaves',
                         lambda px, _, pz: ((px - x) ** 2 + (pz - z) ** 2 <= r * r)
                         & (((px != x) | (pz != z)) | (y == h)))
+    for x, z, h in trunks:
+        patch.paint((x, 0, z, x, h - 1, z), 'spruce_log[axis=y]')
     return patch
 
 

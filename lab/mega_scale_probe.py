@@ -7,7 +7,10 @@ import time
 
 import numpy as np
 
-from mega_runtime import IsolatedServer, new_run, peak_mib
+if __package__:
+    from .mega_runtime import IsolatedServer, new_run, peak_mib
+else:
+    from mega_runtime import IsolatedServer, new_run, peak_mib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from megabuild.anvil import DATA_VERSION, MAX_Y, AnvilWorld, Palette, SparseSection, nbt
