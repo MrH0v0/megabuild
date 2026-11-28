@@ -13,14 +13,14 @@ from .geometry import VoxelPatch, box_bounds
 
 
 def _hash(x, y, z, seed):
-    h = (np.asarray(x, dtype=np.int64).astype(np.uint32) * np.uint32(0x8DA6B343)
-         ^ np.asarray(y, dtype=np.int64).astype(np.uint32) * np.uint32(0xD8163841)
-         ^ np.asarray(z, dtype=np.int64).astype(np.uint32) * np.uint32(0xCB1AB31F)
-         ^ np.uint32(seed & 0xFFFFFFFF))
+    def mix(values, coefficient):
+        return np.multiply(np.asarray(values, dtype=np.int64).astype(np.uint32), np.uint32(coefficient))
+
+    h = mix(x, 0x8DA6B343) ^ mix(y, 0xD8163841) ^ mix(z, 0xCB1AB31F) ^ np.uint32(seed & 0xFFFFFFFF)
     h ^= h >> 16
-    h = h.astype(np.uint32) * np.uint32(0x7FEB352D)
+    h = np.multiply(h, np.uint32(0x7FEB352D))
     h ^= h >> 15
-    h = h.astype(np.uint32) * np.uint32(0x846CA68B)
+    h = np.multiply(h, np.uint32(0x846CA68B))
     h ^= h >> 16
     return h.astype(np.float64) * (2.0 / 4294967295.0) - 1.0
 
@@ -100,16 +100,61 @@ class Channel:
         return distance
 
 
+@dataclass(frozen=True, slots=True)
+class ContourBench:
+    """Flat cut-and-fill bench with a continuous, arcaded retaining edge."""
+
+    x: int
+    z: int
+    y: int
+    radius_x: int
+    radius_z: int
+    height: int
+    depth: int = 12
+    bay: int = 23
+    stories: int = 2
+
+    def __post_init__(self):
+        block_y(self.y)
+        if (not 1 <= self.stories <= 6 or self.height < 8 * self.stories
+                or not 3 <= self.depth < min(self.radius_x, self.radius_z)
+                or self.bay < 9):
+            raise ValueError('Invalid dimensions for a contour bench and retaining gallery')
+
+    def inset(self, x, z):
+        return (1 - np.hypot((x - self.x) / self.radius_x, (z - self.z) / self.radius_z)
+                ) * min(self.radius_x, self.radius_z)
+
+    def facing(self, x, y, z):
+        inset = self.inset(x, z)
+        length = 2 * math.pi * math.sqrt(self.radius_x * self.radius_z)
+        bays = max(4, round(length / self.bay))
+        angle = np.arctan2((z - self.z) / self.radius_z, (x - self.x) / self.radius_x)
+        phase = np.mod(angle * (bays / (2 * math.pi)), 1.0)
+        local = (y - self.y + self.height) * self.stories / self.height
+        level = local % 1.0
+        opening = np.abs(phase - .5) < .33
+        arch = .48 + .37 * np.sqrt(np.maximum(0, 1 - ((phase - .5) / .33) ** 2))
+        band = (inset >= 0) & (inset < self.depth) & (local >= 0) & (local <= self.stories)
+        passage = ((inset >= 3) & (level < .83)) | (opening & (level < arch))
+        hole = band & passage & (level > .13) & (inset < self.depth - 2)
+        trim = (level < .14) | (level > .88) | (opening & (abs(level - arch) < .055))
+        return band, hole, trim
+
+
 class TerrainField:
     """Finite mountain made of warped rock strata and locally carved terraces."""
 
-    def __init__(self, bounds, *, seed=0, relief=None, terraces=(), channels=(), talus=0.15):
+    def __init__(self, bounds, *, seed=0, relief=None, terraces=(), channels=(), benches=(), talus=0.15):
         self.bounds = box_bounds(bounds)
         x0, y0, z0, x1, y1, z1 = self.bounds
         block_y(y0)
         block_y(y1)
         self.seed, self.talus = int(seed), float(talus)
         self.terraces, self.channels = tuple(terraces), tuple(channels)
+        self.benches = tuple(sorted(benches, key=lambda bench: bench.y))
+        if any(not y0 <= bench.y <= y1 for bench in self.benches):
+            raise ValueError('Bench elevations must fit the terrain bounds')
         self.center = ((x0 + x1) / 2, (z0 + z1) / 2)
         self.radii = (max(1, (x1 - x0 + 1) / 2), max(1, (z1 - z0 + 1) / 2))
         self.relief = y1 - y0 if relief is None else relief
@@ -142,6 +187,10 @@ class TerrainField:
             shoulder = _smooth(np.clip((1.0 + terrace.shoulder - radius) / terrace.shoulder, 0, 1))
             height = height * (1 - shoulder) + terrace.y * shoulder
         inside = (x >= x0) & (x <= x1) & (z >= z0) & (z <= z1) & (dist < 1.04)
+        for bench in self.benches:
+            on_bench = bench.inset(x, z) >= 0
+            height = np.where(on_bench, bench.y, height)
+            inside |= on_bench & (x >= x0) & (x <= x1) & (z >= z0) & (z <= z1)
         return np.where(inside, np.minimum(height, ceiling), floor - 1)
 
     def sdf(self, x, y, z, *, height=None):
@@ -155,6 +204,8 @@ class TerrainField:
         for terrace in self.terraces:
             r = np.hypot((x - terrace.x) / terrace.radius_x, (z - terrace.z) / terrace.radius_z)
             roughness = roughness * _smooth(np.clip((r - 0.75) / 0.35, 0, 1))
+        for bench in self.benches:
+            roughness = np.where(bench.inset(x, z) >= 0, 0, roughness)
         value = np.maximum(y - height + roughness, floor - y)
         value = np.maximum(value, y - ceiling)
         value = np.where((height < floor) | (x < x0) | (x > x1) | (z < z0) | (z > z1), np.inf, value)
@@ -207,6 +258,9 @@ class TerrainField:
         x0, floor, z0, x1, ceiling, z1 = self.bounds
         stone, tuff, andesite, calcite, moss, grass, dirt, gravel = map(palette.id, (
             'stone', 'tuff', 'andesite', 'calcite', 'moss_block', 'grass_block', 'coarse_dirt', 'gravel'))
+        stone_interior = np.full(SECTION_SHAPE, stone, dtype=np.uint16)
+        stone_interior.flags.writeable = False
+        ashlar, banding = map(palette.id, ('sandstone', 'polished_andesite')) if self.benches else (0, 0)
         for cx in range(x0 >> 4, (x1 >> 4) + 1):
             for cz in range(z0 >> 4, (z1 >> 4) + 1):
                 x, z, h = self._column_data(cx, cz)
@@ -214,11 +268,25 @@ class TerrainField:
                 top_max = int(tops.max())
                 if top_max < floor:
                     continue
-                dx = self.height(x + 1, z) - self.height(x - 1, z)
-                dz = self.height(x, z + 1) - self.height(x, z - 1)
+                apron = self.height(16 * cx + np.arange(-1, 17)[:, None, None],
+                                    16 * cz + np.arange(-1, 17)[None, None, :])
+                dx = apron[2:, :, 1:-1] - apron[:-2, :, 1:-1]
+                dz = apron[1:-1, :, 2:] - apron[1:-1, :, :-2]
                 slope = 0.5 * np.hypot(dx, dz)
                 vegetation = fbm(x / 17, z / 17, seed=self.seed + 12, octaves=3)
+                # The visible weathered crust stays three-dimensional. A full
+                # section deep below it can reuse one immutable stone array.
+                interior = min(int(tops.min()) - 48, float(h.min()) - self.undulation)
+                nearby = []
+                for bench in self.benches:
+                    inset = bench.inset(x, z)
+                    if ((inset >= 0) & (inset < bench.depth)).any():
+                        nearby.append(bench)
                 for sy in range(floor >> 4, (min(ceiling, top_max) >> 4) + 1):
+                    facing = [b for b in nearby if sy * 16 <= b.y and sy * 16 + 15 >= b.y - b.height]
+                    if not facing and not self.channels and sy * 16 >= floor and sy * 16 + 15 < interior:
+                        yield SparseSection(cx, sy, cz, stone_interior)
+                        continue
                     y = sy * 16 + np.arange(16)[None, :, None]
                     solid = self._occupied(x, y, z, h) & (y >= floor) & (y <= ceiling)
                     if not solid.any():
@@ -234,27 +302,108 @@ class TerrainField:
                     ids = np.broadcast_to(np.where(depth <= 0, surface,
                                                    np.where((depth <= 3) & (surface == grass), dirt, rock)),
                                           SECTION_SHAPE)
-                    yield SparseSection(cx, sy, cz, np.where(solid, ids, UNSET).astype(np.uint16))
+                    ids = np.where(solid, ids, UNSET).astype(np.uint16)
+                    for bench in facing:
+                        edge, vault, trim = bench.facing(x, y, z)
+                        ids[solid & edge] = np.broadcast_to(np.where(trim, banding, ashlar), SECTION_SHAPE)[solid & edge]
+                        ids[solid & vault] = 0
+                    yield SparseSection(cx, sy, cz, ids)
 
 
-def ground_skirt(patch, terrain, base_materials=('stone_bricks', 'andesite', 'cobblestone'), *, embed=2):
-    """Extend every load-bearing contact column to the actual terrain surface."""
-    if not base_materials or embed < 1:
-        raise ValueError('A foundation needs at least one material and a positive embed depth')
-    contacts = patch.inferred_supports()
+def cut_stair_clearance(patch, terrain, feature, *, headroom=4, shoulder=2,
+                        retaining='polished_andesite'):
+    """Cut the full stair section to grade and face both retained banks."""
+    if headroom < 4 or shoulder < 1:
+        raise ValueError('Road cuts need four blocks of headroom and room for their shoulders')
+    cells = feature['cells']
+    if len(cells) < 2:
+        raise ValueError('A cut needs a straight flight with two distinct steps')
+    dx = int(cells[-1][0] != cells[0][0])
+    dz = int(cells[-1][2] != cells[0][2])
+    if dx + dz != 1:
+        raise ValueError('Cut each straight flight separately')
+    spans = []
+    cross = 0 if dz else 2
+    for (x, y, z), (left, right) in zip(cells, feature['treads'], strict=True):
+        block_y(y + headroom)
+        first, last = sorted((left[cross], right[cross]))
+        first, last = first - 1, last + 1
+        for i in range(first - shoulder, last + shoulder + 1):
+            xx, zz = (i, z) if dz else (x, i)
+            grade = terrain.ground_at(xx, zz)
+            top = min(MAX_Y, max(y + headroom, grade if grade is not None else y))
+            rail = i in (first, last)
+            low = y + (2 if rail else 1)
+            if low <= top:
+                patch.paint((xx, low, zz, xx, top, zz), 'air')
+                spans.append(((xx, low, zz), (xx, top, zz)))
+        for i in (first - shoulder - 1, last + shoulder + 1):
+            xx, zz = (i, z) if dz else (x, i)
+            grade = terrain.ground_at(xx, zz)
+            if grade is not None and grade > y:
+                patch.paint((xx, y, zz, xx, grade, zz), retaining)
+    feature['headroom'] = headroom
+    feature['clearance_spans'] = spans
+    return patch
+
+
+def ground_skirt(patch, terrain, base_materials=('stone_bricks', 'andesite', 'cobblestone'), *,
+                 embed=2, batter_step=5, batter_limit=12, contacts=None):
+    """Seat bearing feet on rock, widening exposed foundations in steps below the foot."""
+    if not base_materials or embed < 1 or batter_step < 1 or batter_limit < 0:
+        raise ValueError('A foundation needs materials, positive embed/step, and a nonnegative batter limit')
+    explicit = bool(patch.supports) if contacts is None else False
+    contacts = patch.inferred_supports() if contacts is None else contacts
     result = VoxelPatch(patch.palette)
-    missing = []
+    neighbors = ((1, 0), (-1, 0), (0, 1), (0, -1))
+    square = tuple(product((-1, 0, 1), repeat=2))
+    core = {(x + dx, z + dz) for x, z in contacts
+            if all((x + i, z + j) in contacts for i, j in square) for dx, dz in square}
+    columns = {}
     for (x, z), foot in contacts.items():
         ground = terrain.ground_at(x, z)
+        bearing = (x, z) in core or explicit
+        if not bearing and (ground is None or foot - ground > 3):
+            continue
         if ground is None:
-            missing.append((x, foot, z))
-            continue
+            raise ValueError(f'Foundation column has no terrain contact at {(x, foot, z)}')
         bottom = max(MIN_Y, ground - embed + 1)
-        if bottom >= foot:
-            continue
-        variation = (x * 19 ^ z * 23) % 17
-        material = base_materials[variation % len(base_materials)] if variation < 4 else base_materials[0]
-        result.paint((x, bottom, z, x, foot - 1, z), material)
-    if missing:
-        raise ValueError(f'{len(missing)} foundation columns have no terrain contact, first at {missing[0]}')
+        if bottom < foot:
+            columns[x, z] = (bottom, foot - 1)
+
+    def paint(x, z, bottom, top, *, rock=False):
+        for y in range(top, bottom - 1, -5):
+            variation = (x // 3 * 19 ^ z // 3 * 23 ^ y // 5 * 29) % 17
+            material = base_materials[variation % len(base_materials)] if rock or variation < 5 else base_materials[0]
+            result.paint((x, max(bottom, y - 4), z, x, y, z), material)
+
+    for (x, z), (bottom, top) in columns.items():
+        paint(x, z, bottom, top)
+
+    edge = {cell: columns[cell] for cell in core & columns.keys()
+            if any((cell[0] + dx, cell[1] + dz) not in contacts for dx, dz in neighbors)}
+    visited = set(contacts)
+    for _ in range(batter_limit):
+        if not edge:
+            break
+        next_edge = {}
+        for (x, z), (bottom, top) in edge.items():
+            for dx, dz in neighbors:
+                cell = x + dx, z + dz
+                if cell in visited:
+                    continue
+                ground = terrain.ground_at(*cell)
+                if ground is None:
+                    continue
+                # Keep a shared side face with the preceding step and stop inside the rock.
+                low = max(bottom, ground - embed + 1)
+                high = top - batter_step
+                if low <= high and high > ground:
+                    previous = next_edge.get(cell)
+                    if previous is None or (high, -low) > (previous[1], -previous[0]):
+                        next_edge[cell] = low, high
+        for (x, z), (bottom, top) in next_edge.items():
+            paint(x, z, bottom, top, rock=True)
+        visited.update(next_edge)
+        edge = next_edge
     return result

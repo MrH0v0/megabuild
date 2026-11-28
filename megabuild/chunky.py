@@ -6,6 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import subprocess
 from zipfile import BadZipFile, ZipFile
 
@@ -54,6 +55,12 @@ def write_scene(world, bounds, camera, path, *, width, height, spp=32, light=Non
         },
         'sppTarget': spp, 'rayDepth': 7, 'dumpFrequency': spp, 'pathTrace': True,
         'transparentSky': False, 'saveSnapshots': True, 'outputMode': 'PNG',
+        'exposure': 0.79,
+        'octreeImplementation': 'BIGPACKED',
+        'sky': {'mode': 'GRADIENT', 'skyMirrored': True, 'gradient': [
+            {'pos': 0.0, 'color': {'red': .73, 'green': .82, 'blue': .93}},
+            {'pos': 1.0, 'color': {'red': .27, 'green': .49, 'blue': .77}},
+        ]},
     }
     if light is not None:
         altitude = math.radians(light.elevation)
@@ -73,7 +80,7 @@ def _launch_args(jar):
 
 
 def render_chunky(world, bounds, camera, output_dir, *, java, client_jar, width=1600, height=900,
-                  spp=32, timeout=180, light=None, jar=None):
+                  spp=32, timeout=None, memory=None, light=None, jar=None):
     jar = discover() if jar is None else Path(jar).resolve()
     if jar is None:
         return ChunkyStatus(False, 'chunky-core not found in CHUNKY_JAR or tools/chunky')
@@ -90,8 +97,12 @@ def render_chunky(world, bounds, camera, output_dir, *, java, client_jar, width=
         return ChunkyStatus(enabled, reason, str(image) if enabled else None, str(log), str(scene))
 
     try:
+        memory = os.environ.get('CHUNKY_MEMORY', '8G') if memory is None else memory
+        timeout = float(os.environ.get('CHUNKY_TIMEOUT', '600') if timeout is None else timeout)
+        if not re.fullmatch(r'[1-9][0-9]*[mMgG]', memory) or not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError('CHUNKY_MEMORY needs an M/G suffix and CHUNKY_TIMEOUT must be positive seconds')
         cli = _launch_args(jar)
-        opts = [str(java), '-Xms256M', '-Xmx2G', '-XX:ActiveProcessorCount=6',
+        opts = [str(java), f'-Xmx{memory}', '-XX:ActiveProcessorCount=6',
                 f'-Dchunky.home={settings}', f'-Duser.home={settings}', f'-Djava.io.tmpdir={settings}', *cli]
         options = {'creationflags': subprocess.CREATE_NO_WINDOW} if os.name == 'nt' else {}
 
@@ -104,8 +115,9 @@ def render_chunky(world, bounds, camera, output_dir, *, java, client_jar, width=
             if not chunks:
                 return status(False, 'No saved chunks in the Chunky scene')
             common = ['-scene-dir', str(output_dir), '-texture', str(Path(client_jar).resolve())]
-            # A new scene has no saved octree. Rebuild it from saved chunks before rendering.
-            rendered = run([*common, '-render', 'scene', '-reload-chunks', '-f', '-target', str(spp), '-threads', '6'],
+            # A new scene has no octree. Chunky loads chunkList while opening it;
+            # forcing a reload builds the same large octree a second time.
+            rendered = run([*common, '-render', 'scene', '-f', '-target', str(spp), '-threads', '6'],
                            output)
             if rendered.returncode != 0:
                 return status(False, f'Chunky render returned code {rendered.returncode}')
@@ -123,9 +135,9 @@ def render_chunky(world, bounds, camera, output_dir, *, java, client_jar, width=
         if np.count_nonzero(dx > 24) + np.count_nonzero(dy > 24) < max(12, width * height // 4000):
             return status(False, 'Chunky PNG did not show foreground edges beyond the sky gradient')
     except subprocess.TimeoutExpired:
-        return status(False, 'Chunky CLI timed out')
+        return status(False, f'Chunky CLI timed out after {timeout:g} seconds')
     except (OSError, ValueError, KeyError, BadZipFile) as exc:
-        return status(False, f'Chunky unavailable: {type(exc).__name__}')
+        return status(False, f'Chunky unavailable: {exc}')
     return status(True, f'Path traced at {spp} samples per pixel')
 
 

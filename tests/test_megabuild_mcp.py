@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from megabuild import mcp_server
 from megabuild.anvil import GeometryReader
+from megabuild.chunky import ChunkyStatus
 
 
 def exchange(*actions):
@@ -69,3 +70,27 @@ def test_layer_api_places_only_reviewed_assets_and_rolls_back(tmp_path, monkeypa
     rolled = api.layer_commit(run.name, layer='gate', rollback=first['layer_version'])
     assert rolled['world_revision'] == first['world_revision']
     assert api.audit(run.name, facade_span=24)['passed']
+
+
+def test_successful_chunky_render_does_not_index_world_for_software(tmp_path, monkeypatch):
+    from PIL import Image
+
+    monkeypatch.setattr(mcp_server, 'AUDIT', tmp_path)
+    run = tmp_path / 'scene'
+    (run / 'server' / 'world').mkdir(parents=True)
+    mcp_server._json(run / 'site.json', {'bounds': [0, 0, 0, 15, 800, 15]})
+    path = tmp_path / 'chunky.png'
+    Image.new('RGB', (40, 24), 'blue').save(path)
+    monkeypatch.setattr(mcp_server, 'lab_config', lambda: type(
+        'Lab', (), {'java': lambda: 'java', 'CLIENT_JAR': 'client.jar'}))
+    monkeypatch.setattr(mcp_server, 'render_chunky',
+                        lambda *args, **kwargs: ChunkyStatus(True, 'rendered', str(path)))
+
+    def unexpected_index(*args, **kwargs):
+        pytest.fail('Chunky success must bypass the software scene index')
+
+    monkeypatch.setattr(mcp_server, 'Renderer', unexpected_index)
+    report, saved = mcp_server.MegaBuild().render(run.name, name='hero', quality='final', use_chunky=True,
+                                                width=40, height=24)
+    assert report['engine'] == 'chunky' and report['index_seconds'] == 0
+    assert saved.is_file()

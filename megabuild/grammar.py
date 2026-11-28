@@ -6,7 +6,7 @@ import math
 
 import numpy as np
 
-from .anvil import Palette
+from .anvil import UNSET, Palette
 from .geometry import VoxelPatch
 from .terrain import ground_skirt
 
@@ -26,6 +26,12 @@ class Masonry:
 
 
 WHITE = Masonry()
+WARM = Masonry(body='smooth_sandstone', rib='sandstone', trim='bone_block',
+               stairs='smooth_sandstone_stairs', slab='smooth_sandstone_slab', wall='sandstone_wall',
+               glass='cyan_stained_glass_pane', roof='polished_andesite',
+               roof_stairs='polished_andesite_stairs', roof_slab='polished_andesite_slab')
+BLUE_GOLD = ('lapis_block', 'blue_concrete', 'light_blue_concrete', 'gold_block', 'waxed_cut_copper')
+MASONRY_PRESETS = {'white': WHITE, 'warm_white': WARM}
 _AIR = 'minecraft:air'
 
 
@@ -409,4 +415,132 @@ def waterfall(steps, width, *, palette=None):
             for i in range(abs(nx - x) + abs(nz - z) + 1):
                 patch.put(x + dx * i + ox, y, z + dz * i + oz, 'water[level=0]')
             patch.paint((nx + ox, ny, nz + oz, nx + ox, y - 1, nz + oz), 'water[level=8]')
+    return patch
+
+
+def columned_portico(bays, span, story_height, depth, *, stories=2, materials=WARM, palette=None):
+    """Columned porch with open arches, a capped entablature and a roof deck."""
+    patch = arcade_colonnade(bays, span, story_height, depth, stories=stories,
+                             materials=materials, palette=palette)
+    front, length = depth // 2, bays * span
+    for x in range(0, length + 1, span):
+        for y in range(0, stories * story_height, story_height):
+            patch.paint((x-1, y, front-1, x+1, y+story_height-1, front+1), materials.trim)
+            for h in (y, y+2, y+story_height-3):
+                patch.paint((x-2, h, front-2, x+2, h, front+2), materials.rib)
+    for y in range(story_height, stories * story_height + 1, story_height):
+        patch.paint((-2, y-1, -front-1, length+2, y, front+2), materials.rib)
+    return patch
+
+
+def bracket_balcony(width, depth, *, materials=WARM, palette=None):
+    """Project a walkable balcony over corbels with an open balustrade."""
+    if width < 7 or depth < 3:
+        raise ValueError('Balconies need room for brackets and a walkable deck')
+    patch = VoxelPatch(palette)
+    patch.paint((0, 0, 0, width-1, 1, depth-1), materials.body)
+    for x in range(1, width - 1, 5):
+        for z in range(depth - 1):
+            patch.paint((x, z-depth+1, z, x+1, -1, z), materials.rib)
+    patch.paint((0, 2, depth-1, width-1, 2, depth-1), materials.wall)
+    patch.paint((0, 3, depth-1, width-1, 3, depth-1), _slab(materials.slab, 'bottom'))
+    return patch
+
+
+def gothic_parapet(length, *, pitch=9, materials=WARM, palette=None):
+    """A connected pierced crest with tapered pinnacles and copper finials."""
+    if length < 7 or pitch < 7:
+        raise ValueError('Gothic parapets need at least one bay of seven blocks')
+    patch = VoxelPatch(palette)
+    patch.paint((0, 0, 0, length-1, 1, 2), materials.rib)
+    patch.paint((0, 2, 0, length-1, 6, 2), materials.trim,
+                lambda x, y, z: (x % pitch <= 1) | (y == 6) | (y > 3 + abs(x % pitch - pitch/2)))
+    for x in range(1, length - 1, pitch):
+        patch.paint((x-1, 6, 0, x+1, 8, 2), materials.body)
+        patch.paint((x, 9, 1, x, 11, 1), materials.trim)
+        patch.put(x, 12, 1, 'waxed_cut_copper')
+    return patch
+
+
+def ceremonial_arch(span, rise, spring, depth, *, rings=5, ring_width=4, materials=WARM, palette=None):
+    """A double-sided ceremonial arch with recessed blind bays and a ribbed barrel."""
+    if depth < 9 or rings < 3:
+        raise ValueError('A ceremonial arch needs a deep barrel and room for its facade layers')
+    patch = arch_vault(span, rise, spring, depth, rings=rings, ring_width=ring_width,
+                       materials=materials, palette=palette)
+    for (_, sy, _), ids in patch.sections.items():
+        if sy == 0:
+            floor = ids[:, 0, :]
+            floor[floor == 0] = UNSET
+    radius = (span - 1) / 2
+    reach = math.floor(radius) + rings * ring_width
+    front, back = -(depth // 2), (depth - 1) // 2
+    top = spring + rise + rings * ring_width + 5
+    # The added tympanum starts beyond the visible inner rings, which preserves their reveal.
+    patch.paint((-reach, spring, front+2, reach, top, back-2), materials.body,
+                lambda x, y, z: ~_arch(x, y, radius+2*ring_width, spring, rise+2*ring_width))
+    for z, sign in ((front-1, -1), (back+1, 1)):
+        lo, hi = sorted((z, z + 2*sign))
+        inside = z - 3*sign
+        patch.paint((-reach, spring+5, min(lo, inside), reach, top, max(hi, inside)), materials.rib,
+                    lambda x, y, z: (~_arch(x, y, radius+3*ring_width, spring, rise+3*ring_width))
+                    & (((x+reach) % 13 < 3) | (y % 25 < 3) |
+                       (y % 25 > 18 + abs((x+reach) % 13 - 6))))
+        patch.paint((-reach, top-1, min(lo, inside), reach, top+1, max(hi, inside)), materials.trim)
+        crest = gothic_parapet(2*reach+1, pitch=11, materials=materials, palette=patch.palette)
+        for part in crest:
+            patch.write((part.cx*16-reach, part.sy*16+top+1, part.cz*16+lo), part.ids)
+    for z in range(front+3, back-2):
+        rib = (z-front) % 11 < 2
+        for x in range(-math.floor(radius), math.floor(radius)+1):
+            y = _arch_height(x, radius, spring, rise) + 1
+            if rib:
+                patch.put(x, y, z, materials.trim)
+            elif (x + math.floor(radius)) % 11 < 2 or (z-front) % 11 in (3, 10):
+                patch.put(x, y, z, materials.rib)
+            elif 2 < (x + math.floor(radius)) % 11 < 9 and (z-front) % 11 in (6, 7):
+                patch.put(x, y, z, 'polished_andesite')
+    return patch
+
+
+def royal_dome(radius, height, *, columns=12, dome_rise=None, materials=WARM, palette=None):
+    """Warm stone colonnade carrying a royal blue dome with gold and copper ribs."""
+    patch = rotunda_dome(radius, height, columns=columns, dome_rise=dome_rise,
+                         materials=materials, palette=palette)
+    rose, blue, light, gold, copper = map(patch.palette.id, BLUE_GOLD)
+    trim, masonry, ribs = map(patch.palette.id, (materials.trim, materials.body, materials.rib))
+    for part in patch:
+        x, y, z = np.ogrid[part.cx*16:part.cx*16+16, part.sy*16:part.sy*16+16, part.cz*16:part.cz*16+16]
+        roof = y > height
+        body = roof & (part.ids == masonry)
+        rib = roof & (part.ids == ribs)
+        part.ids[body] = np.broadcast_to(np.where((y-height) % 7 == 1, light,
+                                                 np.where((x//3 + z//3) % 3 == 0, rose, blue)), part.ids.shape)[body]
+        part.ids[rib] = np.broadcast_to(np.where((y-height) % 5 == 0, copper, gold), part.ids.shape)[rib]
+        part.ids[roof & (part.ids == trim)] = gold
+    return patch
+
+
+def court_complex(width, depth, height, *, wing=12, layout='u', materials=WARM, palette=None):
+    """Two or three linked wings of different heights around a connected court."""
+    if min(width, depth) < 3 * wing or wing < 7 or height < 17 or layout not in ('l', 'u'):
+        raise ValueError('Court requires usable wings, height and L or U plan')
+    patch = VoxelPatch(palette)
+    patch.paint((0, 0, 0, width-1, 1, depth-1), materials.rib)
+    wings = [(0, 0, width-1, wing-1, height), (0, wing, wing-1, depth-1, height-4)]
+    if layout == 'u':
+        wings.append((width-wing, wing, width-1, depth-1, height-7))
+    for x0, z0, x1, z1, top in wings:
+        box = (x0, 2, z0, x1, top, z1)
+        patch.paint(box, materials.body, lambda x, y, z: (x <= x0+1) | (x >= x1-1)
+                    | (z <= z0+1) | (z >= z1-1) | (y % 9 == 0) | (y >= top-1))
+        patch.paint(box, _AIR, lambda x, y, z: (y < top-2) & (y % 9 >= 3) & (y % 9 <= 7)
+                    & ((((x == x0) | (x == x1)) & ((z-z0) % 8 >= 3) & ((z-z0) % 8 <= 5))
+                    | (((z == z0) | (z == z1)) & ((x-x0) % 8 >= 3) & ((x-x0) % 8 <= 5))))
+        for y in range(9, top, 9):
+            patch.paint((x0, y, z0, x1, y, z1), materials.rib,
+                        lambda x, _, z: (x == x0) | (x == x1) | (z == z0) | (z == z1))
+        patch.paint((x0, top+1, z0, x1, top+3, z1), materials.trim,
+                    lambda x, y, z: ((x == x0) | (x == x1) | (z == z0) | (z == z1))
+                    & ((y == top+1) | ((x+z) % 6 < 2)))
     return patch

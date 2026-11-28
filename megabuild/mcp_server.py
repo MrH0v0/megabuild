@@ -15,15 +15,16 @@ from .anvil import DATA_VERSION, MAX_Y, MIN_Y, AnvilWorld, Palette, canonical_st
 from .audit import audit
 from .chunky import final_render, render_chunky
 from .geometry import VoxelPatch, box_bounds
-from .prefab import Assembler, Prefab
+from .prefab import Assembler, Prefab, patch_from_voxels
 from .renderer import Light, Renderer, asset_turntable, camera_suite
-from .terrain import Channel, TerrainField, Terrace
+from .terrain import Channel, ContourBench, TerrainField, Terrace
 from .world_store import LayerStore
 from lab.mega_runtime import AUDIT, IsolatedServer, lab_config, new_run, peak_mib
 
 PRIMITIVES = {name: getattr(grammar, name) for name in (
     'arch_vault', 'recessed_window', 'arcade_colonnade', 'spire_tower', 'rotunda_dome',
-    'pitched_roof', 'grounded_stairway', 'foliage_cluster', 'waterfall')}
+    'pitched_roof', 'grounded_stairway', 'foliage_cluster', 'waterfall', 'columned_portico',
+    'bracket_balcony', 'gothic_parapet', 'ceremonial_arch', 'royal_dome', 'court_complex')}
 _NAME = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}')
 
 
@@ -76,18 +77,27 @@ def _terrain(spec):
     options['bounds'] = _bounds(options['bounds'])
     options['terraces'] = [Terrace(**item) for item in options.get('terraces', ())]
     options['channels'] = [Channel(**item) for item in options.get('channels', ())]
+    options['benches'] = [ContourBench(**item) for item in options.get('benches', ())]
     return TerrainField(**options)
 
 
 def _part(spec):
     if not isinstance(spec, dict):
         raise ValueError('Primitive specification must be an object')
+    if 'voxels' in spec:
+        if 'primitive' in spec:
+            raise ValueError('Each piece must specify either a primitive or voxels')
+        return patch_from_voxels(spec['voxels'])
     kind = spec.get('primitive')
     options = dict(spec.get('params', {}))
     if kind not in PRIMITIVES or set(options) & {'terrain', 'palette'}:
         raise ValueError(f'Unsupported primitive or internal parameter {kind!r}')
     if isinstance(options.get('materials'), dict):
         options['materials'] = grammar.Masonry(**options['materials'])
+    if isinstance(options.get('materials'), str):
+        if options['materials'] not in grammar.MASONRY_PRESETS:
+            raise ValueError('Unknown masonry preset')
+        options['materials'] = grammar.MASONRY_PRESETS[options['materials']]
     try:
         return PRIMITIVES[kind](**options)
     except TypeError as exc:
@@ -126,7 +136,7 @@ class MegaBuild:
                                mirror=piece.get('mirror'), strategy=piece.get('strategy', 'carve_air'), grounded=False)
                 # Individual features remain auditable after assembly; inferred feet belong to the result.
                 for item in combined.patch.features[old_supports:]:
-                    item.setdefault('name', piece.get('name', piece['primitive']))
+                    item.setdefault('name', piece.get('name', piece.get('primitive', 'custom_voxels')))
             patch = combined.patch
         else:
             raise ValueError('Prefab recipe must contain one or more architectural primitives')
@@ -191,7 +201,7 @@ class MegaBuild:
                 asset = Prefab.load(folder / 'prefabs', _name(spec['name']))
                 if not asset.verified:
                     raise ValueError(f"Review and accept prefab {spec['name']} before site placement")
-                options = {key: spec[key] for key in ('turns', 'mirror', 'palette_swap', 'strategy', 'grounded')
+                options = {key: spec[key] for key in ('turns', 'mirror', 'palette_swap', 'strategy', 'grounded', 'cut')
                            if key in spec}
                 assembler.place(asset, spec['at'], **options)
             for patch in (assembler.patch, assembler.foundations):
@@ -255,33 +265,39 @@ class MegaBuild:
         key = (world_id, box, light)
         world = _world(folder)
         with worldfiles.instance_lock(world.parent):
-            with worldfiles.offline_world(world):
-                if self.cached is None or self.cached[0] != key:
-                    self.cached = None
-                    self.cached = key, Renderer(world, box, client_jar=lab.CLIENT_JAR, light=light)
-                renderer = self.cached[1]
-            index_time = time.perf_counter()
             camera = camera or camera_suite(box)['southeast']
             ssaa = 2 if quality == 'final' else 1
             info = {'engine': 'megabuild', 'ssaa': ssaa, 'chunky': None}
-            if view == 'perspective' and quality == 'final':
-                chunky = None
-                if use_chunky:
-                    out = folder / 'chunky' / f'{name}-{time.time_ns()}'
-                    chunky = render_chunky(world, box, camera, out, java=lab.java(), client_jar=lab.CLIENT_JAR,
-                                           width=width, height=height, spp=spp, light=light, timeout=360)
-                picture, info = final_render(renderer, camera, width=width, height=height, chunky=chunky)
-            elif view == 'perspective':
-                picture = renderer.perspective(camera, width=width, height=height)
+            chunky = None
+            if view == 'perspective' and quality == 'final' and use_chunky:
+                self.cached = None
+                out = folder / 'chunky' / f'{name}-{time.time_ns()}'
+                chunky = render_chunky(world, box, camera, out, java=lab.java(), client_jar=lab.CLIENT_JAR,
+                                       width=width, height=height, spp=spp, light=light)
+            index_start = time.perf_counter()
+            if chunky is not None and chunky.enabled:
+                index_seconds = 0
+                picture, info = final_render(None, camera, width=width, height=height, chunky=chunky)
             else:
-                picture = renderer.elevation(view, width=width, height=height, ssaa=ssaa)
+                with worldfiles.offline_world(world):
+                    if self.cached is None or self.cached[0] != key:
+                        self.cached = None
+                        self.cached = key, Renderer(world, box, client_jar=lab.CLIENT_JAR, light=light)
+                    renderer = self.cached[1]
+                index_seconds = time.perf_counter() - index_start
+                if view == 'perspective' and quality == 'final':
+                    picture, info = final_render(renderer, camera, width=width, height=height, chunky=chunky)
+                elif view == 'perspective':
+                    picture = renderer.perspective(camera, width=width, height=height)
+                else:
+                    picture = renderer.elevation(view, width=width, height=height, ssaa=ssaa)
         path = folder / 'renders' / f'{name}.png'
         path.parent.mkdir(exist_ok=True)
         buffer = io.BytesIO()
         picture.save(buffer, 'PNG')
         worldfiles.atomic_write(path, buffer.getvalue())
         report = {**info, 'image': str(path), 'view': view, 'bounds': box, 'pixels': picture.size,
-                  'index_seconds': round(index_time - start, 3), 'seconds': round(time.perf_counter() - start, 3),
+                  'index_seconds': round(index_seconds, 3), 'seconds': round(time.perf_counter() - start, 3),
                   'peak_mib': round(peak_mib(), 2)}
         if view == 'perspective':
             report['camera'] = camera
@@ -369,7 +385,7 @@ def main():
 
     register('mega_world_init', 'Create an isolated high-world worksite and empty layer store.', app.init,
              {'name': string, 'bounds': bounds}, ('name', 'bounds'))
-    register('mega_prefab_save', 'Create a sparse .mbprefab.npz asset from one or more architectural primitives.',
+    register('mega_prefab_save', 'Create a sparse asset from architectural primitives or declarative voxel geometry.',
              app.save_prefab, {**world, 'name': string, 'recipe': {'oneOf': [obj, array]}, 'anchor': array,
                                'ports': obj}, ('world_id', 'name', 'recipe'))
     register('mega_prefab_inspect', 'Audit and render a four-angle asset turntable. Accept after reviewing it.',
