@@ -133,6 +133,7 @@ def start():
     if not SERVER_JAR.is_file():
         raise RuntimeError('Run setup.ps1 to install the dedicated server')
     runtime = java()
+    heap = mc.server_heap('6G')
     fresh = not (WORLD / 'level.dat').exists()
     with offline_world(WORLD):
         props = mc.ensure_server_dir()
@@ -143,7 +144,7 @@ def start():
         install_height_pack(WORLD)
     with (SERVER / 'console.log').open('ab') as log:
         proc = subprocess.Popen(
-            [runtime, '-Xms1G', '-Xmx6G', '-XX:ActiveProcessorCount=8', '-XX:+ExitOnOutOfMemoryError',
+            [runtime, '-Xms1G', heap, '-XX:ActiveProcessorCount=8', '-XX:+ExitOnOutOfMemoryError',
              '-jar', str(SERVER_JAR), '--nogui'],
             cwd=SERVER, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
             creationflags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP)
