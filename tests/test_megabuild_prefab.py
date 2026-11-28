@@ -7,10 +7,63 @@ import numpy as np
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from megabuild.anvil import AIR, MAX_Y, canonical_state
+from megabuild.anvil import AIR, MAX_Y, UNSET, canonical_state
 from megabuild.geometry import VoxelPatch
 from megabuild.prefab import Assembler, Prefab, transform_state
-from megabuild.terrain import Channel, TerrainField, Terrace
+from megabuild.terrain import Channel, TerrainField, Terrace, ground_skirt
+
+
+def test_tall_foundation_batters_under_a_wide_foot_but_not_a_buttress_tip():
+    class Cliff:
+        def ground_at(self, x, z):
+            return 4 if z < 8 else 0
+
+    patch = VoxelPatch()
+    patch.paint((0, 135, 0, 8, 138, 8), 'smooth_quartz')
+    patch.paint((4, 135, 9, 5, 135, 18), 'smooth_quartz')
+    patch.paint((4, 136, 8, 5, 137, 18), 'smooth_quartz')
+    land = Cliff()
+    foundation = ground_skirt(patch, land, batter_step=6, batter_limit=4)
+    assert foundation.state(4, 134, 4) is not None
+    assert foundation.state(4, 3, 4) is not None
+    assert foundation.state(4, 134, -1) is None
+    assert foundation.state(4, 128, -1) is not None
+    assert foundation.state(4, 123, -2) is None
+    assert foundation.state(4, 122, -2) is not None
+    assert foundation.state(4, 4, -5) is None
+    assert foundation.state(4, 80, 18) is None
+    assert len({foundation.state(x, y, -2) for x in range(1, 8) for y in range(5, 120)}) >= 3
+    assembler = Assembler(land)
+    assembler.place(Prefab(patch), (16, 0, 32), turns=2)
+    assert assembler.foundations.state(12, 130, 14) is None
+    assert assembler.foundations.state(12, 134, 28) is not None
+
+
+def test_foundation_keeps_explicit_bearing_piers_and_short_thin_gaps():
+    class Level:
+        def ground_at(self, x, z):
+            return None if x == 3 else 0
+
+    patch = VoxelPatch()
+    patch.paint((0, 3, 0, 3, 3, 0), 'smooth_quartz')
+    land = Level()
+    assert ground_skirt(patch, land).state(1, 2, 0) is not None
+    assert ground_skirt(patch, land).state(3, 2, 0) is None
+    patch.support(2, 60, 0)
+    assert ground_skirt(patch, land).state(2, 59, 0) is not None
+    patch.support(3, 60, 0)
+    with pytest.raises(ValueError, match='no terrain contact'):
+        ground_skirt(patch, land)
+
+
+def test_deep_uniform_terrain_sections_match_the_solid_mask():
+    terrain = TerrainField((-96, 0, -96, 95, 225, 95), seed=81, relief=210)
+    parts = {(p.cx, p.sy, p.cz): p for p in terrain.sections(VoxelPatch().palette)}
+    deep = parts[0, 1, 0]
+    assert np.unique(deep.ids).size == 1 and not deep.ids.flags.writeable
+    for key in ((0, 1, 0), (0, 5, 0), (0, max(sy for cx, sy, cz in parts if (cx, cz) == (0, 0)), 0)):
+        part = parts[key]
+        assert np.array_equal(part.ids != UNSET, terrain.solid_section(tuple(k * 16 for k in key)))
 
 CARDINALS = ('north', 'east', 'south', 'west')
 STAIRS = ('straight', 'inner_left', 'inner_right', 'outer_left', 'outer_right')

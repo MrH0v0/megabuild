@@ -1,7 +1,9 @@
 """Deterministic lighting, geometry and large-view gates for the sparse renderer."""
 from io import BytesIO
+import json
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 from zipfile import ZipFile
 
 import numpy as np
@@ -11,7 +13,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from megabuild.geometry import VoxelPatch
 from megabuild.anvil import AnvilWorld, ChunkBuffer, GeometryReader, mc, nbt
-from megabuild.chunky import final_render, render_chunky
+from megabuild.chunky import final_render, render_chunky, write_scene
 from megabuild.renderer import Light, Renderer, _TilePool, _paint, _sunlit, _trace, ambient_occlusion, fog_amount
 
 
@@ -148,6 +150,57 @@ def test_unavailable_chunky_returns_real_software_supersampling(tmp_path, monkey
     image, report = final_render(renderer, camera, width=90, height=72, chunky=status)
     assert image.size == (90, 72)
     assert report['engine'] == 'megabuild' and report['ssaa'] == 2 and not report['chunky']['enabled']
+
+
+def test_chunky_scene_preserves_high_clip_and_world_camera(tmp_path, monkeypatch):
+    monkeypatch.setattr(mc.WorldReader, '_allocated_chunks', lambda *_: {(64, 65), (64, 64)})
+    path = tmp_path / 'scene.json'
+    write_scene(tmp_path, (1024, 1970, 1024, 1055, 2031, 1055),
+                {'eye': [1040, 2035, 1100], 'target': [1040, 2011, 1040], 'fov': 50},
+                path, width=800, height=400)
+    scene = json.loads(path.read_text())
+    assert (scene['yClipMin'], scene['yClipMax']) == (1970, 2032)
+    assert scene['chunkList'] == [[64, 64], [64, 65]]
+    assert scene['octreeImplementation'] == 'BIGPACKED'
+    assert scene['sky']['mode'] == 'GRADIENT'
+    assert scene['camera']['position'] == dict(x=1040, y=2035, z=1100)
+    assert scene['camera']['orientation']['yaw'] == pytest.approx(-np.pi / 2)
+    assert scene['camera']['orientation']['pitch'] > -np.pi / 2
+    assert 20 < scene['camera']['fov'] < 30
+
+
+@pytest.mark.parametrize('settings,heap,deadline', [({}, '8G', 600), (
+    {'CHUNKY_MEMORY': '384M', 'CHUNKY_TIMEOUT': '49'}, '384M', 49)])
+def test_chunky_heap_and_timeout_reach_both_cli_invocations(tmp_path, monkeypatch, jar, settings, heap, deadline):
+    from megabuild import chunky
+
+    for name in ('CHUNKY_MEMORY', 'CHUNKY_TIMEOUT'):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in settings.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(chunky, '_launch_args', lambda _: ['chunky'])
+    monkeypatch.setattr(mc.WorldReader, '_allocated_chunks', lambda *_: {(0, 0)})
+    commands = []
+
+    def fake_run(args, *, timeout, **options):
+        commands.append((args, timeout))
+        if '-snapshot' in args:
+            image = Image.new('RGB', (40, 24), 'skyblue')
+            image.paste((255, 255, 255), (7, 5, 31, 19))
+            image.save(args[-1])
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(chunky.subprocess, 'run', fake_run)
+    world = tmp_path / 'world'
+    world.mkdir()
+    result = render_chunky(world, (0, 0, 0, 15, 100, 15),
+                           {'eye': [25, 85, 25], 'target': [4, 55, 4], 'fov': 40},
+                           tmp_path / 'chunky', java='java', client_jar=jar,
+                           width=40, height=24, jar=jar)
+    assert result.enabled
+    assert len(commands) == 2
+    assert all(f'-Xmx{heap}' in args and timeout == deadline for args, timeout in commands)
+    assert '-reload-chunks' not in commands[0][0]
 
 
 def test_packed_section_palette_sizes_all_round_trip():

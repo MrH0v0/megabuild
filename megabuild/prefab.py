@@ -107,6 +107,52 @@ def _coordinates(value):
     return tuple(map(int, value))
 
 
+def voxel_recipe(patch):
+    """Serialize an offline producer's patch as safe, declarative voxel data."""
+    sections = []
+    for part in patch:
+        ids = part.ids.ravel()
+        starts = np.r_[0, np.flatnonzero(ids[1:] != ids[:-1]) + 1]
+        lengths = np.diff(np.r_[starts, ids.size])
+        runs = [(int(n), -1 if ids[i] == UNSET else int(ids[i])) for i, n in zip(starts, lengths)]
+        sections.append({'section': (part.cx, part.sy, part.cz), 'runs': runs})
+    return {'voxels': {'palette': patch.palette.states, 'sections': sections,
+                       'supports': [(x, y, z) for (x, z), y in patch.supports.items()],
+                       'features': patch.features}}
+
+
+def patch_from_voxels(spec):
+    if not isinstance(spec, dict) or not spec.keys() <= {'boxes', 'blocks', 'palette', 'sections',
+                                                        'supports', 'features'}:
+        raise ValueError('Voxel recipes accept boxes, blocks, palette, sections, supports and features')
+    patch = VoxelPatch()
+    palette = spec.get('palette', ())
+    remap = [patch.palette.id(state) for state in palette]
+    for record in spec.get('sections', ()):
+        key = _coordinates(record['section'])
+        if key in patch.sections:
+            raise ValueError(f'Duplicate voxel section {key}')
+        runs = record['runs']
+        if (any(type(n) is not int or type(i) is not int or n <= 0 or not -1 <= i < len(remap)
+                for n, i in runs) or sum(n for n, _ in runs) != 4096):
+            raise ValueError('Expected 4096 cells per section using valid palette indices or -1')
+        ids = np.repeat(np.array([UNSET if i == -1 else remap[i] for _, i in runs], np.uint16),
+                        [n for n, _ in runs]).reshape((16, 16, 16))
+        section = SparseSection(*key, ids)
+        patch.sections[key] = section.ids
+    for box in spec.get('boxes', ()):
+        patch.paint(box['bounds'], box['state'])
+    for x, y, z, state in spec.get('blocks', ()):
+        patch.put(*_coordinates((x, y, z)), state)
+    for point in spec.get('supports', ()):
+        x, y, z = _coordinates(point)
+        if patch.state(x, y, z) in (None, 'minecraft:air'):
+            raise ValueError('Prefab support points must refer to solid voxels')
+        patch.support(x, y, z)
+    patch.features.extend(spec.get('features', ()))
+    return patch
+
+
 @dataclass(slots=True)
 class Prefab:
     patch: VoxelPatch
@@ -218,8 +264,21 @@ class Assembler:
     def _offset(part, delta):
         return part.cx * 16 + delta[0], part.sy * 16 + delta[1], part.cz * 16 + delta[2]
 
+    def cut_stairway(self, start, end, width, *, headroom=4, shoulder=2, materials=None):
+        from .grammar import WHITE, grounded_stairway
+        from .terrain import cut_stair_clearance
+
+        if self.terrain is None:
+            raise ValueError('Stairway cuts require a terrain field')
+        flight = grounded_stairway(start, end, width, self.terrain, materials=materials or WHITE,
+                                   palette=self.patch.palette)
+        cut_stair_clearance(flight, self.terrain, flight.features[0], headroom=headroom,
+                            shoulder=shoulder, retaining=(materials or WHITE).rib)
+        return self.place(Prefab(flight), (0, 0, 0), strategy='carve_air', grounded=False)
+
     def place(self, prefab, at, *, turns=0, mirror=None, palette_swap=None,
-              strategy='overwrite', grounded=True, base_materials=('stone_bricks', 'andesite', 'cobblestone')):
+              strategy='overwrite', grounded=True, base_materials=('stone_bricks', 'andesite', 'cobblestone'),
+              cut=None):
         if strategy not in ('overwrite', 'keep_solid', 'carve_air'):
             raise ValueError(f'Unknown patch conflict strategy {strategy!r}')
         x, y, z = at
@@ -231,6 +290,10 @@ class Assembler:
         at = _coordinates((x, y, z))
         if turns or mirror is not None:
             prefab = prefab.transformed(turns, mirror)
+        if cut is not None and (self.terrain is None or not isinstance(cut, dict)
+                                or not cut.keys() <= {'headroom', 'shoulder', 'retaining'}
+                                or not any(f['kind'] == 'stairs' and 'treads' in f for f in prefab.patch.features)):
+            raise ValueError('Road cuts require terrain and a prefab with registered stair cross-sections')
         delta = tuple(a - b for a, b in zip(at, prefab.anchor))
 
         def move(point):
@@ -242,9 +305,13 @@ class Assembler:
             block_y(bounds[4] + delta[1])
         if grounded and self.terrain is not None:
             supports = VoxelPatch(self.patch.palette)
-            for (x, z), y in prefab.patch.inferred_supports().items():
-                supports.support(*move((x, y, z)))
-            layer = ground_skirt(supports, self.terrain, base_materials)
+            contacts = {(x + delta[0], z + delta[2]): y + delta[1]
+                        for (x, z), y in prefab.patch.inferred_supports().items()}
+            if prefab.patch.supports:
+                supports.supports.update(contacts)
+                layer = ground_skirt(supports, self.terrain, base_materials)
+            else:
+                layer = ground_skirt(supports, self.terrain, base_materials, contacts=contacts)
             for part in layer:
                 self.foundations.write(self._offset(part, (0, 0, 0)), part.ids, 'keep_solid')
 
@@ -261,7 +328,14 @@ class Assembler:
             lx, ly, lz = self._offset(part, delta)
             first, last = int(levels[0]), int(levels[-1])
             self.patch.write((lx, ly + first, lz), mapping[part.ids[:, first:last + 1, :]], strategy)
-        self.patch.features.extend(_move_features(prefab.patch.features, move))
+        features = list(_move_features(prefab.patch.features, move))
+        if cut is not None:
+            from .terrain import cut_stair_clearance
+
+            for feature in features:
+                if feature['kind'] == 'stairs':
+                    cut_stair_clearance(self.patch, self.terrain, feature, **cut)
+        self.patch.features.extend(features)
         return {name: move(point) for name, point in prefab.ports.items()}
 
     def grid(self, prefab, start, *, columns, rows, spacing, **options):

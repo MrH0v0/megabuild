@@ -382,7 +382,7 @@ class _Facades:
         if (any(stem in base for stem in _WALL_STEMS) or base.endswith(
                 ('_stairs', '_slab', '_door', '_pane', '_planks', '_wall', '_copper', '_glass',
                  '_fence', '_tiles', '_tile')) or base in {'glass', 'iron_bars', 'lapis_block', 'gold_block',
-                                                       'bone_block', 'polished_andesite'}):
+                                                       'bone_block', 'polished_andesite', 'copper_block'}):
             return 1
         return 5
 
