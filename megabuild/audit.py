@@ -17,7 +17,8 @@ DECORATIONS = ('water', 'lava', 'lantern', 'soul_lantern', 'chain', 'iron_chain'
 _VIEWS = (('west', 0, -1), ('east', 0, 1), ('north', 2, -1), ('south', 2, 1))
 _WALL_STEMS = ('quartz', 'diorite', 'calcite', 'stone_bricks', 'sandstone', 'concrete', 'terracotta',
                'bricks', 'smooth_stone', 'deepslate_tiles')
-_BARE_TERRAIN = frozenset(('stone', 'deepslate', 'tuff', 'andesite', 'diorite', 'granite', 'cobblestone',
+_BARE_TERRAIN = frozenset(('stone', 'deepslate', 'tuff', 'basalt', 'smooth_basalt',
+                           'andesite', 'diorite', 'granite', 'cobblestone',
                            'dirt', 'coarse_dirt', 'rooted_dirt', 'grass_block', 'gravel', 'sand', 'red_sand',
                            'bedrock', 'clay', 'podzol', 'mud', 'snow_block'))
 _COVERAGE_CLASSES = ('sky', 'building', 'bare_terrain', 'vegetation', 'water', 'other')
