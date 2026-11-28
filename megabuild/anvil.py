@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from numbers import Integral
 import os
+import gzip
 from pathlib import Path
 import re
 import struct
@@ -372,3 +373,134 @@ class _WorldEdit:
             raise ValueError(f'Linked region path is unavailable: {path}')
         if changes:
             _rewrite_region(path, rx, rz, changes, int(time.time()) if timestamp is None else timestamp)
+
+
+_NUMBER_SIZES = {nbt.TAG_BYTE: 1, nbt.TAG_SHORT: 2, nbt.TAG_INT: 4, nbt.TAG_LONG: 8,
+                 nbt.TAG_FLOAT: 4, nbt.TAG_DOUBLE: 8}
+_ARRAY_SIZES = {nbt.TAG_BYTE_ARRAY: 1, nbt.TAG_INT_ARRAY: 4, nbt.TAG_LONG_ARRAY: 8}
+_EMPTY_BLOCK_STATES = nbt.dumps(_AIR_STATES)[3:]
+_VOID_BIOME = nbt.Compound(palette=nbt.List(nbt.TAG_STRING, ['minecraft:the_void']))
+_AIR_SECTION_TAIL = nbt.dumps(nbt.Compound(block_states=_AIR_STATES, biomes=_VOID_BIOME))[3:]
+_AIR_SECTION_HEAD = nbt.dumps(nbt.Compound(Y=nbt.Byte(0)))[3:-2]
+_NATIVE_AIR_SECTION = nbt.dumps(nbt.Compound(block_states=_AIR_STATES, biomes=_VOID_BIOME, Y=nbt.Byte(0)))[3:-2]
+_LIT_AIR_HEAD = nbt.dumps(nbt.Compound(block_states=_AIR_STATES, SkyLight=nbt.ByteArray(bytes(2048))))[3:-2049]
+_LIT_AIR_TAIL = nbt.dumps(nbt.Compound(biomes=_VOID_BIOME, Y=nbt.Byte(0)))[3:-2]
+_READ_TYPES = {fmt: struct.Struct('>' + fmt) for fmt in ('b', 'B', 'h', 'H', 'i', 'q', 'f', 'd')}
+
+
+class _GeometryTags(nbt._R):
+    """Read block-state tags and skip lighting, biomes, entity and world metadata."""
+
+    def u(self, fmt):
+        parser = _READ_TYPES[fmt]
+        value = parser.unpack_from(self.b, self.p)[0]
+        self.p += parser.size
+        return value
+
+    def tags(self):
+        while tag := self.u('B'):
+            yield tag, self.take(self.u('H'))
+
+    def skip_bytes(self, size):
+        if size < 0 or self.p + size > len(self.b):
+            raise ValueError('Truncated geometry NBT')
+        self.p += size
+
+    def skip(self, tag):
+        if tag in _NUMBER_SIZES:
+            self.skip_bytes(_NUMBER_SIZES[tag])
+        elif tag in _ARRAY_SIZES:
+            self.skip_bytes(self.u('i') * _ARRAY_SIZES[tag])
+        elif tag == nbt.TAG_STRING:
+            self.skip_bytes(self.u('H'))
+        elif tag == nbt.TAG_LIST:
+            item, count = self.u('B'), self.u('i')
+            if item in _NUMBER_SIZES:
+                self.skip_bytes(count * _NUMBER_SIZES[item])
+            else:
+                if count < 0:
+                    raise ValueError('Negative geometry NBT list length')
+                for _ in range(count):
+                    self.skip(item)
+        elif tag == nbt.TAG_COMPOUND:
+            for item, _ in self.tags():
+                self.skip(item)
+        else:
+            raise ValueError(f'Unexpected geometry NBT tag {tag}')
+
+    def skip_air_section(self):
+        pos = self.p
+        if self.b.startswith(_AIR_SECTION_HEAD, pos):
+            after_y = pos + len(_AIR_SECTION_HEAD) + 1
+            if self.b.startswith(_AIR_SECTION_TAIL, after_y):
+                self.p = after_y + len(_AIR_SECTION_TAIL)
+                return True
+        elif self.b.startswith(_NATIVE_AIR_SECTION, pos):
+            after = pos + len(_NATIVE_AIR_SECTION) + 2
+            if after <= len(self.b) and self.b[after - 1] == 0:
+                self.p = after
+                return True
+        elif self.b.startswith(_LIT_AIR_HEAD, pos):
+            after_light = pos + len(_LIT_AIR_HEAD) + 2048
+            after = after_light + len(_LIT_AIR_TAIL) + 2
+            if (self.b.startswith(_LIT_AIR_TAIL, after_light) and after <= len(self.b)
+                    and self.b[after - 1] == 0):
+                self.p = after
+                return True
+        return False
+
+    def chunk(self):
+        if self.u('B') != nbt.TAG_COMPOUND:
+            raise ValueError('Expected a compound chunk root')
+        self.skip_bytes(self.u('H'))
+        result = {'sections': []}
+        for tag, name in self.tags():
+            if tag == nbt.TAG_INT and name == b'yPos':
+                result['yPos'] = self.u('i')
+            elif tag == nbt.TAG_LIST and name == b'sections':
+                item, count = self.u('B'), self.u('i')
+                if count < 0 or (count and item != nbt.TAG_COMPOUND):
+                    raise ValueError('Invalid chunk section list')
+                for _ in range(count):
+                    if self.skip_air_section():
+                        continue
+                    y, states = None, None
+                    for part, key in self.tags():
+                        if part == nbt.TAG_BYTE and key == b'Y':
+                            y = self.u('b')
+                        elif part == nbt.TAG_COMPOUND and key == b'block_states':
+                            if self.b.startswith(_EMPTY_BLOCK_STATES, self.p):
+                                self.p += len(_EMPTY_BLOCK_STATES)
+                            else:
+                                states = self.payload(part)
+                        else:
+                            self.skip(part)
+                    if states is not None:
+                        if y is None:
+                            raise ValueError('Chunk section has no Y position')
+                        result['sections'].append({'Y': y, 'block_states': states})
+            else:
+                self.skip(tag)
+        return result
+
+
+class GeometryReader(mc.WorldReader):
+    """The legacy reader's sparse iterator with a block-only disk decoder."""
+
+    def _read_chunk(self, path, cx, cz):
+        try:
+            payload = nbt.chunk_payload(path, cx, cz)
+        except FileNotFoundError:
+            return None
+        if payload is None:
+            return None
+        compression = payload[0]
+        if compression == 2:
+            data = zlib.decompress(payload[1:])
+        elif compression == 1:
+            data = gzip.decompress(payload[1:])
+        elif compression == 3:
+            data = payload[1:]
+        else:
+            raise ValueError(f'Unsupported geometry chunk compression {compression}')
+        return _GeometryTags(data).chunk()
