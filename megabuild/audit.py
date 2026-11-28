@@ -1,7 +1,7 @@
 """Deterministic site audits using streamed section geometry and explicit build intents."""
 from __future__ import annotations
 
-from collections import defaultdict, OrderedDict
+from collections import Counter, defaultdict, OrderedDict
 from functools import lru_cache
 from itertools import product
 import math
@@ -17,11 +17,25 @@ DECORATIONS = ('water', 'lava', 'lantern', 'soul_lantern', 'chain', 'iron_chain'
 _VIEWS = (('west', 0, -1), ('east', 0, 1), ('north', 2, -1), ('south', 2, 1))
 _WALL_STEMS = ('quartz', 'diorite', 'calcite', 'stone_bricks', 'sandstone', 'concrete', 'terracotta',
                'bricks', 'smooth_stone', 'deepslate_tiles')
+_BARE_TERRAIN = frozenset(('stone', 'deepslate', 'tuff', 'andesite', 'diorite', 'granite', 'cobblestone',
+                           'dirt', 'coarse_dirt', 'rooted_dirt', 'grass_block', 'gravel', 'sand', 'red_sand',
+                           'bedrock', 'clay', 'podzol', 'mud', 'snow_block'))
+_COVERAGE_CLASSES = ('sky', 'building', 'bare_terrain', 'vegetation', 'water', 'other')
 
 
 @lru_cache(maxsize=8192)
 def _base(state):
     return state.partition('[')[0].removeprefix('minecraft:')
+
+
+@lru_cache(maxsize=4096)
+def _non_air_palette(palette):
+    return np.array([_base(state) not in _AIR for state in palette])
+
+
+@lru_cache(maxsize=4096)
+def _obstacle_palette(palette):
+    return np.array([_base(state) == 'barrier' or _base(state) not in _AIR for state in palette])
 
 
 def _union_box(a, b):
@@ -155,6 +169,13 @@ class _Source:
     def state(self, x, y, z):
         if self.patch is not None:
             return self.patch.state(x, y, z) or AIR
+        chunk = self._chunk(x, z)
+        if chunk is None or y >> 4 not in chunk[1]:
+            return AIR
+        ids, palette = chunk[1][y >> 4]
+        return palette[ids[y & 15, z & 15, x & 15]]
+
+    def _chunk(self, x, z):
         key = x >> 4, z >> 4
         if key not in self.cache:
             self.cache[key] = self.world.chunk(*key)
@@ -162,11 +183,31 @@ class _Source:
             if len(self.cache) > 32:
                 self.cache.popitem(last=False)
         self.cache.move_to_end(key)
-        chunk = self.cache[key]
-        if chunk is None or y >> 4 not in chunk[1]:
-            return AIR
-        ids, palette = chunk[1][y >> 4]
-        return palette[ids[y & 15, z & 15, x & 15]]
+        return self.cache[key]
+
+    def blocked_vertical(self, x, z, low, high):
+        chunk = None if self.patch is not None else self._chunk(x, z)
+        if self.patch is None and chunk is None:
+            return
+        for sy in range(low >> 4, (high >> 4) + 1):
+            start, stop = max(0, low - sy * 16), min(16, high - sy * 16 + 1)
+            if self.patch is not None:
+                ids = self.patch.sections.get((x >> 4, sy, z >> 4))
+                if ids is None:
+                    continue
+                palette = self.patch.palette.states
+                column = ids[x & 15, start:stop, z & 15]
+                column = np.where(column == UNSET, 0, column)
+            else:
+                section = chunk[1].get(sy)
+                if section is None:
+                    continue
+                ids, palette = section
+                column = ids[start:stop, z & 15, x & 15]
+            palette_mask = _obstacle_palette(tuple(palette))
+            if palette_mask.any():
+                for offset in np.flatnonzero(palette_mask[column]):
+                    yield x, sy * 16 + start + int(offset), z
 
     def gap(self, foot, floor, terrain, structural):
         x, y, z = foot
@@ -265,6 +306,7 @@ class _Connectivity:
         self.groups = _Groups()
         self.faces = {}
         self.cz = None
+        self.last_terrain = None
 
     def _grounded(self, mask, origin, bounds):
         x, y, z = origin
@@ -272,8 +314,9 @@ class _Connectivity:
             if mask[:, :max(0, self.support_y - y + 1), :].any():
                 return True
         if self.terrain is not None:
-            xx, yy, zz = np.ogrid[x:x + 16, y:y + 16, z:z + 16]
-            return bool((mask & (self.terrain.sdf(xx, yy, zz) <= 0)).any())
+            if self.last_terrain is None or self.last_terrain[0] != origin:
+                self.last_terrain = origin, self.terrain.solid_section(origin)
+            return bool((mask & self.last_terrain[1]).any())
         return False
 
     def _component(self, mask, origin):
@@ -321,8 +364,27 @@ class _Facades:
         for view, axis, _ in _VIEWS:
             shape = (y1 - y0 + 1, z1 - z0 + 1 if axis == 0 else x1 - x0 + 1)
             self.faces[view] = np.full(shape, np.iinfo(np.int32).min, dtype=np.int32), np.zeros(shape, np.uint16)
+        shape = (x1 - x0 + 1, z1 - z0 + 1)
+        self.faces['top'] = np.full(shape, np.iinfo(np.int32).min, dtype=np.int32), np.zeros(shape, np.uint16)
         self.materials = {AIR: 0}
         self.wall = [False]
+        self.coverage_class = [0]
+
+    @staticmethod
+    def _cover(base):
+        if base in _BARE_TERRAIN:
+            return 2
+        if (base.endswith(('_leaves', '_log', '_sapling', '_flower')) or
+                base in {'moss_block', 'short_grass', 'tall_grass', 'vine', 'fern'}):
+            return 3
+        if base == 'water':
+            return 4
+        if (any(stem in base for stem in _WALL_STEMS) or base.endswith(
+                ('_stairs', '_slab', '_door', '_pane', '_planks', '_wall', '_copper', '_glass',
+                 '_fence', '_tiles', '_tile')) or base in {'glass', 'iron_bars', 'lapis_block', 'gold_block',
+                                                       'bone_block', 'polished_andesite'}):
+            return 1
+        return 5
 
     def add(self, ids, origin, states):
         ids = ids.astype(np.uint16, copy=False)
@@ -336,6 +398,7 @@ class _Facades:
                 self.materials[base] = len(self.wall)
                 self.wall.append(any(stem in base for stem in _WALL_STEMS)
                                  and not base.endswith(('_stairs', '_slab', '_wall', '_pane')))
+                self.coverage_class.append(self._cover(base))
             state_ids.append(self.materials[base])
         slices, position = [], []
         for start, lo, hi in zip(origin, self.bounds[:3], self.bounds[3:]):
@@ -346,15 +409,18 @@ class _Facades:
         occupied = voxels != 0
         if not occupied.any():
             return
-        for view, axis, sign in _VIEWS:
+        for view, axis, sign in (*_VIEWS, ('top', 1, 1)):
             depth, material = self.faces[view]
             samples = occupied if sign < 0 else np.flip(occupied, axis)
             p = samples.argmax(axis=axis)
             if sign > 0:
                 p = voxels.shape[axis] - 1 - p
             surface = np.take_along_axis(voxels, np.expand_dims(p, axis), axis=axis).squeeze(axis)
-            orth = 2 - axis
-            rows, columns = position[1] - self.bounds[1], position[orth] - self.bounds[orth]
+            if axis == 1:
+                rows, columns = position[0] - self.bounds[0], position[2] - self.bounds[2]
+            else:
+                orth = 2 - axis
+                rows, columns = position[1] - self.bounds[1], position[orth] - self.bounds[orth]
             if axis == 2:
                 p, surface = p.T, surface.T
             area = np.s_[rows:rows + surface.shape[0], columns:columns + surface.shape[1]]
@@ -362,6 +428,38 @@ class _Facades:
             closest = (surface != 0) & (distance > depth[area])
             depth[area][closest] = distance[closest]
             material[area][closest] = surface[closest]
+
+    def coverage(self, span):
+        """Measure the first visible block in each top-down or elevation cell."""
+        views, exposed = {}, []
+        classes = np.asarray(self.coverage_class)
+        for view, axis, sign in (*_VIEWS, ('top', 1, 1)):
+            depth, material = self.faces[view]
+            surface = classes[material]
+            counts = np.bincount(surface.ravel(), minlength=len(_COVERAGE_CLASSES))
+            visible = int(counts[1:].sum())
+            views[view] = {'visible_cells': visible,
+                           'counts': dict(zip(_COVERAGE_CLASSES[1:], map(int, counts[1:]))),
+                           'building_share': int(counts[1]) / visible if visible else 0.0,
+                           'bare_terrain_share': int(counts[2]) / visible if visible else 0.0}
+            if span is None:
+                continue
+            area_size = 2 * span
+            for row in range(0, surface.shape[0] - area_size + 1, area_size):
+                for col in range(0, surface.shape[1] - area_size + 1, area_size):
+                    tile = np.s_[row:row + area_size, col:col + area_size]
+                    mask = surface[tile] == 2
+                    if mask.mean() < .9:
+                        continue
+                    lo, hi = list(self.bounds[:3]), list(self.bounds[:3])
+                    horizontal = (0, 2) if axis == 1 else (1, 2 - axis)
+                    for ax, start in zip(horizontal, (row, col)):
+                        lo[ax] += start
+                        hi[ax] = lo[ax] + area_size - 1
+                    elevations = depth[tile][mask] * sign
+                    lo[axis], hi[axis] = int(elevations.min()), int(elevations.max())
+                    exposed.append(_finding('exposed_terrain', lo + hi, view=view, surface_cells=int(mask.sum())))
+        return views, exposed
 
     def findings(self, span):
         results = []
@@ -401,39 +499,74 @@ class _Facades:
         return [_finding(kind, box, view=view) for (kind, view), boxes in merged.items() for box in boxes]
 
 
+def _clearance(source, spans):
+    for (x, low, z), (end_x, high, end_z) in spans:
+        if x != end_x or z != end_z or not MIN_Y <= low <= high <= MAX_Y:
+            raise ValueError('Clearance spans must be ordered vertical columns within the world')
+        yield from source.blocked_vertical(x, z, low, high)
+
+
+def _feature_error(kind, cells, feature, source=None):
+    cells = sorted(set(cells))
+    bounds = tuple(map(min, zip(*cells))) + tuple(map(max, zip(*cells)))
+    details = {'feature': feature.get('name', feature['kind']), 'voxel_count': len(cells),
+               'first_cells': [list(cell) for cell in cells[:16]]}
+    if source is not None:
+        details['block_counts'] = dict(sorted(Counter(_base(source.state(*cell)) for cell in cells).items()))
+    return _finding(kind, bounds, **details)
+
+
+def _stair_walkable(cells, treads):
+    if len(treads) != len(cells):
+        raise ValueError('A stairway needs one tread cross-section per step')
+    for index, ((x, y, z), (a, b)) in enumerate(zip(cells, treads)):
+        x0, x1 = sorted((a[0], b[0]))
+        z0, z1 = sorted((a[2], b[2]))
+        if a[1] != y or b[1] != y or not (x0 <= x <= x1 and z0 <= z <= z1) or (x0 != x1 and z0 != z1):
+            raise ValueError('Each tread must be an axis-aligned cross-section through its step')
+        for neighbor in cells[max(0, index - 1):index] + cells[index + 1:index + 2]:
+            if (x0 != x1 and neighbor[0] != x) or (z0 != z1 and neighbor[2] != z):
+                raise ValueError('Tread cross-sections must be perpendicular to travel')
+        yield from ((xx, y, zz) for xx in range(x0, x1 + 1) for zz in range(z0, z1 + 1))
+
+
 def _features(source, features, structural):
     errors = []
     for feature in features:
         kind = feature['kind']
         cells = [tuple(map(int, cell)) for cell in feature['cells']]
+        spans = feature.get('clearance_spans', ())
         if kind == 'arch':
-            blocked = set()
-            for (x, low, z), (end_x, high, end_z) in feature.get('clearance_spans', ()):
-                if x != end_x or z != end_z or high < low:
-                    raise ValueError('Arch clearance spans must be ordered and vertical')
-                blocked.update((x, y, z) for y in range(low, high + 1) if _base(source.state(x, y, z)) not in _AIR)
-            blocked.update(cell for cell in cells if _base(source.state(*cell)) not in _AIR)
-            blocked = sorted(blocked)
+            if not spans:
+                if not cells:
+                    raise ValueError('An arch needs at least one clearance column')
+                errors.append(_feature_error('incomplete_arch_clearance', cells, feature))
+            blocked = set(_clearance(source, spans))
+            blocked.update(cell for cell in cells if _obstacle_palette((source.state(*cell),))[0])
+            if blocked:
+                errors.append(_feature_error('blocked_arch', blocked, feature, source))
         elif kind == 'stairs':
-            blocked = []
-            for i, (x, y, z) in enumerate(cells):
-                invalid = (not structural(source.state(x, y, z)) or not structural(source.state(x, y - 1, z))
-                           or any(_base(source.state(x, y + dy, z)) not in _AIR for dy in (1, 2)))
-                if i:
-                    px, py, pz = cells[i - 1]
-                    invalid |= abs(px - x) + abs(pz - z) != 1 or abs(py - y) > 1
-                if invalid:
-                    blocked.append((x, y, z))
-            for x, y, z in feature.get('landings', ()):
-                if not structural(source.state(x, y, z)):
-                    blocked.append((x, y, z))
+            if not cells:
+                raise ValueError('A stairway needs at least one step')
+            if 'treads' not in feature:
+                errors.append(_feature_error('incomplete_stairway_clearance', cells, feature))
+            walkable = list(_stair_walkable(cells, feature['treads'])) if 'treads' in feature else cells
+            headroom = feature.get('headroom', 4)
+            if type(headroom) is not int or headroom < 4:
+                raise ValueError('Stairway headroom must be at least four blocks')
+            blocked = set(_clearance(source, spans))
+            blocked.update(_clearance(source, (((x, y + 1, z), (x, y + headroom, z)) for x, y, z in walkable)))
+            if blocked:
+                errors.append(_feature_error('blocked_stairway', blocked, feature, source))
+            broken = {(x, y, z) for x, y, z in walkable
+                      if not structural(source.state(x, y, z)) or not structural(source.state(x, y - 1, z))}
+            broken.update(b for a, b in zip(cells, cells[1:]) if
+                          abs(a[0] - b[0]) + abs(a[2] - b[2]) != 1 or abs(a[1] - b[1]) > 1)
+            broken.update(tuple(point) for point in feature.get('landings', ()) if not structural(source.state(*point)))
+            if broken:
+                errors.append(_feature_error('broken_stairway', broken, feature))
         else:
             raise ValueError(f'Unknown geometry feature {kind!r}')
-        if blocked:
-            box = tuple(map(min, zip(*blocked))) + tuple(map(max, zip(*blocked)))
-            errors.append(_finding('blocked_arch' if kind == 'arch' else 'broken_stairway', box,
-                                   feature=feature.get('name', kind), voxel_count=len(blocked),
-                                   first_cells=[list(cell) for cell in blocked[:16]]))
     return errors
 
 
@@ -465,7 +598,9 @@ def audit(source, bounds, *, site=None, terrain=None, support_y=None, intents=()
     groups = _Connectivity(connectivity, terrain, support_y)
     facades = _Facades(scan) if facade_span is not None else None
     outside_groups = _Connectivity(6, None, None) if site is not None else None
-    n_sections, n_structural = 0, 0
+    n_sections, n_structural, n_non_air = 0, 0, 0
+    occupied_bounds = None
+    occupied_chunks = set()
     for origin, ids, palette in source.sections(scan):
         n_sections += 1
         if len(palette) == 1 and _base(palette[0]) in _AIR:
@@ -474,12 +609,21 @@ def audit(source, bounds, *, site=None, terrain=None, support_y=None, intents=()
         xx = np.ogrid[origin[0]:origin[0] + 16, origin[1]:origin[1] + 16, origin[2]:origin[2] + 16]
         for axis, coord in enumerate(xx):
             keep &= (coord >= scan[axis]) & (coord <= scan[axis + 3])
+        present = _non_air_palette(tuple(palette))[ids] & keep
+        if present.any():
+            n_non_air += int(present.sum())
+            occupied_chunks.add((origin[0] >> 4, origin[2] >> 4))
+            projections = [np.flatnonzero(present.any(axis=axes))
+                           for axes in ((1, 2), (0, 2), (0, 1))]
+            bbox = (tuple(start + int(p[0]) for start, p in zip(origin, projections))
+                    + tuple(start + int(p[-1]) for start, p in zip(origin, projections)))
+            occupied_bounds = bbox if occupied_bounds is None else _union_box(occupied_bounds, bbox)
         if outside_groups is not None:
             in_site = np.ones_like(keep) if declared is not None else np.zeros_like(keep)
             if declared is not None:
                 for axis, coord in enumerate(xx):
                     in_site &= (coord >= declared[axis]) & (coord <= declared[axis + 3])
-            outside = np.array([_base(state) not in _AIR for state in palette])[ids] & keep & ~in_site
+            outside = present & ~in_site
             if outside.any():
                 outside_groups.add(outside, origin)
         occupied = np.array([structural(state) for state in palette])[ids] & keep
@@ -505,8 +649,15 @@ def audit(source, bounds, *, site=None, terrain=None, support_y=None, intents=()
     errors.extend(_features(source, features, structural))
     errors.sort(key=lambda finding: (finding['kind'], finding['bbox']))
     warnings = facades.findings(facade_span) if facades is not None else []
+    coverage, exposed = facades.coverage(facade_span) if facades is not None else ({}, [])
+    warnings.extend(exposed)
     return {'passed': not errors, 'errors': errors, 'warnings': warnings,
             'closeup_cameras': [f['closeup_camera'] for f in (*errors, *warnings)],
+            'coverage': coverage,
             'stats': {'sections': n_sections, 'structural_voxels': n_structural, 'components': n_components,
+                      'non_air_voxels': n_non_air, 'occupied_chunks': len(occupied_chunks),
+                      'occupied_bounds': occupied_bounds,
                       'out_of_bounds': sum(f['voxel_count'] for f in errors if f['kind'] == 'out_of_bounds'),
-                      'floating_components': sum(f['kind'] == 'floating_component' for f in errors)}}
+                      'floating_components': sum(f['kind'] == 'floating_component' for f in errors),
+                      'blocked_stairway': sum(f['kind'] == 'blocked_stairway' for f in errors),
+                      'blocked_arch': sum(f['kind'] == 'blocked_arch' for f in errors)}}

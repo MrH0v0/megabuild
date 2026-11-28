@@ -266,21 +266,23 @@ def _stage(run, layout):
             (-28, -126, 0), (29, -122, 2), (-28, 97, 0), (25, 94, 0), (-37, 1, 0), (41, -2, 2)):
         _elevated(solids, assets['house'], x, z, turns=turn)
 
-    # The grade follows the terrain channel up to the entrance. It leaves two blocks of clean headroom.
+    # The grade follows the terrain channel up to the entrance.
     stairs = VoxelPatch(palette)
-    treads = []
+    steps, treads = [], []
     for a, b in zip(STAIR_ROUTE, STAIR_ROUTE[1:]):
         flight = g.grounded_stairway(xyz(*a), xyz(*b), 17, terrain=terrain, palette=palette)
-        cells = flight.features[0]['cells']
-        treads.extend(cells[1:] if treads else cells)
+        feature = flight.features[0]
+        start = 1 if steps else 0
+        steps.extend(feature['cells'][start:])
+        treads.extend(feature['treads'][start:])
         flight.features.clear()
         _merge(stairs, flight, (0, 0, 0))
-    for point in treads:
+    for point in steps:
         x, y, z = point
         solids.patch.paint((x - 7, y + 1, z, x + 7, y + 5, z), AIR)
     solids.patch.paint(bbox(-10, 124, 49, 10, 124, 66), 'quartz_bricks')
     solids.patch.paint(bbox(-16, 19, 186, 16, 19, 191), 'quartz_bricks')
-    stairs.features.append({'kind': 'stairs', 'cells': treads,
+    stairs.features.append({'kind': 'stairs', 'cells': steps, 'treads': treads,
                             'landings': [xyz(0, 19, 186), xyz(0, 124, 66)]})
     _merge(solids.patch, stairs, (0, 0, 0))
     # Plant only on known feet and keep the ramp and both framed portals open.

@@ -94,6 +94,8 @@ def _move_features(features, convert):
         moved['cells'] = [convert(p) for p in item['cells']]
         if 'clearance_spans' in item:
             moved['clearance_spans'] = [(convert(a), convert(b)) for a, b in item['clearance_spans']]
+        if 'treads' in item:
+            moved['treads'] = [(convert(a), convert(b)) for a, b in item['treads']]
         if 'landings' in item:
             moved['landings'] = [convert(p) for p in item['landings']]
         yield moved
