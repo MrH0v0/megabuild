@@ -1,0 +1,29 @@
+Traceback (most recent call last):
+  File "C:\Users\H\Desktop\宏伟巨筑\lab\lab.py", line 324, in <module>
+    main()
+  File "C:\Users\H\Desktop\宏伟巨筑\lab\lab.py", line 319, in main
+    print(start() if args.action == 'start' else stop() if args.action == 'stop'
+          ^^^^^^^
+  File "C:\Users\H\Desktop\宏伟巨筑\lab\lab.py", line 153, in start
+    raise RuntimeError('Dedicated server exited. See ' + str(SERVER / 'console.log')
+RuntimeError: Dedicated server exited. See C:\Users\H\Desktop\宏伟巨筑\mcserver\lab\toolchain-audit\instance\server\console.log
+[15:17:27] [Server thread/INFO]: Preparing spawn area: 0%
+[15:17:28] [Server thread/INFO]: Preparing spawn area: 0%
+[15:17:28] [Server thread/INFO]: Preparing spawn area: 0%
+[15:17:29] [Server thread/INFO]: Preparing spawn area: 0%
+[15:17:29] [Server thread/INFO]: Preparing spawn area: 0%
+[15:17:30] [Server thread/INFO]: Preparing spawn area: 0%
+[15:17:30] [Server thread/INFO]: Preparing spawn area: 0%
+[15:17:31] [Server thread/INFO]: Preparing spawn area: 0%
+[15:17:31] [Server thread/INFO]: Preparing spawn area: 0%
+[15:17:32] [Server thread/INFO]: Preparing spawn area: 0%
+[15:17:33] [Server thread/INFO]: Preparing spawn area: 0%
+[15:17:33] [Server thread/INFO]: Preparing spawn area: 0%
+[15:17:33] [Server thread/INFO]: Preparing spawn area: 0%
+[15:17:34] [Server thread/INFO]: Preparing spawn area: 0%
+[15:17:34] [Server thread/INFO]: Preparing spawn area: 0%
+[15:17:35] [Server thread/INFO]: Preparing spawn area: 0%
+[15:17:35] [Server thread/INFO]: Preparing spawn area: 0%
+[15:17:36] [Server thread/INFO]: Preparing spawn area: 0%
+[15:17:36] [Server thread/INFO]: Preparing spawn area: 0%
+[15:17:37] [Server thread/INFO]: Preparing spawn area: 0%

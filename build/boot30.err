@@ -1,0 +1,9 @@
+Traceback (most recent call last):
+  File "C:\Users\H\Desktop\宏伟巨筑\lab\lab.py", line 324, in <module>
+    main()
+  File "C:\Users\H\Desktop\宏伟巨筑\lab\lab.py", line 319, in main
+    print(start() if args.action == 'start' else stop() if args.action == 'stop'
+          ^^^^^^^
+  File "C:\Users\H\Desktop\宏伟巨筑\lab\lab.py", line 161, in start
+    raise TimeoutError(f'Dedicated server PID {proc.pid} has not opened RCON. See server/console.log.')
+TimeoutError: Dedicated server PID 89704 has not opened RCON. See server/console.log.
