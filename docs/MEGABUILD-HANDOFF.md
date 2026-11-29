@@ -72,6 +72,13 @@ Megabuild 面向 Minecraft Java 26.3 的千格级白石山城。用稀疏 sectio
 - `mega_prefab_save` 支持 `columned_portico`、`bracket_balcony`、`gothic_parapet`、`ceremonial_arch`、`royal_dome` 和 `court_complex`。材质可用 `"warm_white"` 或自行传 `Masonry` 参数。皇家穹顶用青金石、蓝混凝土、金块与铜肋。
 - 自定义资产可提交 `recipe: {"voxels": {"boxes": [{"bounds": [0,0,0,8,1,8], "state": "sandstone"}], "blocks": [[4,1,8,"air"]]}}`。复杂脚本可在本地生成 `VoxelPatch` 并用 `voxel_recipe(patch)` 编码区段。体素数据可作为组合资产的子件，净空登记随子件变换，组合整体根据合成后的脚位推断承重。单件可以显式登记 `supports`，保存时可填写资产锚点和连接口。入库仍须生成四向转台并通过几何体检，再显式 `accept`。
 
+## 极坐标路网与合围街块
+
+- 在 Python 中用 `megabuild.urban.PolarPlan` 指定 `center`、从内到外的 `rings`、至少两条不同方向的 `radials`、道路宽度和期望的 `parcel_frontage`。方向以弧度表示，从正 X 向正 Z 转动。`scale` 拉伸环路坐标系，`taper` 可让轮廓沿 Z 渐收，`shoulder` 调整两端与中段之间的曲线饱满度。`radial_widths` 指定各条放射道的宽度，`sector_frontages` 指定各道至下一道之间的期望街块面宽。用 `plan.point(radius, bearing)` 把极坐标映射回世界坐标。`RoundPlaza(x, z, radius)` 使用真实世界坐标和半径，适合在环路与放射道交会处留出圆形节点。
+- `sweep` 可沿半径逐渐弯转横向街线，南北中轴位置固定。栅格化和 `point` 使用同一坐标变换，便于在大道节点落位门楼、桥头和广场。
+- 将广播兼容的 X、Z 数组传给 `plan.raster(x, z)`。结果含环路、放射道、地块间小巷、广场、地块 ID，以及距两类地块边界的距离。地块 ID 随道路与广场切分，在道路和地块范围之外为负值。
+- `raster.perimeter_wings(wing_depth, stories=(2, 3, 4), floor_height=8, ridge_height=4)` 生成合围建筑和中庭的掩码、相对地面高度、立面与沿墙方向距离。沿墙距离可用来布窗、排券与错开屋面瓦缝。将建筑、中庭、水景和道路按掩码写入独立的稀疏层。路网是平面规划，落盘时要接上各级地面、雕出完整的拱券净空，并复核阶梯接缝及承重。
+
 ## 复现实验
 
 ```powershell
