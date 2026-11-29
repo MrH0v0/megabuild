@@ -524,7 +524,7 @@ def protect_clearance(patch,groups):
                         ids[x%16,max(0,low-sy*16):min(16,high-sy*16+1),z%16]=UNSET
 
 
-def trim(folder):
+def trim(folder, *, layer_name='55_detached_trims'):
     """Remove detached plaster and rail fragments left at clipped lot boundaries."""
     findings=json.loads((folder/'audit.json').read_text(encoding='utf8'))['errors']
     patch=VoxelPatch()
@@ -567,7 +567,7 @@ def trim(folder):
         for point in candidates[0]:
             patch.put(*point,AIR)
     if patch.sections:
-        city.patch_layer(folder,'55_detached_trims',patch)
+        city.patch_layer(folder,layer_name,patch)
     processional_mosaic(folder)
 
 
@@ -612,7 +612,8 @@ def civic_greens(folder,land):
     city.patch_layer(folder,'56_boulevard_gardens',patch)
 
 
-def build(folder, *, masonry_only=False, quarters_only=False, terrain_only=False):
+def build(folder, *, masonry_only=False, quarters_only=False, terrain_only=False,
+          custom_gardens=None, include_cupolas=True):
     site=json.loads((folder/'site.json').read_text(encoding='utf8'))
     if tuple(site['bounds'])!=SITE:
         site['bounds']=SITE
@@ -637,10 +638,13 @@ def build(folder, *, masonry_only=False, quarters_only=False, terrain_only=False
     features=fortifications(land,patch)+viaducts(land,patch)
     gate_approach(land,patch)
     quadrant_forums(land,patch)
-    cupolas(land,patch)
+    if include_cupolas:
+        cupolas(land,patch)
     protect_clearance(patch,groups)
     city.patch_layer(folder,'53_water_and_fortification',patch)
     patch=VoxelPatch()
+    if custom_gardens is not None:
+        land.garden=custom_gardens
     parks(land,patch)
     protect_clearance(patch,{**groups,'53_water_and_fortification':features})
     city.patch_layer(folder,'54_gardens',patch)
@@ -672,6 +676,21 @@ def native_checks(folder):
             yield x,(low+high)//2,z
 
 
+def review(folder,mode,selected=(),*,extra_views=None,extra_light=None):
+    shot=('perspective',(37,322,421,0,180,300,69),city.box(-185,128,185,185,351,430))
+    oblique=('perspective',(54,1670,1140,0,225,4,59),None)
+    bridge_x,bridge_z=map(round,PLAN.point(534,2.31))
+    ravine=('perspective',(bridge_x-170,220,bridge_z-140,bridge_x+12,70,bridge_z-13,57),
+            city.box(-686,0,260,-310,315,596))
+    views={'plaza-detail':shot,'plan-oblique':oblique,'ravine-west':ravine}
+    views.update(extra_views or {})
+    light={'plan':{'elevation':66,'azimuth':151},
+           'plan-oblique':{'elevation':48,'azimuth':151}}
+    light.update(extra_light or {})
+    city.review(folder,mode,selected,final_light=True,extra_views=views,
+                view_light=light)
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action',choices=('build','terrain','quarters','masonry','audit','trim','greens','mosaic','gate',
@@ -683,15 +702,7 @@ def main():
     if not (folder/'site.json').is_file():
         parser.error('Provide an existing isolated worksite')
     if args.action in ('draft','software','chunky'):
-        shot=('perspective',(37,322,421,0,180,300,69),city.box(-185,128,185,185,351,430))
-        oblique=('perspective',(54,1670,1140,0,225,4,59),None)
-        bridge_x,bridge_z=map(round,PLAN.point(534,2.31))
-        ravine=('perspective',(bridge_x-170,220,bridge_z-140,bridge_x+12,70,bridge_z-13,57),
-                city.box(-686,0,260,-310,315,596))
-        city.review(folder,args.action,args.view or (),final_light=True,
-                    extra_views={'plaza-detail':shot,'plan-oblique':oblique,'ravine-west':ravine},
-                    view_light={'plan':{'elevation':66,'azimuth':151},
-                                'plan-oblique':{'elevation':48,'azimuth':151}})
+        review(folder,args.action,args.view or ())
     elif args.action in ('build','terrain','quarters','masonry'):
         build(folder,masonry_only=args.action=='masonry',quarters_only=args.action=='quarters',
               terrain_only=args.action=='terrain')
