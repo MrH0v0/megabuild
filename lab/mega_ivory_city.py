@@ -61,8 +61,9 @@ def shell(x, z, tier):
 
 class Ridge:
     """Precomputed cut-and-fill heights and carved arcades for an asymmetric mountain."""
-    def __init__(self):
-        x0, _, z0, x1, _, z1 = SITE
+    def __init__(self, bounds=SITE):
+        self.bounds = bounds
+        x0, _, z0, x1, _, z1 = bounds
         self.origin = x0, z0
         self.x = np.arange(x0-C, x1-C+1)[:, None]
         self.z = np.arange(z0-C, z1-C+1)[None, :]
@@ -115,7 +116,7 @@ class Ridge:
             'basalt[axis=y]', 'tuff', 'andesite', 'stone', 'gravel', 'moss_block', 'grass_block',
             'smooth_quartz', 'polished_diorite', 'quartz_bricks'))
         uniform = np.full((16,16,16), stone, np.uint16)
-        x0, _, z0, x1, _, z1 = SITE
+        x0, _, z0, x1, _, z1 = self.bounds
         for cx in range(x0>>4, (x1>>4)+1):
             for cz in range(z0>>4, (z1>>4)+1):
                 ax, az = cx*16, cz*16
@@ -183,7 +184,8 @@ def store(folder):
 
 
 def stage(folder, name, sections, palette, *, bounds=None):
-    if bounds and not all(SITE[i] <= bounds[i] <= bounds[i+3] <= SITE[i+3] for i in range(3)):
+    site = json.loads((folder/'site.json').read_text(encoding='utf-8'))['bounds']
+    if bounds and not all(site[i] <= bounds[i] <= bounds[i+3] <= site[i+3] for i in range(3)):
         raise ValueError(f'{name} has invalid site extent {bounds}')
     started = perf_counter()
     engine = store(folder)
@@ -970,7 +972,7 @@ def require_pass(report):
         raise ValueError('The final city has not passed its geometry, five-view coverage and facade gates')
 
 
-def review(folder,mode,selected=(), *, final_light=False):
+def review(folder,mode,selected=(), *, final_light=False, extra_views=None, view_light=None):
     views={name:(name,None,None) for name in ('south','north','east','west')}
     views['plan']=('top',None,None)
     views.update({
@@ -984,6 +986,7 @@ def review(folder,mode,selected=(), *, final_light=False):
       'processional-way':('perspective',(139,284,586, 0,196,363,57),box(-143,73,197,143,452,556)),
       'ravine-west':('perspective',(-660,377,561, -357,137,257,56),box(-640,18,105,-106 if final_light else -154,470,473)),
     })
+    views.update(extra_views or {})
     dawn={'north':318,'west':233,'royal-arch-north':319,'street-hero':147,'ravine-west':202}
     with client(folder/f'render-{mode}-mcp.log') as mcp:
         mcp.connect()
@@ -1000,6 +1003,7 @@ def review(folder,mode,selected=(), *, final_light=False):
             if final_light and name in ('path-traced','street-hero'):
                 sun.update(elevation=24 if name=='street-hero' else 27,
                            azimuth=103 if name=='street-hero' else 123)
+            sun.update((view_light or {}).get(name,{}))
             kwargs=dict(world_id=folder.name,name=f'draft-{name}' if mode=='draft' else name,view=view,sun=sun,
                         width=810 if mode=='draft' else 1550,height=570 if mode=='draft' else 1000)
             if shot:
@@ -1016,7 +1020,7 @@ def review(folder,mode,selected=(), *, final_light=False):
                 raise RuntimeError(result['chunky'])
 
 
-def finish(folder):
+def finish(folder, *, extra_points=()):
     report=json.loads((folder/'audit.json').read_text(encoding='utf-8'))
     require_pass(report)
     land=Ridge()
@@ -1024,7 +1028,7 @@ def finish(folder):
     spawn=xyz(0,83,528)
     if source.state(*spawn)!=AIR or source.state(spawn[0],82,spawn[2])==AIR:
         raise ValueError('Starting deck is invalid')
-    points={xyz(0,y,z) for z,y in ROUTE}
+    points={xyz(0,y,z) for z,y in ROUTE} | set(extra_points)
     for i,(ox,oz,rx,rz,_) in enumerate(TIERS):
         for bearing in range(0,360,22):
             angle=math.radians(bearing)
