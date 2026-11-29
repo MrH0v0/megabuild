@@ -38,6 +38,8 @@ $jobId = '复制输出中的 job_id'
 
 两个入口都沿用 `--write-air` 语义。持久入口在区块内合并相邻同材质体素，并使用 `strict` 放置。围栏、墙和玻璃板的连接状态需写进调色板。同步入口继续自动处理连接。正常取消保留已写入的方块。强制中断后的续跑可重放最后未确认的一批。[持久任务语义](../docs/BUILD-JOBS.md)
 
+断链与断电的恢复语义和实测数字也记在 [持久任务语义](../docs/BUILD-JOBS.md#lost-links-and-lost-power)。`& $labPython -X utf8 lab/job_outage_probe.py` 在独立世界上强行终止服务端两次（批中与保存窗口），并切断 RCON 链路一次，逐格核对续跑结果与票据集。
+
 `& $labPython -X utf8 lab/batch_recovery_probe.py` 会用独立世界验证 1,048,576 格和 8 种材质。探针按 8×4×8 材质单元生成样本，在真实写入应答与检查点之间终止批量进程。它逐格核对中断后的世界和续跑后的世界，重启后再次核对票据。计时及原始应答保存在 `mcserver/maintainer-audit/batch-recovery-*/`。
 
 ## 存档
@@ -62,6 +64,7 @@ python -m pytest -q
 & $labPython -X utf8 lab/smoke.py --tiles 10 --report smoke
 & $labPython -X utf8 lab/dsh_smoke.py
 & $labPython -X utf8 lab/batch_probe.py --tiles 12 --report batch-mixed-online
+& $labPython -X utf8 lab/job_outage_probe.py
 & $labPython -X utf8 lab/save_smoke.py
 & $labPython -X utf8 lab/render_probe.py wide --smoke-report smoke
 & $labPython -X utf8 lab/render_probe.py tall

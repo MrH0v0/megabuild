@@ -139,11 +139,18 @@ class RconError(Exception):
     pass
 
 
+class RconLinkError(RconError):
+    """The RCON transport failed: refused, reset, closed or timed out. The command may or may not have run."""
+
+
 class Rcon:
     """Minecraft RCON (Source RCON protocol). Incoming command max ~1446 bytes."""
 
     def __init__(self, host, port, password, timeout=10):
-        self.s = socket.create_connection((host, port), timeout=timeout)
+        try:
+            self.s = socket.create_connection((host, port), timeout=timeout)
+        except OSError as exc:
+            raise RconLinkError(f'RCON connection failed: {exc}') from exc
         self.next_id = 1
         try:
             self.s.settimeout(timeout)
@@ -167,7 +174,7 @@ class Rcon:
         while len(buf) < n:
             chunk = self.s.recv(n - len(buf))
             if not chunk:
-                raise RconError('connection closed')
+                raise RconLinkError('RCON connection closed')
             buf.extend(chunk)
         return buf
 
@@ -187,9 +194,9 @@ class Rcon:
         # Minecraft reads one packet per socket read, so never pipeline packets.
         # Vanilla splits replies at 4096 Java String units, not at 4096 UTF-8 bytes.
         timeout = self.s.gettimeout()
-        rid = self._send(2, cmd)
         out = []
         try:
+            rid = self._send(2, cmd)
             while True:
                 pid, _, body = self._recv()
                 if pid != rid:
@@ -198,11 +205,17 @@ class Rcon:
                 if len(body.encode('utf-16-le')) < 8192:
                     break
                 self.s.settimeout(0.5 if timeout is None else min(timeout, 0.5))
-        except socket.timeout:
+        except socket.timeout as exc:
             if not out:
-                raise
+                raise RconLinkError(f'RCON reply timed out: {exc}') from exc
+        except OSError as exc:
+            if not out:
+                raise RconLinkError(f'RCON link lost: {exc}') from exc
         finally:
-            self.s.settimeout(timeout)
+            try:
+                self.s.settimeout(timeout)
+            except OSError:
+                pass
         return ''.join(out)
 
     def close(self):
@@ -443,7 +456,7 @@ class loaded_area:
             try:
                 self._remove(r)
             except (OSError, RconError) as cleanup:
-                raise RconError(f'Chunk load failed and force-load cleanup also failed: {cleanup}')
+                raise type(cleanup)(f'Chunk load failed and force-load cleanup also failed: {cleanup}')
             raise
         finally:
             r.close()

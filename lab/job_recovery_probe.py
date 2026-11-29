@@ -54,11 +54,12 @@ mcp_server.main()
 
 
 @contextmanager
-def vanilla(mc, java, jar, logs, label, *, allow_forced_exit=False):
+def vanilla(mc, java, jar, logs, label, *, allow_forced_exit=False, jvm_options=()):
     flags = {'creationflags': subprocess.CREATE_NO_WINDOW} if os.name == 'nt' else {}
     with (logs / f'{label}.log').open('wb') as out:
         proc = subprocess.Popen(
-            [str(java), '-Xms512M', '-Xmx1536M', '-XX:ActiveProcessorCount=2', '-jar', str(jar), '--nogui'],
+            [str(java), '-Xms512M', '-Xmx1536M', '-XX:ActiveProcessorCount=2', *jvm_options,
+             '-jar', str(jar), '--nogui'],
             cwd=mc.SERVER_DIR, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, **flags,
         )
         try:

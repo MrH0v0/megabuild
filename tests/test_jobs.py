@@ -15,10 +15,14 @@ class Fixture:
         self.tickets = {(0, 0)}
         self.blocks = {}
         self.reject_flush = False
+        self.link_after = None
+        self.placed = 0
         self.commands = []
 
     def command(self, line):
         self.commands.append(line)
+        if self.link_after is not None and self.placed >= self.link_after:
+            raise mc.RconLinkError('RCON connection closed')
         args = line.split()
         if line == 'forceload query':
             if not self.tickets:
@@ -37,6 +41,7 @@ class Fixture:
             return 'Test passed. Count: 1'
         if args[0] == 'setblock':
             self.blocks[tuple(map(int, args[1:4]))] = args[4]
+            self.placed += 1
             return 'Changed the block'
         pytest.fail(f'Unexpected RCON command: {line}')
 
@@ -81,6 +86,24 @@ def test_unconfirmed_save_keeps_lease_and_checkpoints_only_after_retry(fixture):
     assert completed['checkpoint'] == 2 and not completed['ticket_cleanup_pending']
     assert server.tickets == {(0, 0)}
     assert server.blocks == {(0, 70, 0): 'stone', (16, 70, 0): 'gold_block'}
+
+
+def test_link_loss_keeps_the_job_resumable_instead_of_failed(fixture):
+    _, server, manager = fixture
+    server.link_after = 1
+    job_id = manager.start([{'from': [0, 70, 0], 'block': 'stone'},
+                            {'from': [16, 70, 0], 'block': 'gold_block'}])['job_id']
+    interrupted = await_state(manager, job_id, 'interrupted')
+    assert interrupted['checkpoint'] == 0 and interrupted['pending_until'] == 2
+    assert interrupted['ticket_cleanup_pending'] and 'closed' in interrupted['error']
+    assert server.tickets == {(0, 0), (1, 0)}
+
+    server.link_after = None
+    manager.resume(job_id)
+    completed = await_state(manager, job_id, 'completed')
+    assert completed['checkpoint'] == 2 and not completed['ticket_cleanup_pending']
+    assert server.blocks == {(0, 70, 0): 'stone', (16, 70, 0): 'gold_block'}
+    assert server.tickets == {(0, 0)}
 
 
 def test_replaced_world_does_not_receive_recovery_commands(fixture, monkeypatch):
