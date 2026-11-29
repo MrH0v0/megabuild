@@ -184,7 +184,7 @@ def assign_sites(centers):
     return assigned
 
 
-def design(land):
+def design(land, *, public_reserve=None):
     grid=land.grid
     available=(grid.parcel>=0)&~land.locked&(grid.radius>230)&(land.height>=1)
     shape=grid.radius.shape
@@ -241,11 +241,19 @@ def design(land):
         if np.any(m.wall):
             counts[program.name.lower()]+=1
     buildings=wall>0
+    if public_reserve is not None:
+        buildings &= ~public_reserve
     # Omit isolated raster tips before meshing; every kept cell has a shared
     # party wall or roof edge with at least one structurally adjacent cell.
     neighbors=sum(np.roll(buildings,shift,axis).astype(np.uint8) for axis in (0,1) for shift in (-1,1))
     buildings &= neighbors>0
     gardens=available&~buildings&~grid.pavement
+    if public_reserve is not None:
+        # Only courtyards allocated in a surviving building lot retain the
+        # small historic planting treatment. Public land uses its own design.
+        enclosed = np.unique(grid.parcel[buildings])
+        gardens &= ~public_reserve & (wall==0) & np.isin(grid.parcel,enclosed)
+        counts = Counter(Use(int(family[tuple(parcels[pid][0])])).name.lower() for pid in enclosed)
     return District(wall,top,form,ribs,partition,family,along,tone,buildings,gardens,counts)
 
 
