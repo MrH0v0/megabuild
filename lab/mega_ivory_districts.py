@@ -362,16 +362,18 @@ def masonry_sections(land,model,palette):
                 yield SparseSection(cx,sy,cz,result)
 
 
-def build(folder):
+def build(folder, *, public_realm=False):
     from lab import mega_ivory_urban as urban
     from lab.mega_ivory_city import stage, store
 
     land=urban.RingTerrain()
-    model=design(land)
+    realm = designed_public_realm(land) if public_realm else None
+    model=design(land,public_reserve=realm.reserved if realm is not None else None)
     engine=store(folder)
     # Keep the recorded historic core and detailed fortifications. The old
     # detached-trim marks refer to the retired uniform buildings.
-    for name in ('55_detached_trims','58_functional_buildings','59_detached_facade_trims'):
+    for name in ('55_detached_trims','58_functional_buildings','59_detached_facade_trims',
+                 '60_gardens_water_and_thresholds','61_public_realm_trims'):
         engine.replace_layer(name,iter(()),Palette())
     background=copy(land)
     background.building=np.zeros_like(land.building)
@@ -383,6 +385,19 @@ def build(folder):
     urban.build(folder,masonry_only=True,custom_gardens=model.gardens,include_cupolas=False)
     palette=Palette()
     stage(folder,'58_functional_buildings',masonry_sections(land,model,palette),palette)
+    if realm is not None:
+        from lab.mega_ivory_city import patch_layer
+        from lab.mega_ivory_public_realm import ground_report, landscape_patch
+
+        patch_layer(folder,'60_gardens_water_and_thresholds',landscape_patch(land,realm))
+        ground = ground_report(realm,model.buildings,model.gardens)
+        ground.update({
+            'pools': [[int(land.origin[0] + x), int(land.height[x,z]), int(land.origin[1] + z)]
+                      for x,z in realm.pools],
+            'pergolas': len(realm.shelters),
+        })
+        _json(folder/'functional-coverage.json',ground)
+        print(ground,flush=True)
     eligible=(land.grid.radius>=226)&(land.grid.radius<=508)&~land.locked
     breakdown={use.name.lower():int((model.buildings&(model.family==use)).sum()) for use in Use}
     report={'building_programs':dict(model.counts),'roof_by_program':breakdown,
@@ -413,11 +428,31 @@ PROGRAM_VIEWS = {
 }
 
 
-def native_checks():
+def designed_public_realm(land):
+    from lab.mega_ivory_public_realm import reserve_public_realm
+    from lab.mega_ivory_urban import PLAN
+
+    return reserve_public_realm(land,PLAN.radials,PLAN.radial_widths)
+
+
+PUBLIC_VIEWS = {
+    'water-gardens': ((569,192,248,543,85,224,51),(435,63,110,644,240,363)),
+    'district-transition': ((-650,344,209,-470,130,33,56),(-675,75,-145,-325,335,224)),
+    'garden-pergolas': ((298,239,-526,174,134,-449,50),(60,75,-569,339,340,-309)),
+}
+
+
+def native_checks(*, public_realm=False):
     from lab.mega_ivory_urban import C, RingTerrain
 
     land=RingTerrain()
-    model=design(land)
+    realm = designed_public_realm(land) if public_realm else None
+    model=design(land,public_reserve=realm.reserved if realm is not None else None)
+    if realm is not None:
+        for x,z in realm.pools:
+            y = int(land.height[x,z])
+            yield x+land.origin[0],y,z+land.origin[1]+4
+            yield x+land.origin[0],y+4,z+land.origin[1]
     for use,(_,shot,_) in PROGRAM_VIEWS.items():
         x,z=shot[3]+C,shot[5]+C
         cells=np.argwhere(model.buildings&(model.family==use))
@@ -436,6 +471,7 @@ def main():
     parser.add_argument('action',choices=('build','audit','trim','gate','draft','software','chunky','finish'))
     parser.add_argument('--id',required=True)
     parser.add_argument('--view',nargs='+')
+    parser.add_argument('--public-realm', action='store_true', help='Build the garden and water court plan')
     args=parser.parse_args()
     folder=AUDIT/Path(args.id).name
     if not (folder/'site.json').is_file():
@@ -444,18 +480,23 @@ def main():
     from lab.mega_ivory_city import box, check, finish
 
     if args.action=='build':
-        build(folder)
+        build(folder,public_realm=args.public_realm)
     elif args.action in ('audit','gate'):
         check(folder,args.action=='gate')
     elif args.action=='trim':
-        urban.trim(folder,layer_name='59_detached_facade_trims')
+        trim_layer='61_public_realm_trims' if args.public_realm else '59_detached_facade_trims'
+        urban.trim(folder,layer_name=trim_layer)
     elif args.action=='finish':
-        finish(folder,extra_points=(*urban.native_checks(folder),*native_checks()))
+        finish(folder,extra_points=(*urban.native_checks(folder),*native_checks(public_realm=args.public_realm)))
     else:
         views={name:('perspective',shot,box(*bounds)) for name,shot,bounds in PROGRAM_VIEWS.values()}
         views['plan-oblique']=('perspective',(54,1670,1140,0,215,75,59),None)
+        if args.public_realm:
+            views.update({name:('perspective',shot,box(*bounds)) for name,(shot,bounds) in PUBLIC_VIEWS.items()})
         light={}
-        for name,shot,_ in PROGRAM_VIEWS.values():
+        for name,(_,shot,_) in views.items():
+            if name=='plan-oblique':
+                continue
             azimuth=math.degrees(math.atan2(shot[0]-shot[3],shot[5]-shot[2]))
             light[name]={'elevation':44,'azimuth':(azimuth-21)%360}
         urban.review(folder,args.action,args.view or (),extra_views=views,extra_light=light)
