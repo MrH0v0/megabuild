@@ -1,0 +1,21 @@
+Traceback (most recent call last):
+  File "C:\Users\H\Desktop\宏伟巨筑\lab\lab.py", line 112, in offline_world
+    msvcrt.locking(handle.fileno(), msvcrt.LK_NBRLCK, 1)
+PermissionError: [Errno 13] Permission denied
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "C:\Users\H\Desktop\宏伟巨筑\lab\lab.py", line 324, in <module>
+    main()
+  File "C:\Users\H\Desktop\宏伟巨筑\lab\lab.py", line 319, in main
+    print(start() if args.action == 'start' else stop() if args.action == 'stop'
+          ^^^^^^^
+  File "C:\Users\H\Desktop\宏伟巨筑\lab\lab.py", line 137, in start
+    with offline_world(WORLD):
+  File "C:\Users\H\AppData\Local\Programs\Python\Python311\Lib\contextlib.py", line 137, in __enter__
+    return next(self.gen)
+           ^^^^^^^^^^^^^^
+  File "C:\Users\H\Desktop\宏伟巨筑\lab\lab.py", line 114, in offline_world
+    raise RuntimeError(f'World is in use: {world}') from exc
+RuntimeError: World is in use: C:\Users\H\Desktop\宏伟巨筑\mcserver\lab\toolchain-audit\instance\server\world
