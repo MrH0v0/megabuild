@@ -475,7 +475,7 @@ def load_library(folder):
     return load
 
 
-def paving(land):
+def paving(land, *, weathered=False):
     patch=VoxelPatch()
     x0,_,z0,x1,_,z1=SITE
     for i,(ox,oz,rx,rz,top) in enumerate(TIERS):
@@ -486,8 +486,13 @@ def paving(land):
             path=np.sin((x-C)/39+np.sin((z-C)/55)+i*.7)+.30*np.cos((z-C)/31+i)
             curved=(abs(path)<.16)|(abs(edge-8)<2.4)|(abs(edge-32-8*np.sin(9*angle))<1.8)
             return active[:,None,:], curved
-        patch.paint((x0,top,z0,x1,top,z1),'calcite',lambda x,y,z:pattern(x,z)[0])
-        patch.paint((x0,top,z0,x1,top,z1),'polished_diorite',lambda x,y,z:pattern(x,z)[0]&pattern(x,z)[1])
+        base = 'polished_andesite' if weathered else 'calcite'
+        area=(x0,top,z0,x1,top,z1)
+        patch.paint(area,base,lambda x,y,z:pattern(x,z)[0])
+        patch.paint(area,'polished_diorite',lambda x,y,z:pattern(x,z)[0]&pattern(x,z)[1])
+        if weathered:
+            patch.paint(area,'smooth_sandstone',lambda x,y,z:pattern(x,z)[0]&pattern(x,z)[1]&
+                        (((x+z//3)//5) % 17 == 0))
     return patch
 
 
@@ -786,7 +791,7 @@ def portal_reveals(patch):
                 facing(148,152,y,y+1,z-6,z+6,'polished_diorite')
 
 
-def polish(folder):
+def polish(folder, *, shoreline=quays):
     land=Ridge()
     source=_Source(folder/'server'/'world')
     patch=VoxelPatch()
@@ -808,7 +813,7 @@ def polish(folder):
                             'minecraft:quartz_bricks','minecraft:calcite',
                             'minecraft:smooth_quartz','minecraft:polished_diorite'}:
                         patch.put(i,j,k,'air')
-    quays(patch,land)
+    shoreline(patch,land)
     bridge_approaches(patch,land)
     portal_reveals(patch)
     groups=json.loads((folder/'features.json').read_text(encoding='utf-8'))
@@ -821,13 +826,13 @@ def polish(folder):
 
 
 
-def landscape(folder):
+def landscape(folder, land=None):
     name='50_water_and_groves'
     previous=folder/f'{name}-write.json'
     if previous.exists():
         previous.replace(folder/'draft-landscape-write.json')
         stage(folder,name,iter(()),Palette())
-    land=Ridge()
+    land=Ridge() if land is None else land
     source=_Source(folder/'server'/'world')
     p=VoxelPatch()
     rng=random.Random(45811)
@@ -965,7 +970,7 @@ def require_pass(report):
         raise ValueError('The final city has not passed its geometry, five-view coverage and facade gates')
 
 
-def review(folder,mode,selected=()):
+def review(folder,mode,selected=(), *, final_light=False):
     views={name:(name,None,None) for name in ('south','north','east','west')}
     views['plan']=('top',None,None)
     views.update({
@@ -977,7 +982,7 @@ def review(folder,mode,selected=()):
       'terrace-arch':('perspective',(57,357,348, 0,300,194,61),box(-160,170,122,170,577,333)),
       'district':('perspective',(590,367,489, 326,215,267,56),box(109,75,51,630,468,409)),
       'processional-way':('perspective',(139,284,586, 0,196,363,57),box(-143,73,197,143,452,556)),
-      'ravine-west':('perspective',(-660,377,561, -357,137,257,56),box(-640,18,105,-154,470,473)),
+      'ravine-west':('perspective',(-660,377,561, -357,137,257,56),box(-640,18,105,-106 if final_light else -154,470,473)),
     })
     dawn={'north':318,'west':233,'royal-arch-north':319,'street-hero':147,'ravine-west':202}
     with client(folder/f'render-{mode}-mcp.log') as mcp:
@@ -989,9 +994,12 @@ def review(folder,mode,selected=()):
                 continue
             if mode=='chunky' and name not in ('path-traced','street-hero'):
                 continue
-            if mode=='draft' and name not in ('south','plan','street-hero','royal-arch-south','terrace-arch','ravine-west'):
+            if mode=='draft' and not selected and name not in ('south','plan','street-hero','royal-arch-south','terrace-arch','ravine-west'):
                 continue
             sun={**SUN,'azimuth':dawn.get(name,131)}
+            if final_light and name in ('path-traced','street-hero'):
+                sun.update(elevation=24 if name=='street-hero' else 27,
+                           azimuth=103 if name=='street-hero' else 123)
             kwargs=dict(world_id=folder.name,name=f'draft-{name}' if mode=='draft' else name,view=view,sun=sun,
                         width=810 if mode=='draft' else 1550,height=570 if mode=='draft' else 1000)
             if shot:
@@ -1000,6 +1008,8 @@ def review(folder,mode,selected=()):
                 kwargs['bounds']=bounds
             if mode=='chunky':
                 kwargs.update(quality='final',use_chunky=True,spp=24)
+                if final_light:
+                    kwargs['exposure']=.75
             result=mcp.tool('mega_render',**kwargs)
             print(name,result['engine'],result['seconds'],result['image'],flush=True)
             if mode=='chunky' and result['engine']!='chunky':

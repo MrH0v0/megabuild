@@ -13,7 +13,7 @@ import time
 from . import grammar
 from .anvil import DATA_VERSION, MAX_Y, MIN_Y, AnvilWorld, Palette, canonical_state, nbt, worldfiles
 from .audit import audit
-from .chunky import final_render, render_chunky
+from .chunky import DEFAULT_EXPOSURE, final_render, render_chunky, validate_exposure
 from .geometry import VoxelPatch, box_bounds
 from .prefab import Assembler, Prefab, patch_from_voxels
 from .renderer import Light, Renderer, asset_turntable, camera_suite
@@ -246,7 +246,7 @@ class MegaBuild:
         return result
 
     def render(self, world_id, *, name, view='perspective', bounds=None, camera=None, width=1600, height=900,
-               quality='draft', use_chunky=False, spp=24, sun=None):
+               quality='draft', use_chunky=False, spp=24, sun=None, exposure=DEFAULT_EXPOSURE):
         lab = lab_config()
         folder = _folder(world_id)
         name = _name(name)
@@ -256,6 +256,7 @@ class MegaBuild:
             raise ValueError('Requested render dimensions must be between 1 and 4096')
         if not isinstance(spp, int) or not 1 <= spp <= 128:
             raise ValueError('Chunky sample count must be an integer from 1 to 128')
+        exposure = validate_exposure(exposure)
         declared = tuple(_read(folder / 'site.json')['bounds'])
         box = _bounds(bounds) if bounds is not None else declared
         if not _inside(box, declared):
@@ -273,7 +274,7 @@ class MegaBuild:
                 self.cached = None
                 out = folder / 'chunky' / f'{name}-{time.time_ns()}'
                 chunky = render_chunky(world, box, camera, out, java=lab.java(), client_jar=lab.CLIENT_JAR,
-                                       width=width, height=height, spp=spp, light=light)
+                                       width=width, height=height, spp=spp, light=light, exposure=exposure)
             index_start = time.perf_counter()
             if chunky is not None and chunky.enabled:
                 index_seconds = 0
@@ -301,6 +302,8 @@ class MegaBuild:
                   'peak_mib': round(peak_mib(), 2)}
         if view == 'perspective':
             report['camera'] = camera
+        if info['engine'] == 'chunky':
+            report['exposure'] = exposure
         _json(path.with_suffix('.json'), report)
         return report, path
 
@@ -401,7 +404,8 @@ def main():
     register('mega_render', 'Render a saved scene in warm sun and cool shade. Final mode supports 2× or Chunky.',
              app.render, {**world, 'name': string, 'view': string, 'bounds': bounds, 'camera': obj,
                           'width': integer, 'height': integer, 'quality': string, 'use_chunky': boolean,
-                          'spp': integer, 'sun': obj}, ('world_id', 'name'), image=True)
+                          'spp': integer, 'sun': obj, 'exposure': {'type': 'number', 'exclusiveMinimum': 0}},
+             ('world_id', 'name'), image=True)
     register('mega_world_finalize', 'Cold-boot a saved worksite, check blocks and export the playable world.',
              app.finalize, {**world, 'export_name': string, 'spawn': array, 'checks': array}, ('world_id', 'export_name'))
     rpc.main()

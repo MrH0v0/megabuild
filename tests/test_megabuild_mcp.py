@@ -83,14 +83,18 @@ def test_successful_chunky_render_does_not_index_world_for_software(tmp_path, mo
     Image.new('RGB', (40, 24), 'blue').save(path)
     monkeypatch.setattr(mcp_server, 'lab_config', lambda: type(
         'Lab', (), {'java': lambda: 'java', 'CLIENT_JAR': 'client.jar'}))
-    monkeypatch.setattr(mcp_server, 'render_chunky',
-                        lambda *args, **kwargs: ChunkyStatus(True, 'rendered', str(path)))
+    def render_chunky(*args, exposure, **kwargs):
+        assert exposure == .75
+        return ChunkyStatus(True, 'rendered', str(path))
+
+    monkeypatch.setattr(mcp_server, 'render_chunky', render_chunky)
 
     def unexpected_index(*args, **kwargs):
         pytest.fail('Chunky success must bypass the software scene index')
 
     monkeypatch.setattr(mcp_server, 'Renderer', unexpected_index)
     report, saved = mcp_server.MegaBuild().render(run.name, name='hero', quality='final', use_chunky=True,
-                                                width=40, height=24)
+                                                width=40, height=24, exposure=.75)
     assert report['engine'] == 'chunky' and report['index_seconds'] == 0
+    assert report['exposure'] == .75
     assert saved.is_file()
