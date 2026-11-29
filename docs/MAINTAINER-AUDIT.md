@@ -24,6 +24,7 @@
 | P1 | `place_blocks` 将小数坐标静默截断，例如 X=1.8 写入 X=1。现在整批校验后才开始写入，错误指出具体条目。 | `f1cb2c1` |
 | P2 | 未配置实例的状态探测试图连接默认 RCON 端口。现在缺少该实例的凭据就直接返回离线，回归测试验证没有创建套接字。 | `db7c391` |
 | P2 | DSH 配置安装器接受合法流式 YAML 序列作为输入，但拼接序列后无法重新解析。切换到 YAML 文档结构操作。合成的块式与流式配置都保留已有项目，第二次运行文件哈希一致。 | `4f97bb9` |
+| P1 | RCON 传输中断与放置失败共用 `failed`，断链后作业无法按可续跑语义恢复。现在连接被拒绝、重置、关闭或读超时单独抛 `RconLinkError`，作业停在 `interrupted` 并保留租约与检查点；服务器应答但拒绝的命令仍为 `failed`。真实 26.3 上验证了批中断电、落盘窗口断电、链断和空载断电四种情形。 | 工作副本 |
 
 ## 实测
 
@@ -45,17 +46,19 @@
 
 内置 Sky Gardens 从空白世界生成到校验打包共 84.09 秒，生成 4 个地区、259 个调色板状态和 234 个液体刻。新 ZIP 有 28 项，共 1,483,741 字节。CRC 合格，解包后读到 `DataVersion=5023` 和中心 `dark_oak_wood`。Windows JNA 硬件探测产生非致命警告，两个 JVM 均到达就绪并正常保存退出。
 
+断电与断链用独立世界验收。批中强行终止服务端时，检查点为 64、已确认 73 条，重启后盘上只有 64 条计划的方块，本批新票据随内存丢失，续跑从 64 重放 96 条命令后收敛。在 `save-all flush` 之后、票据移除之前终止时，盘上已有 128 条，重启仍能看到本批 2 条票据，续跑步清票据并重放同样 96 条。活动服务端上切断 RCON 链路后，作业停在 `interrupted`、保留租约，MCP 连接继续应答 `ping` 与状态查询，恢复链路后续跑 96 条完成。三种情形都逐格核对了全部 160 条计划的 214 格，票据集都回到作业前的 3 条。之后再空载终止服务端并重启，票据集仍为 3 条，`job_list` 三个作业全部 `completed` 且无待清理租约。
+
 ## 工程判断与剩余问题
 
 | 范围 | 已覆盖 | 剩余问题与优先级 |
 | --- | --- | --- |
 | 架构与可维护性 | 审阅 MCP 工具注册、Vanilla 生命周期与 RCON、存档事务、NBT/区块、软件渲染、地图生成与打包、安装与配套脚本。分离了文件事务并保留旧调用入口。 | 建议先把 RCON 与服务端生命周期从 `mc.py` 分离，再独立出坐标/快照和预览模块。现有 `mc.py` 使用进程级路径与配置，接入多实例时需要明确实例对象。 |
 | 协议及 Agent 工具 | 用真实 stdio 子进程覆盖握手、错误、通知、旧批处理和新发现。官方 TypeScript SDK 两种模式均运行成功。工具结果保留兼容的文本和 PNG。 | P2。全量 JSON Schema 校验仍分散于工具入口。可先用结构化结果表达部分成功、世界身份、写入阶段和异常码，再加 Python/TS 官方 SDK CI 矩阵。 |
-| 调度、异常处理与恢复 | 实际复现并修复跨进程票据竞争，验证 Java 文件锁和可恢复的目录重命名。 | P1。长写入仍占用 stdio 工作循环，客户端取消后无法确认剩余工作。RCON 原生命令与外部玩家不参加 MCB 互斥。建议从分片 ACK、已确认命令数和检查点开始，之后做持久作业、协作取消与重启恢复。完全断电和网络中断后的恢复未验收。 |
+| 调度、异常处理与恢复 | 实际复现并修复跨进程票据竞争，验证 Java 文件锁和可恢复的目录重命名。持久作业、协作取消、重启恢复、批中断电、落盘窗口断电与 RCON 链断均已验收。 | P2。长写入仍占用 stdio 工作循环，客户端断开后只能靠续跑收敛。RCON 原生命令与外部玩家不参加 MCB 互斥。掉电丢磁盘缓存与长时间（数小时）作业未验收。 |
 | 数据完整性 | 验证导入回滚、同卷发布、源快照不改、旧存档目录兼容、原版 NBT 字符串。 | P2。替换已有非空目录涉及两次重命名，进程在其间崩溃时可能需要从备份恢复。压缩外置区块与 LZ4 当前明确报不支持，跨版本整档读写只实测 26.3，新旧数据包元数据字段另有本地测试。 |
 | 渲染与内存 | 用实际地图和已安装游戏纹理验证俯视内存、像素、染色材料及不可见方块，用合成 Anvil 验证不同维度。 | P2。纹理等距和透视仍具备稠密体素与可见点数组的内存上限问题。复杂透明、方块模型连通与相机射线仍近似。下一步对照原版客户端同机位画面，定位收益后再引入按区块裁剪或共享模型。 |
 | 权限与安装 | 真实循环只使用本机，未配置实例不发起 RCON 连接，验过配置副本原子替换、版本范围和恢复。 | 风险。原生 RCON 是管理员通道，直接命令可绕过几何校验与协作锁。首次启动仍默认写入 EULA 文件，建议上游把确认和配置放入明确的初始化流程。安装器的无 CLI TOML 回退仍依赖文本识别，复杂 TOML 文档应先验证。 |
-| 运行和测试矩阵 | Windows 与 Python 3.11 上通过 77 项测试，真实验证范围见上文。PowerShell 安装脚本完成语法检查。 | Linux/macOS、与其他 JVM 版本的运行矩阵、正式桌面客户端账号和文档配图重建未在本轮运行。DSH 桥接只在配置副本验证。 |
+| 运行和测试矩阵 | Windows 与 Python 3.11 上通过 87 项测试，真实验证范围见上文。PowerShell 安装脚本完成语法检查。 | Linux/macOS、与其他 JVM 版本的运行矩阵、正式桌面客户端账号和文档配图重建未在本轮运行。DSH 桥接只在配置副本验证。 |
 
 可提交的上游顺序是协议修复与无状态支持、存档基础、并发票据、独立性能改进，再移植维度和渲染。数据包和安装器复用存档提交提供的文件写入，俯视流式渲染依赖已有的区块段遍历。安装器采用 Codex 添加时覆盖同名条目的行为。 [Codex CLI 上游实现](https://github.com/openai/codex/blob/main/codex-rs/cli/src/mcp_cmd.rs)
 
@@ -68,10 +71,11 @@ python lab/maintainer_bench.py array
 python lab/maintainer_bench.py render-top
 node lab/maintainer_mcp.mjs
 & ./.venv/Scripts/python.exe -X utf8 lab/maintainer_probe.py --rcon --datapack --unicode-save --concurrency
+& ./.venv/Scripts/python.exe -X utf8 lab/job_outage_probe.py
 ```
 
 性能对照可用 `--base` 指向含 `mcp_minecraft/` 的目标工作树。Minecraft 探针接受 `--java`、`--jar` 和已有授权的 `--eula`。官方 TypeScript 客户端探针可用 `--sdk-root` 指向已装 `@modelcontextprotocol/client` 的目录。地图复建用 `mapgen/finalize.py <审查工作目录> --output <新的 ZIP 路径>`，可通过 `MC_SERVER_JAR` 指定官方专用服务端。数据包测试需要本机游戏 JAR 中的版本元数据。
 
-关键证据在 `mcserver/maintainer-audit/` 的 `baseline.json`、`sdk-matrix.json`、`live-release.jsonl`、`launcher-entrypoint.json`、`mapgen-run.log`、`mapgen/mapgen-verify.json`、`top-render-*.json`、`profile-fixture.json` 和 `concurrency-before.json`。测试地图、命令和输出均来自独立环境。导出工作流改为先停止对应服务端，源世界可以保持原样复制。
+关键证据在 `mcserver/maintainer-audit/` 的 `baseline.json`、`sdk-matrix.json`、`live-release.jsonl`、`launcher-entrypoint.json`、`mapgen-run.log`、`mapgen/mapgen-verify.json`、`top-render-*.json`、`profile-fixture.json`、`concurrency-before.json` 和 `outage-20261127-235745/report.json`。测试地图、命令和输出均来自独立环境。导出工作流改为先停止对应服务端，源世界可以保持原样复制。
 
 协议与二进制格式依据见 [2025-11-25 生命周期](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle)、[2025-11-25 工具错误](https://modelcontextprotocol.io/specification/2025-11-25/server/tools)、[2026-07-28 版本兼容性](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning)、[2026-07-28 服务发现](https://modelcontextprotocol.io/specification/2026-07-28/server/discover)和 [Java modified UTF-8](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/io/DataInput.html#modified-utf-8)。

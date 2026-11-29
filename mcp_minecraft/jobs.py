@@ -268,6 +268,10 @@ class Jobs:
             try:
                 with worldfiles.instance_lock(mc.SERVER_DIR), ExitStack() as placement:
                     self._place(db, job_id, placement)
+            except mc.RconLinkError as exc:
+                # A dropped or restarted transport is recoverable: keep the lease and checkpoint.
+                with db:
+                    db.execute("UPDATE job SET state='interrupted', error=? WHERE id=?", (str(exc), job_id))
             except Exception as exc:
                 with db:
                     db.execute("UPDATE job SET state='failed', error=? WHERE id=?", (str(exc), job_id))

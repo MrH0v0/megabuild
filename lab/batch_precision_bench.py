@@ -54,10 +54,10 @@ def readback(mc, expected):
 
 
 @contextmanager
-def time_job(mc, jobs, directory, *, detail):
+def time_job(mc, jobs, directory, *, detail, profile_save=False):
     """Observe production calls only in this process and keep phase timings disjoint."""
     seconds, counts = Counter(), Counter()
-    info = {'seconds': seconds, 'counts': counts}
+    info = {'seconds': seconds, 'counts': counts, 'save_samples': []}
     resume, place = jobs.Jobs.resume, jobs.Jobs._place
     load, settle = mc.loaded_area._load_chunks, jobs.Jobs._settle
     connect, status = mc.rcon, jobs.Jobs.status
@@ -179,8 +179,11 @@ def time_job(mc, jobs, directory, *, detail):
             try:
                 return send(line)
             finally:
-                seconds[key] += perf_counter() - started
+                duration = perf_counter() - started
+                seconds[key] += duration
                 counts[key] += 1
+                if profile_save and key in ('save_geometry', 'save_tickets'):
+                    info['save_samples'].append((key, duration))
 
         connection.command = timed_command
         return connection
@@ -217,7 +220,7 @@ def time_job(mc, jobs, directory, *, detail):
         yield info
 
 
-def run_case(name, shape, destination, java, jar, eula, lab, batch, jobs):
+def run_case(name, shape, destination, java, jar, eula, lab, batch, jobs, *, profile_save=False):
     directory = destination / name
     directory.mkdir()
     server = directory / 'server'
@@ -238,12 +241,16 @@ def run_case(name, shape, destination, java, jar, eula, lab, batch, jobs):
     np.save(tile, expected)
     palette.write_text(json.dumps(PALETTE), encoding='utf-8')
     baseline = {(ORIGIN[0] >> 4, ORIGIN[2] >> 4), (0, 0)}
+    if profile_save:
+        from save_flush_profile import prepare, summarize
+
+        jvm_option, jfr, recording = prepare(java, directory)
     print(f'Starting {name} in {directory}', flush=True)
-    with vanilla(mc, java, jar, directory, 'vanilla'):
+    with vanilla(mc, java, jar, directory, 'vanilla', jvm_options=(jvm_option,) if profile_save else ()):
         for x, z in sorted(baseline):
             assert mc.cmd(f'forceload add {x * 16} {z * 16}').startswith('Marked')
         assert tickets(mc) == baseline
-        with time_job(mc, jobs, directory, detail=shape != SHAPE) as timing:
+        with time_job(mc, jobs, directory, detail=shape != SHAPE, profile_save=profile_save) as timing:
             started = perf_counter()
             code = batch.main([str(tile), str(palette), *map(str, ORIGIN), '--durable'])
             cli_seconds = perf_counter() - started
@@ -276,6 +283,8 @@ def run_case(name, shape, destination, java, jar, eula, lab, batch, jobs):
         'restarted_tickets': sorted(restarted_tickets), 'accuracy': accuracy,
         'restarted_accuracy': restarted_accuracy,
     }
+    if profile_save:
+        report['save_profile'] = summarize(jfr, recording, timing['save_samples'])
     (directory / 'report.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
     print(json.dumps(report), flush=True)
     assert accuracy['mismatched_voxels'] == accuracy['border_non_air'] == 0, accuracy
@@ -290,7 +299,10 @@ def main():
     parser.add_argument('--eula', type=Path, default=INSTALL / 'toolchain-audit/instance/server/eula.txt')
     parser.add_argument('--case', nargs='+', choices=CASES, default=list(CASES))
     parser.add_argument('--short', action='store_true', help='measure 65,536 voxels over eight chunks')
+    parser.add_argument('--profile-save', action='store_true', help='record Vanilla save phases with Java 25 JFR')
     args = parser.parse_args()
+    if args.profile_save and not args.short:
+        parser.error('--profile-save requires --short')
     if args.java is None:
         parser.error('Supply the Java executable with --java')
     eula = args.eula.read_bytes()
@@ -311,7 +323,8 @@ def main():
     print(f'Evidence in {destination}', flush=True)
     shape = (64, 32, 32) if args.short else SHAPE
     for name in args.case:
-        run_case(name, shape, destination, args.java.resolve(), args.jar.resolve(), eula, lab, batch, jobs)
+        run_case(name, shape, destination, args.java.resolve(), args.jar.resolve(), eula, lab, batch, jobs,
+                 profile_save=args.profile_save)
 
 
 if __name__ == '__main__':
