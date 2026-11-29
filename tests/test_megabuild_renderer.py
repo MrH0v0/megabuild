@@ -152,16 +152,18 @@ def test_unavailable_chunky_returns_real_software_supersampling(tmp_path, monkey
     assert report['engine'] == 'megabuild' and report['ssaa'] == 2 and not report['chunky']['enabled']
 
 
-def test_chunky_scene_preserves_high_clip_and_world_camera(tmp_path, monkeypatch):
+@pytest.mark.parametrize('options,exposure', [({}, .79), ({'exposure': .75}, .75)])
+def test_chunky_scene_preserves_high_clip_and_world_camera(tmp_path, monkeypatch, options, exposure):
     monkeypatch.setattr(mc.WorldReader, '_allocated_chunks', lambda *_: {(64, 65), (64, 64)})
     path = tmp_path / 'scene.json'
     write_scene(tmp_path, (1024, 1970, 1024, 1055, 2031, 1055),
                 {'eye': [1040, 2035, 1100], 'target': [1040, 2011, 1040], 'fov': 50},
-                path, width=800, height=400)
+                path, width=800, height=400, **options)
     scene = json.loads(path.read_text())
     assert (scene['yClipMin'], scene['yClipMax']) == (1970, 2032)
     assert scene['chunkList'] == [[64, 64], [64, 65]]
     assert scene['octreeImplementation'] == 'BIGPACKED'
+    assert scene['exposure'] == exposure
     assert scene['sky']['mode'] == 'GRADIENT'
     assert scene['camera']['position'] == dict(x=1040, y=2035, z=1100)
     assert scene['camera']['orientation']['yaw'] == pytest.approx(-np.pi / 2)
@@ -196,11 +198,12 @@ def test_chunky_heap_and_timeout_reach_both_cli_invocations(tmp_path, monkeypatc
     result = render_chunky(world, (0, 0, 0, 15, 100, 15),
                            {'eye': [25, 85, 25], 'target': [4, 55, 4], 'fov': 40},
                            tmp_path / 'chunky', java='java', client_jar=jar,
-                           width=40, height=24, jar=jar)
+                           width=40, height=24, jar=jar, exposure=.77)
     assert result.enabled
     assert len(commands) == 2
     assert all(f'-Xmx{heap}' in args and timeout == deadline for args, timeout in commands)
     assert '-reload-chunks' not in commands[0][0]
+    assert json.loads(Path(result.scene).read_text())['exposure'] == .77
 
 
 def test_packed_section_palette_sizes_all_round_trip():

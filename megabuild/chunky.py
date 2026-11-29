@@ -17,6 +17,14 @@ from .anvil import mc, worldfiles
 from .geometry import box_bounds
 from .renderer import _camera
 
+DEFAULT_EXPOSURE = 0.79
+
+
+def validate_exposure(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value < math.inf:
+        raise ValueError('Chunky exposure must be a finite positive number')
+    return value
+
 
 @dataclass(frozen=True, slots=True)
 class ChunkyStatus:
@@ -37,7 +45,8 @@ def discover(root=None):
     return jars[0].resolve() if jars else None
 
 
-def write_scene(world, bounds, camera, path, *, width, height, spp=32, light=None):
+def write_scene(world, bounds, camera, path, *, width, height, spp=32, light=None, exposure=DEFAULT_EXPOSURE):
+    exposure = validate_exposure(exposure)
     world = Path(world).resolve()
     bounds = box_bounds(bounds)
     eye, forward, _, _, spread, _ = _camera(camera)
@@ -55,7 +64,7 @@ def write_scene(world, bounds, camera, path, *, width, height, spp=32, light=Non
         },
         'sppTarget': spp, 'rayDepth': 7, 'dumpFrequency': spp, 'pathTrace': True,
         'transparentSky': False, 'saveSnapshots': True, 'outputMode': 'PNG',
-        'exposure': 0.79,
+        'exposure': exposure,
         'octreeImplementation': 'BIGPACKED',
         'sky': {'mode': 'GRADIENT', 'skyMirrored': True, 'gradient': [
             {'pos': 0.0, 'color': {'red': .73, 'green': .82, 'blue': .93}},
@@ -80,7 +89,8 @@ def _launch_args(jar):
 
 
 def render_chunky(world, bounds, camera, output_dir, *, java, client_jar, width=1600, height=900,
-                  spp=32, timeout=None, memory=None, light=None, jar=None):
+                  spp=32, timeout=None, memory=None, light=None, jar=None, exposure=DEFAULT_EXPOSURE):
+    exposure = validate_exposure(exposure)
     jar = discover() if jar is None else Path(jar).resolve()
     if jar is None:
         return ChunkyStatus(False, 'chunky-core not found in CHUNKY_JAR or tools/chunky')
@@ -111,7 +121,8 @@ def render_chunky(world, bounds, camera, output_dir, *, java, client_jar, width=
                                   stdin=subprocess.DEVNULL, timeout=timeout, cwd=output_dir, **options)
 
         with worldfiles.offline_world(Path(world)), log.open('wb') as output:
-            chunks = write_scene(world, bounds, camera, scene, width=width, height=height, spp=spp, light=light)
+            chunks = write_scene(world, bounds, camera, scene, width=width, height=height, spp=spp, light=light,
+                                 exposure=exposure)
             if not chunks:
                 return status(False, 'No saved chunks in the Chunky scene')
             common = ['-scene-dir', str(output_dir), '-texture', str(Path(client_jar).resolve())]
