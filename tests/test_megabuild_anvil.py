@@ -143,6 +143,19 @@ with open(sys.argv[1], 'r+b') as file, worldfiles.file_lock(file, shared=False):
     assert not world.region_dir.exists()
 
 
+def test_rollback_to_empty_version_restores_its_revision(world):
+    store = LayerStore(world)
+    palette = Palette()
+    empty = store.replace_layer('land', [], palette)
+    original = store.commit()
+    store.replace_layer('land', [patch_at(8, 5, 8, palette, 'stone')], palette)
+    store.commit()
+    store.rollback_layer('land', empty)
+    rolled = store.commit()
+    assert rolled['world_revision'] == original['world_revision']
+    assert get(world, 8, 5, 8) == AIR
+
+
 def test_layers_roll_back_across_region_edge(world):
     palette = Palette()
     store = LayerStore(world)

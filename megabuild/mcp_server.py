@@ -12,7 +12,7 @@ import time
 
 from . import grammar
 from .anvil import DATA_VERSION, MAX_Y, MIN_Y, AnvilWorld, Palette, canonical_state, nbt, worldfiles
-from .audit import audit
+from .audit import audit, effective_terrain
 from .chunky import DEFAULT_EXPOSURE, final_render, render_chunky, validate_exposure
 from .geometry import VoxelPatch, box_bounds
 from .prefab import Assembler, Prefab, patch_from_voxels
@@ -78,7 +78,21 @@ def _terrain(spec):
     options['terraces'] = [Terrace(**item) for item in options.get('terraces', ())]
     options['channels'] = [Channel(**item) for item in options.get('channels', ())]
     options['benches'] = [ContourBench(**item) for item in options.get('benches', ())]
+    # These coordinates are first used by the streamed section generator.
+    coordinates = [v for entry in (*options['terraces'], *options['benches']) for v in (entry.x, entry.z)]
+    coordinates.extend(v for channel in options['channels'] for point in channel.path for v in point)
+    if not all(isinstance(v, (int, float)) for v in coordinates):
+        raise ValueError('Terrain coordinates must be numeric')
     return TerrainField(**options)
+
+
+def _site_terrain(site, *, replacing=None):
+    if 'terrain_layers' in site:
+        fields = [_terrain(spec) for name, spec in site['terrain_layers'].items() if name != replacing]
+        if site.get('base_terrain') is not None:
+            fields.append(_terrain(site['base_terrain']))
+        return effective_terrain(fields)
+    return _terrain(site['terrain']) if site.get('terrain') is not None else None
 
 
 def _part(spec):
@@ -176,27 +190,36 @@ class MegaBuild:
                 if (directory / f"{record['name']}.mbprefab.npz").is_file()]
 
     def layer_commit(self, world_id, *, layer=None, terrain=None, placements=None, features=None, rollback=None):
-        folder = _folder(world_id)
-        site_path = folder / 'site.json'
-        site = _read(site_path)
-        bounds = tuple(site['bounds'])
-        store = _store(folder)
-        version = None
         primary = [value is not None for value in (terrain, placements, rollback)]
         if sum(primary) > 1 or (any(primary) and layer is None):
             raise ValueError('Terrain, placements and rollback each require a layer and are mutually exclusive')
         if layer is not None:
             _name(layer)
+        if features is not None and (layer is None or not isinstance(features, list)):
+            raise ValueError('Registered features require a named layer and a list')
+        if rollback is not None and (type(rollback) is not int or not 0 < rollback < 2**63):
+            raise ValueError('Rollback requires a positive integer layer version')
+        if placements is not None and not isinstance(placements, list):
+            raise ValueError('Placements must be a list')
+        # Reject non-JSON metadata before a generator or a rollback can stage any changes.
+        try:
+            json.dumps((features, terrain), ensure_ascii=False, allow_nan=False).encode('utf-8')
+        except (TypeError, ValueError) as exc:
+            raise ValueError('Features and terrain must be JSON serializable') from exc
+        folder = _folder(world_id)
+        site_path = folder / 'site.json'
+        site = _read(site_path)
+        bounds = tuple(site['bounds'])
+        store = _store(folder)
+        sections = palette = None
         if terrain is not None:
             land = _terrain(terrain)
             if not _inside(land.bounds, bounds):
                 raise ValueError('Terrain bounds are outside the declared site')
             palette = Palette()
-            version = store.replace_layer(layer, land.sections(palette), palette)
-            site['terrain'] = terrain
+            sections = land.sections(palette)
         elif placements is not None:
-            land = _terrain(site['terrain']) if site['terrain'] is not None else None
-            assembler = Assembler(land)
+            assembler = Assembler(_site_terrain(site, replacing=layer))
             for spec in placements:
                 asset = Prefab.load(folder / 'prefabs', _name(spec['name']))
                 if not asset.verified:
@@ -210,36 +233,27 @@ class MegaBuild:
             combined = assembler.foundations
             for part in assembler.patch:
                 combined.write((part.cx * 16, part.sy * 16, part.cz * 16), part.ids, 'carve_air')
-            version = store.replace_layer(layer, combined, assembler.patch.palette)
-            site['features'][layer] = assembler.patch.features
+            sections, palette = combined, assembler.patch.palette
+            if features is None:
+                features = assembler.patch.features
         elif rollback is not None:
-            store.rollback_layer(layer, rollback)
-            if record := site['revisions'].get(layer, {}).get(str(rollback)):
-                site['features'][layer] = record['features']
-                if record['terrain'] is not None:
-                    site['terrain'] = record['terrain']
-        if features is not None:
-            if layer is None or not isinstance(features, list):
-                raise ValueError('Registered features require a named layer and a list')
-            site['features'][layer] = features
-        if version is not None:
-            site['revisions'].setdefault(layer, {})[str(version)] = {
-                'features': site['features'].get(layer, []), 'terrain': terrain}
+            store.check_version(layer, rollback)
         self.cached = None
         started = time.perf_counter()
-        result = store.commit()
-        _json(site_path, site)
-        return {**result, 'layer_version': version, 'commit_seconds': round(time.perf_counter() - started, 3)}
+        result = store.commit_site(site_path, _json, name=layer, sections=sections, palette=palette,
+                                   terrain=terrain, features=features, rollback=rollback)
+        return {**result, 'commit_seconds': round(time.perf_counter() - started, 3)}
 
     def audit(self, world_id, *, intents=(), facade_span=28, support_y=None):
         folder = _folder(world_id)
-        site = _read(folder / 'site.json')
-        terrain = _terrain(site['terrain']) if site['terrain'] is not None else None
         started = time.perf_counter()
-        with worldfiles.offline_world(_world(folder)):
-            result = audit(_world(folder), site['bounds'], site=site['bounds'], terrain=terrain, support_y=support_y,
+        with worldfiles.instance_lock(_world(folder).parent), worldfiles.offline_world(_world(folder)):
+            _store(folder).check_published()
+            site = _read(folder / 'site.json')
+            result = audit(_world(folder), site['bounds'], site=site['bounds'], terrain=_site_terrain(site),
+                           support_y=support_y,
                            intents=intents, facade_span=facade_span,
-                           features=[entry for group in site['features'].values() for entry in group])
+                           features=[entry for group in site.get('features', {}).values() for entry in group])
         path = folder / 'audit.json'
         result.update(seconds=round(time.perf_counter() - started, 3), report=str(path), peak_mib=round(peak_mib(), 2))
         _json(path, result)
