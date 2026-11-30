@@ -524,7 +524,7 @@ def protect_clearance(patch,groups):
                         ids[x%16,max(0,low-sy*16):min(16,high-sy*16+1),z%16]=UNSET
 
 
-def trim(folder, *, layer_name='55_detached_trims'):
+def trim(folder, *, layer_name='55_detached_trims', refresh_mosaic=True):
     """Remove detached plaster and rail fragments left at clipped lot boundaries."""
     findings=json.loads((folder/'audit.json').read_text(encoding='utf8'))['errors']
     patch=VoxelPatch()
@@ -568,7 +568,8 @@ def trim(folder, *, layer_name='55_detached_trims'):
             patch.put(*point,AIR)
     if patch.sections:
         city.patch_layer(folder,layer_name,patch)
-    processional_mosaic(folder)
+    if refresh_mosaic:
+        processional_mosaic(folder)
 
 
 def processional_mosaic(folder):
