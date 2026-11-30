@@ -10,11 +10,30 @@ from megabuild.anvil import AnvilWorld
 from megabuild.geometry import VoxelPatch
 from megabuild.grammar import arch_vault, grounded_stairway
 from megabuild.prefab import Assembler, Prefab
+from megabuild.terrain import TerrainField
 from megabuild.world_store import LayerStore
 
 
 def by_kind(result, name):
     return [item for item in result['errors'] + result['warnings'] if item['kind'] == name]
+
+
+def test_audit_uses_union_of_terrain_masks_and_highest_ground():
+    bounds = (0, 0, 0, 47, 30, 15)
+    west = TerrainField((0, 0, 0, 15, 12, 15))
+    higher = TerrainField((0, 4, 0, 15, 20, 15))
+    east = TerrainField((32, 2, 0, 47, 12, 15))
+    patch = VoxelPatch()
+    patch.put(8, 3, 8, 'stone')
+    patch.put(40, 4, 8, 'stone')
+    patch.put(8, 25, 8, 'stone')
+    for fields in ([east, higher, west], [west, higher, east]):
+        errors = audit(patch, bounds, terrain=fields, facade_span=None)['errors']
+        assert [(e['kind'], e['gap_to_ground']) for e in errors] == [
+            ('floating_component', 24 - higher.ground_at(8, 8))]
+    patch = VoxelPatch()
+    patch.put(8, 0, 8, 'stone')
+    assert audit(patch, bounds, terrain=[], facade_span=None)['passed']
 
 
 @pytest.mark.parametrize('connectivity', [6, 26])
