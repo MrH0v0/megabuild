@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict, OrderedDict
+from collections.abc import Sequence
 from functools import lru_cache
 from itertools import product
 import math
@@ -10,6 +11,27 @@ import numpy as np
 
 from .anvil import AIR, MIN_Y, MAX_Y, UNSET, mc
 from .geometry import VoxelPatch, box_bounds
+
+
+class _TerrainUnion:
+    def __init__(self, fields):
+        self.fields = fields
+
+    def solid_section(self, origin):
+        return np.logical_or.reduce([field.solid_section(origin) for field in self.fields])
+
+    def ground_at(self, x, z):
+        heights = (field.ground_at(x, z) for field in self.fields
+                   if field.bounds[0] <= x <= field.bounds[3] and field.bounds[2] <= z <= field.bounds[5])
+        return max((height for height in heights if height is not None), default=None)
+
+
+def effective_terrain(terrain):
+    if not isinstance(terrain, Sequence):
+        return terrain
+    if not terrain:
+        return None
+    return terrain[0] if len(terrain) == 1 else _TerrainUnion(terrain)
 
 _AIR = frozenset(('air', 'cave_air', 'void_air', 'barrier', 'structure_void', 'light'))
 DECORATIONS = ('water', 'lava', 'lantern', 'soul_lantern', 'chain', 'iron_chain', 'torch', 'wall_torch',
@@ -594,6 +616,7 @@ def audit(source, bounds, *, site=None, terrain=None, support_y=None, intents=()
         base = _base(state)
         return base not in _AIR and not any(
             base.endswith(name[1:]) if name.startswith('*') else base == name for name in decorations)
+    terrain = effective_terrain(terrain)
     if support_y is None and terrain is None:
         support_y = scan[1]
     groups = _Connectivity(connectivity, terrain, support_y)

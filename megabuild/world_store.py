@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from functools import lru_cache
 from hashlib import sha256
 from itertools import groupby
+import json
 from pathlib import Path
 import sqlite3
 import zlib
@@ -15,7 +16,6 @@ import numpy as np
 from .anvil import (AIR, SECTION_SHAPE, UNSET, AnvilWorld, ChunkBuffer, Palette, SparseSection,
                     canonical_state, mc, nbt)
 
-_EMPTY_REVISION = sha256(b'').hexdigest()
 _DIRECTIONS = (('north', 0, -1), ('east', 1, 0), ('south', 0, 1), ('west', -1, 0))
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS palette (id INTEGER PRIMARY KEY, state TEXT UNIQUE NOT NULL);
@@ -34,6 +34,8 @@ CREATE TABLE IF NOT EXISTS dirty (
 CREATE TABLE IF NOT EXISTS base (
     cx INTEGER NOT NULL, cz INTEGER NOT NULL, payload BLOB, PRIMARY KEY (cx, cz)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS version_site (version INTEGER PRIMARY KEY, description TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS feature_overrides (layer TEXT PRIMARY KEY, features TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 
@@ -195,6 +197,7 @@ class LayerStore:
             if row[0] == version:
                 return
             _dirty_for_version(db, row[0])
+        db.execute('DELETE FROM feature_overrides WHERE layer = ?', (name,))
         _dirty_for_version(db, version)
         db.execute('INSERT OR REPLACE INTO layers VALUES (?, ?)', (name, version))
 
@@ -205,25 +208,28 @@ class LayerStore:
         if not isinstance(palette, Palette):
             raise TypeError('Expected a Palette for layer section IDs')
         with self.world.edit(), self._open() as db, db:
-            stored = self._palette(db)
-            version = db.execute('INSERT INTO versions (layer) VALUES (?)', (name,)).lastrowid
-            source_count = len(palette)
-            remap = np.array([*(stored.id(s) for s in palette.states), UNSET], dtype=np.uint16)
-            for patch in sections:
-                # Procedural generators may intern new states while streaming.
-                if len(palette) != source_count:
-                    added = [stored.id(state) for state in palette.states[source_count:]]
-                    remap = np.array([*remap[:-1], *added, UNSET], dtype=np.uint16)
-                    source_count = len(palette)
-                packed = _encode_patch(patch, remap)
-                if packed is not None:
-                    try:
-                        db.execute('INSERT INTO patches VALUES (?, ?, ?, ?, ?, ?)',
-                                   (version, int(patch.cx), int(patch.cz), int(patch.sy), *packed))
-                    except sqlite3.IntegrityError as exc:
-                        raise ValueError(f'Duplicate layer section ({patch.cx}, {patch.sy}, {patch.cz})') from exc
-            db.executemany('INSERT OR IGNORE INTO palette VALUES (?, ?)', enumerate(stored.states))
-            self._select_version(db, name, version)
+            return self._replace_layer(db, name, sections, palette)
+
+    def _replace_layer(self, db, name, sections, palette):
+        stored = self._palette(db)
+        version = db.execute('INSERT INTO versions (layer) VALUES (?)', (name,)).lastrowid
+        source_count = len(palette)
+        remap = np.array([*(stored.id(s) for s in palette.states), UNSET], dtype=np.uint16)
+        for patch in sections:
+            # Procedural generators may intern new states while streaming.
+            if len(palette) != source_count:
+                added = [stored.id(state) for state in palette.states[source_count:]]
+                remap = np.array([*remap[:-1], *added, UNSET], dtype=np.uint16)
+                source_count = len(palette)
+            packed = _encode_patch(patch, remap)
+            if packed is not None:
+                try:
+                    db.execute('INSERT INTO patches VALUES (?, ?, ?, ?, ?, ?)',
+                               (version, int(patch.cx), int(patch.cz), int(patch.sy), *packed))
+                except sqlite3.IntegrityError as exc:
+                    raise ValueError(f'Duplicate layer section ({patch.cx}, {patch.sy}, {patch.cz})') from exc
+        db.executemany('INSERT OR IGNORE INTO palette VALUES (?, ?)', enumerate(stored.states))
+        self._select_version(db, name, version)
         return version
 
     def rollback_layer(self, name, version):
@@ -232,41 +238,132 @@ class LayerStore:
                 raise ValueError(f'Unknown layer version {name!r}/{version}')
             self._select_version(db, name, version)
 
+    def _lookup(self, query, args=()):
+        if self.database.is_file():
+            with closing(sqlite3.connect(self.database.resolve().as_uri() + '?mode=ro', uri=True)) as db:
+                return db.execute(query, args).fetchone()
+
+    def check_version(self, name, version):
+        """Reject an unknown immutable version without creating a store or taking a write lock."""
+        if not self._lookup('SELECT 1 FROM versions WHERE layer = ? AND id = ?', (name, version)):
+            raise ValueError(f'Unknown layer version {name!r}/{version}')
+
+    def check_published(self):
+        if self._lookup("SELECT 1 FROM metadata WHERE key = 'site_pending'"):
+            raise ValueError('Site publication was interrupted. Retry layer_commit(world_id) before auditing.')
+
+    @staticmethod
+    def _import_site(db, site):
+        """Seed version descriptions once from worlds created before they were journaled."""
+        if db.execute("SELECT 1 FROM metadata WHERE key = 'site_imported'").fetchone():
+            return
+        history = site.get('revisions', {})
+        for records in history.values():
+            db.executemany('INSERT INTO version_site VALUES (?, ?)',
+                           ((version, json.dumps(record)) for version, record in records.items()))
+        for name, version in db.execute('SELECT name, version FROM layers'):
+            record = history.get(name, {}).get(str(version))
+            current = site.get('features', {}).get(name, [])
+            if record and current != record['features']:
+                db.execute('INSERT INTO feature_overrides VALUES (?, ?)', (name, json.dumps(current)))
+        db.execute("INSERT INTO metadata VALUES ('site_imported', '1')")
+
+    @staticmethod
+    def _project_site(db, site):
+        history = {name: dict(records) for name, records in site.get('revisions', {}).items()}
+        terrain_layers = {}
+        # Some legacy offline builders supplied terrain without a version history.
+        base = site.get('base_terrain')
+        if 'terrain_layers' not in site and site.get('terrain') is not None and not any(
+                r['terrain'] == site['terrain'] for records in history.values() for r in records.values()):
+            base = site['terrain']
+        for name, version, data in db.execute(
+                'SELECT v.layer, v.id, s.description FROM versions v JOIN version_site s ON s.version = v.id'):
+            history.setdefault(name, {})[str(version)] = json.loads(data)
+        features = dict(site.get('features', {}))
+        for name, version in db.execute('SELECT name, version FROM layers ORDER BY name'):
+            if name in history:
+                record = history[name].get(str(version), {})
+                features[name] = record.get('features', [])
+                if record.get('terrain') is not None:
+                    terrain_layers[name] = record['terrain']
+        for name, data in db.execute('SELECT layer, features FROM feature_overrides'):
+            features[name] = json.loads(data)
+        result = dict(site)
+        if history:
+            result.update(revisions=history, terrain_layers=terrain_layers,
+                          terrain=next(iter(terrain_layers.values()), base))
+            if base is not None:
+                result['base_terrain'] = base
+        if features or history:
+            result['features'] = features
+        return result
+
+    def commit_site(self, site_path, publish, *, name, sections, palette, terrain, features, rollback):
+        """Stage geometry and its description together, then publish under the same world lock."""
+        with self.world.edit() as editor, self._open() as db:
+            site = json.loads(site_path.read_text(encoding='utf-8'))
+            version = None
+            with db:
+                self._import_site(db, site)
+                db.execute("INSERT OR IGNORE INTO metadata VALUES ('site_pending', '1')")
+                if sections is not None:
+                    if features is None:
+                        features = self._project_site(db, site).get('features', {}).get(name, [])
+                    version = self._replace_layer(db, name, sections, palette)
+                    record = {'features': features, 'terrain': terrain}
+                    db.execute('INSERT INTO version_site VALUES (?, ?)', (version, json.dumps(record)))
+                else:
+                    if rollback is not None:
+                        self._select_version(db, name, rollback)
+                        db.execute('DELETE FROM feature_overrides WHERE layer = ?', (name,))
+                    if features is not None:
+                        db.execute('INSERT OR REPLACE INTO feature_overrides VALUES (?, ?)',
+                                   (name, json.dumps(features)))
+            result = self._commit_regions(editor, db)
+            projected = self._project_site(db, site)
+            if projected != site:
+                publish(site_path, projected)
+            with db:
+                db.execute("DELETE FROM metadata WHERE key = 'site_pending'")
+            return {**result, 'layer_version': version}
+
     def commit(self):
         with self.world.edit() as editor, self._open() as db:
-            rows = list(db.execute('SELECT rx, rz, cx, cz FROM dirty ORDER BY rx, rz, cz, cx'))
+            return self._commit_regions(editor, db)
+
+    def _commit_regions(self, editor, db):
+        rows = list(db.execute('SELECT rx, rz, cx, cz FROM dirty ORDER BY rx, rz, cz, cx'))
+        # Include versions with no patches, which have no dirty chunks to flush.
+        digest = sha256()
+        for layer, version in db.execute('SELECT name, version FROM layers ORDER BY name'):
+            digest.update(repr((layer, version)).encode('utf-8') + b'\0')
+        result = {'world_revision': digest.hexdigest(), 'regions': 0, 'chunks': 0, 'non_air_voxels': 0,
+                  'connections_fixed': 0}
+        if not rows:
             previous = db.execute("SELECT value FROM metadata WHERE key = 'revision'").fetchone()
-            revision = previous[0] if previous else _EMPTY_REVISION
-            result = {'world_revision': revision, 'regions': 0, 'chunks': 0, 'non_air_voxels': 0,
-                      'connections_fixed': 0}
-            if not rows:
+            if previous == (result['world_revision'],):
                 return result
 
-            # Persist the base before touching any region, including an absent slot.
-            with db:
-                for _, _, cx, cz in rows:
-                    if db.execute('SELECT 1 FROM base WHERE cx = ? AND cz = ?', (cx, cz)).fetchone() is None:
-                        db.execute('INSERT INTO base VALUES (?, ?, ?)', (cx, cz, self.world.payload(cx, cz)))
-            with _Composition(self.world, db, self._palette(db)) as composition:
-                for (rx, rz), group in groupby(rows, key=lambda row: row[:2]):
-                    changes = {}
-                    for _, _, cx, cz in group:
-                        payload, non_air, fixed = composition.payload(cx, cz)
-                        result['non_air_voxels'] += non_air
-                        result['connections_fixed'] += fixed
-                        if payload != self.world.payload(cx, cz):
-                            changes[cx, cz] = payload
-                    if changes:
-                        editor.write_region(rx, rz, changes)
-                        result['regions'] += 1
-                        result['chunks'] += len(changes)
-            # The revision identifies the active layer set and survives a retry
-            # after the last region was already published.
-            digest = sha256()
-            for layer, version in db.execute('SELECT name, version FROM layers ORDER BY name'):
-                digest.update(repr((layer, version)).encode('utf-8') + b'\0')
-            result['world_revision'] = digest.hexdigest()
-            with db:
-                db.execute("INSERT OR REPLACE INTO metadata VALUES ('revision', ?)", (result['world_revision'],))
-                db.execute('DELETE FROM dirty')
-            return result
+        # Persist the base before touching any region, including an absent slot.
+        with db:
+            for _, _, cx, cz in rows:
+                if db.execute('SELECT 1 FROM base WHERE cx = ? AND cz = ?', (cx, cz)).fetchone() is None:
+                    db.execute('INSERT INTO base VALUES (?, ?, ?)', (cx, cz, self.world.payload(cx, cz)))
+        with _Composition(self.world, db, self._palette(db)) as composition:
+            for (rx, rz), group in groupby(rows, key=lambda row: row[:2]):
+                changes = {}
+                for _, _, cx, cz in group:
+                    payload, non_air, fixed = composition.payload(cx, cz)
+                    result['non_air_voxels'] += non_air
+                    result['connections_fixed'] += fixed
+                    if payload != self.world.payload(cx, cz):
+                        changes[cx, cz] = payload
+                if changes:
+                    editor.write_region(rx, rz, changes)
+                    result['regions'] += 1
+                    result['chunks'] += len(changes)
+        with db:
+            db.execute("INSERT OR REPLACE INTO metadata VALUES ('revision', ?)", (result['world_revision'],))
+            db.execute('DELETE FROM dirty')
+        return result
