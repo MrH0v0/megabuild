@@ -67,6 +67,7 @@ class IsolatedServer:
         self.world = self.server / 'world'
         self.console = self.server / 'console.log'
         self.temp = self.run / 'java-tmp'
+        self.start_offset = 0
         if existing:
             props = dict(line.split('=', 1) for line in (self.server / 'server.properties').read_text(
                 encoding='utf-8').splitlines() if '=' in line and not line.startswith('#'))
@@ -125,6 +126,21 @@ class IsolatedServer:
             ''.join(f'{key}={value}\n' for key, value in settings.items()), encoding='ascii')
         lab.install_height_pack(self.world)
 
+    def check_ports(self):
+        from megabuild.anvil import worldfiles
+        try:
+            with socket.socket() as game, socket.socket() as rcon:
+                game.bind(('127.0.0.1', self.game_port))
+                rcon.bind(('127.0.0.1', self.rcon_port))
+        except OSError:
+            ports = _ports()
+            path = self.server / 'server.properties'
+            data = path.read_text(encoding='utf-8')
+            for key, port in zip(('server-port', 'rcon.port'), ports):
+                data = re.sub(rf'(?m)^{re.escape(key)}=.*$', f'{key}={port}', data)
+            worldfiles.atomic_write(path, data.encode('utf-8'))
+            self.game_port, self.rcon_port = ports
+
     @contextmanager
     def running(self, wait=150):
         lab = lab_config()
@@ -135,7 +151,9 @@ class IsolatedServer:
         options = {}
         if os.name == 'nt':
             options['creationflags'] = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+        self.check_ports()
         with self.console.open('ab') as log:
+            self.start_offset = log.tell()
             process = subprocess.Popen(command, cwd=self.server, stdin=subprocess.DEVNULL,
                                        stdout=log, stderr=subprocess.STDOUT, **options)
         connection = None
@@ -173,9 +191,10 @@ class IsolatedServer:
             if connection is not None and process.returncode:
                 raise RuntimeError(f'Minecraft shutdown returned {process.returncode}. See {self.console}')
 
-    def log_errors(self):
+    def log_errors(self, since_offset=None):
         count, first = 0, []
         with self.console.open(encoding='utf-8', errors='replace') as log:
+            log.seek(self.start_offset if since_offset is None else since_offset)
             for number, line in enumerate(log, 1):
                 if re.search(r'(?i)/(?:error|fatal)\]|(?:chunk|region).*(?:reset|regenerat|invalid|corrupt)', line):
                     count += 1

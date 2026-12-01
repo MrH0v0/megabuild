@@ -226,7 +226,7 @@ def test_mega_and_legacy_lab_mcp_surface_are_independent():
     actions = {tool['name'] for tool in listing['tools']}
     assert actions == {
         'mega_world_init', 'mega_prefab_save', 'mega_prefab_inspect', 'mega_prefab_list',
-        'mega_layer_commit', 'mega_audit', 'mega_render', 'mega_world_finalize'}
+        'mega_layer_commit', 'mega_audit', 'mega_render', 'mega_world_finalize', 'mega_probe'}
     legacy, existing = exchange('mcp')
     assert legacy['serverInfo']['name'] == 'minecraft'
     existing_names = {tool['name'] for tool in existing['tools']}

@@ -39,13 +39,23 @@ def file_lock(handle, *, shared):
     if os.name == 'nt':
         import msvcrt
 
-        handle.seek(0)
-        msvcrt.locking(handle.fileno(), msvcrt.LK_NBRLCK if shared else msvcrt.LK_NBLCK, 1)
+        import ctypes
+        from ctypes import wintypes
+
+        class Overlapped(ctypes.Structure):
+            _fields_ = [('internal', ctypes.c_size_t), ('internal_high', ctypes.c_size_t),
+                        ('offset', wintypes.DWORD), ('offset_high', wintypes.DWORD), ('event', wintypes.HANDLE)]
+
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        native = wintypes.HANDLE(msvcrt.get_osfhandle(handle.fileno()))
+        offset = ctypes.byref(Overlapped())
+        if not kernel.LockFileEx(native, 1 if shared else 3, 0, 1, 0, offset):
+            raise ctypes.WinError(ctypes.get_last_error())
         try:
             yield
         finally:
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            if not kernel.UnlockFileEx(native, 0, 1, 0, offset):
+                raise ctypes.WinError(ctypes.get_last_error())
     else:
         import fcntl
 
@@ -56,22 +66,44 @@ def file_lock(handle, *, shared):
             fcntl.lockf(handle, fcntl.LOCK_UN, 1)
 
 
+# POSIX record locks belong to the process. Keep one descriptor open until
+# the last local reader leaves, including when checking Java's session.lock.
+_active_locks = {}
+
+
 @contextmanager
-def instance_lock(server_dir):
+def _path_lock(path, mode, shared):
+    key = os.path.normcase(str(path.resolve()))
+    with _instance_guard:
+        entry = _active_locks.get(key)
+        if entry is not None:
+            if not (shared and entry[0]):
+                raise WorldBusyError('Another Minecraft world operation is active.')
+            entry[1] += 1
+        else:
+            with ExitStack() as stack:
+                handle = stack.enter_context(path.open(mode))
+                try:
+                    stack.enter_context(file_lock(handle, shared=shared))
+                except OSError as exc:
+                    raise WorldBusyError('Another Minecraft world operation is active.') from exc
+                entry = _active_locks[key] = [shared, 1, stack.pop_all()]
+    try:
+        yield
+    finally:
+        with _instance_guard:
+            entry[1] -= 1
+            if not entry[1]:
+                del _active_locks[key]
+                entry[2].close()
+
+
+@contextmanager
+def instance_lock(server_dir, *, shared=False):
     directory = Path(server_dir)
     directory.mkdir(parents=True, exist_ok=True)
-    message = 'Another Minecraft world operation is active. Retry after it finishes.'
-    if not _instance_guard.acquire(blocking=False):
-        raise WorldBusyError(message)
-    try:
-        with (directory / '.mcb-world-operation.lock').open('a+b') as lock, ExitStack() as stack:
-            try:
-                stack.enter_context(file_lock(lock, shared=False))
-            except OSError as exc:
-                raise WorldBusyError(message) from exc
-            yield
-    finally:
-        _instance_guard.release()
+    with _path_lock(directory / '.mcb-world-operation.lock', 'a+b', shared):
+        yield
 
 
 @contextmanager
@@ -79,13 +111,11 @@ def offline_world(world):
     lock_path = world / 'session.lock'
     if is_link(world) or is_link(lock_path):
         raise ValueError(f'World directory or session lock is a link: {world}')
-    try:
-        handle = lock_path.open('rb')
-    except FileNotFoundError:
-        # Archived worlds can omit the lock. A read-only copy must not create it.
-        yield
-        return
-    with handle, file_lock(handle, shared=True):
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(_path_lock(lock_path, 'rb', True))
+        except FileNotFoundError:
+            pass
         yield
 
 

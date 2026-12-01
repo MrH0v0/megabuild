@@ -1,0 +1,152 @@
+"""Read published voxel geometry and ordered sparse layer writes."""
+import math
+import zlib
+
+import numpy as np
+
+from .anvil import AIR, MAX_Y, MIN_Y, GeometryReader, UNSET
+from .geometry import box_bounds
+
+
+def layer_sections(db, cx, cz, sy=None):
+    if db is None:
+        return
+    query = ('SELECT l.name,l.version,p.sy,p.blocks FROM layers l JOIN patches p ON l.version=p.version '
+             'WHERE p.cx=? AND p.cz=?')
+    args = [cx, cz]
+    if sy is not None:
+        query += ' AND p.sy=?'
+        args.append(sy)
+    for layer, version, section, data in db.execute(query + ' ORDER BY l.name,p.sy', args):
+        yield layer, version, section, np.frombuffer(zlib.decompress(data), '<u2').reshape(16, 16, 16)
+
+
+class Probe:
+    def __init__(self, world, db, bounds):
+        self.reader = GeometryReader(str(world))
+        self.db, self.bounds = db, bounds
+
+    def state(self, x, y, z):
+        return self.reader.block(int(x), int(y), int(z)) or AIR
+
+    def query(self, op, options):
+        methods = {'column': self.column, 'box': self.box, 'layer_of': self.layer_of,
+                   'raycast': self.raycast, 'surface_map': self.surface_map}
+        if op not in methods:
+            raise ValueError(f'Unknown probe operation {op!r}')
+        return methods[op](**options)
+
+    def column(self, x, z, y0=None, y1=None):
+        y0 = self.bounds[1] if y0 is None else y0
+        y1 = self.bounds[4] if y1 is None else y1
+        if not MIN_Y <= y0 <= y1 <= MAX_Y:
+            raise ValueError('Invalid column height range')
+        runs = []
+        top = None
+        for y in range(y0, y1 + 1):
+            state = self.state(x, y, z)
+            if state != AIR:
+                top = y
+            if runs and runs[-1][2] == state:
+                runs[-1][1] = y
+            else:
+                runs.append([y, y, state])
+        layers = {name for name, _, sy, ids in layer_sections(self.db, x >> 4, z >> 4)
+                  if sy * 16 <= y1 and sy * 16 + 15 >= y0 and
+                  (ids[x & 15, max(0, y0-sy*16):min(16, y1-sy*16+1), z & 15] != UNSET).any()}
+        headroom = None if top is None else next((y-top-1 for y in range(top+1, MAX_Y+1)
+                                                  if self.state(x, y, z) != AIR), MAX_Y-top)
+        return dict(top_y=top, top_state=self.state(x, top, z) if top is not None else AIR,
+                    headroom=headroom, runs=runs, layers=sorted(layers))
+
+    def box(self, bounds):
+        box = box_bounds(bounds)
+        if math.prod(hi-lo+1 for lo, hi in zip(box[:3], box[3:])) > 262144:
+            raise ValueError('Box exceeds 262144 blocks')
+        ids, palette = self.reader.box(*box)
+        solid = ids != 0
+        tops = (box[4] - solid[:, ::-1, :].argmax(axis=1))[solid.any(axis=1)]
+        return dict(counts={state: int(n) for state, n in zip(palette, np.bincount(ids.ravel())) if n},
+                    non_air=int(solid.sum()), per_y=dict(zip(range(box[1], box[4]+1), solid.sum((0,2)).tolist())),
+                    top_range=[int(tops.min()), int(tops.max())] if tops.size else [None, None])
+
+    def layer_of(self, xyz):
+        x, y, z = xyz
+        writes = []
+        for name, version, _, ids in layer_sections(self.db, x >> 4, z >> 4, y >> 4):
+            index = int(ids[x & 15, y & 15, z & 15])
+            if index != UNSET:
+                state, = self.db.execute('SELECT state FROM palette WHERE id=?', (index,)).fetchone()
+                writes.append(dict(layer=name, version=version, state=state))
+        return dict(writes=writes, state=self.state(x, y, z), layer=writes[-1]['layer'] if writes else None)
+
+    def raycast(self, eye, target, max_distance=None, stop_at_target=True):
+        origin, end = np.asarray(eye, float), np.asarray(target, float)
+        if origin.shape != (3,) or end.shape != (3,) or not np.isfinite([origin, end]).all():
+            raise ValueError('Expected finite XYZ endpoints')
+        delta = end - origin
+        length = np.linalg.norm(delta)
+        if not length:
+            raise ValueError('Ray endpoints coincide')
+        direction = delta / length
+        limit = length if stop_at_target else math.inf
+        if max_distance is not None:
+            if not math.isfinite(max_distance) or max_distance < 0:
+                raise ValueError('Invalid ray length')
+            limit = min(limit, max_distance)
+        cell = np.floor(origin).astype(int)
+        radius = -1
+        for r in range(3):
+            if any(self.state(*(cell + np.array(offset)-r)) != AIR for offset in np.ndindex(*(3*(2*r+1,)))):
+                break
+            radius = r
+        state = self.state(*cell)
+        if state != AIR:
+            return dict(hit=True, hit_xyz=cell.tolist(), hit_state=state, distance=0.,
+                        clear_to_target=False, eye_clearance_radius=radius)
+        # Intersect the declared site first, so even unbounded rays can terminate.
+        lo, hi = np.array(self.bounds[:3]), np.array(self.bounds[3:])+1
+        inv = np.divide(1., direction, out=np.zeros(3), where=direction != 0)
+        a, b = (lo-origin)*inv, (hi-origin)*inv
+        near = max(0., np.where(direction != 0, np.minimum(a,b), -np.inf).max())
+        far = min(limit, np.where(direction != 0, np.maximum(a,b), np.inf).min())
+        if np.any((direction == 0) & ((origin < lo) | (origin >= hi))):
+            far = -1.
+        cell = np.floor(np.nextafter(origin+direction*near, origin+direction*near+direction)).astype(int)
+        step = np.sign(direction).astype(int)
+        while near <= far and np.all(cell >= lo) and np.all(cell < hi):
+            state = self.state(*cell)
+            if state != AIR:
+                return dict(hit=True, hit_xyz=cell.tolist(), hit_state=state, distance=float(near),
+                            clear_to_target=bool(near >= length), eye_clearance_radius=radius)
+            times = np.where(direction != 0, (cell+(step>0)-origin)*inv, np.inf)
+            near = times.min()
+            cell += (times == near)*step
+        return dict(hit=False, hit_xyz=None, hit_state=None, distance=None,
+                    clear_to_target=bool(limit >= length), eye_clearance_radius=radius)
+
+    def surface_map(self, bounds=None, stride=4):
+        x0,y0,z0,x1,y1,z1 = box_bounds(self.bounds if bounds is None else bounds)
+        if type(stride) != int or stride < 1:
+            raise ValueError('Stride must be a positive integer')
+        heights, materials = [], []
+        for z in range(z0, z1+1, stride):
+            row, states = [], []
+            for x in range(x0, x1+1, stride):
+                chunk = self.reader.chunk(x >> 4, z >> 4)
+                top, state = None, AIR
+                for sy in sorted(chunk[1] if chunk else (), reverse=True):
+                    start, end = max(0,y0-16*sy), min(16,y1-16*sy+1)
+                    if start >= end:
+                        continue
+                    indices, palette = chunk[1][sy]
+                    column = indices[start:end, z & 15, x & 15]
+                    hits = np.flatnonzero(np.asarray([s != AIR for s in palette])[column])
+                    if hits.size:
+                        top, state = sy*16+start+int(hits[-1]), palette[column[hits[-1]]]
+                        break
+                row.append(top)
+                states.append(state)
+            heights.append(row)
+            materials.append(states)
+        return dict(heights=heights, materials=materials, stride=stride)

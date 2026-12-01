@@ -44,6 +44,36 @@ def block_y(value):
     return int(value)
 
 
+_BOOL = {'true', 'false'}
+_CARDINAL = {'north', 'east', 'south', 'west'}
+_CONNECTIONS = dict.fromkeys(_CARDINAL, _BOOL)
+_STATES = {
+    '_stairs': dict(facing=_CARDINAL, half={'top', 'bottom'}, waterlogged=_BOOL,
+                    shape={'straight', 'inner_left', 'inner_right', 'outer_left', 'outer_right'}),
+    '_slab': dict(type={'top', 'bottom', 'double'}, waterlogged=_BOOL),
+    '_wall': dict(dict.fromkeys(_CARDINAL, {'none', 'low', 'tall'}), up=_BOOL, waterlogged=_BOOL),
+    '_leaves': dict(distance=set('1234567'), persistent=_BOOL, waterlogged=_BOOL),
+    '_log': dict(axis=set('xyz')), '_pillar': dict(axis=set('xyz')),
+    'water': dict(level=set(map(str, range(16)))), 'lava': dict(level=set(map(str, range(16)))),
+    'jack_o_lantern': dict(facing=_CARDINAL),
+    'lantern': dict(hanging=_BOOL, waterlogged=_BOOL),
+}
+for _suffix in ('_pane', '_fence', 'iron_bars'):
+    _STATES[_suffix] = dict(_CONNECTIONS, waterlogged=_BOOL)
+
+
+def _validate_properties(name, props):
+    if not props:
+        return
+    for family, schema in _STATES.items():
+        if name == family or (family.startswith('_') and name.endswith(family)) or (
+                family == 'lantern' and (name in ('soul_lantern', 'copper_lantern') or name.endswith('_copper_lantern'))):
+            for key, value in props.items():
+                if value not in schema.get(key, ()):
+                    raise ValueError(f'Invalid block property {name}[{key}={value}]')
+            return
+
+
 @lru_cache(maxsize=8192)
 def canonical_state(state):
     if not isinstance(state, str) or not (match := _STATE.fullmatch(state)):
@@ -54,6 +84,7 @@ def canonical_state(state):
     if pairs and len(props) != pairs.count(',') + 1:
         raise ValueError(f'Duplicate property in block state {state!r}')
     if namespace in (None, 'minecraft:'):
+        _validate_properties(name, props)
         _, props = mc.split_state(mc.normalize_block(mc.join_state(name, props)))
         if base in _AIR_NAMES:
             return AIR
@@ -201,19 +232,14 @@ class ChunkBuffer:
                 raise ValueError(f'Duplicate section Y {sy}')
             seen.add(sy)
             states = section.get('block_states')
-            if not states:
+            if states is None:
                 continue
-            names = [mc._entry_name(entry) for entry in states['palette']]
+            indices, names = mc.decode_section(states, out.cx, out.cz, sy)
             remap = [0 if name in _AIR_NAMES else out.palette.id(name) if normalize else out.palette.intern(name)
                      for name in names]
             if not any(remap):
                 continue
-            if 'data' not in states and len(remap) == 1:
-                ids = np.full(SECTION_SHAPE, remap[0], dtype=np.uint16)
-            else:
-                indices = unpack_indices(states['data'], max(4, (len(remap) - 1).bit_length()))
-                ids = np.ascontiguousarray(np.asarray(remap, dtype=np.uint16)[indices].reshape(SECTION_SHAPE)
-                                           .transpose(2, 0, 1))
+            ids = np.ascontiguousarray(np.asarray(remap, dtype=np.uint16)[indices.transpose(2, 0, 1)])
             if ids.any():
                 out.sections[sy] = ids
         return out
@@ -393,6 +419,8 @@ class _GeometryTags(nbt._R):
 
     def u(self, fmt):
         parser = _READ_TYPES[fmt]
+        if self.p + parser.size > len(self.b):
+            raise ValueError("Truncated geometry NBT")
         value = parser.unpack_from(self.b, self.p)[0]
         self.p += parser.size
         return value
