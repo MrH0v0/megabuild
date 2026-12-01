@@ -86,6 +86,21 @@ def test_stair_end_gap_and_height():
         assert any(e['kind'] == 'stair_join_mismatch' for e in result['errors'])
 
 
+def test_stair_join_mismatch_points_to_nearest_walkable_level():
+    from megabuild.audit import audit
+
+    patch = VoxelPatch()
+    treads = [(0, 9, 0), (1, 10, 0)]
+    landings = [(2, 0, 0), (2, 12, 0), (2, 20, 0)]
+    for x, y, z in treads + landings:
+        patch.paint((x, y - 1, z, x, y, z), 'stone')
+    patch.features.append(dict(kind='stairs', cells=treads, treads=[(p, p) for p in treads]))
+
+    result = audit(patch, (0, -1, 0, 2, 24, 0), walk_mask=landings, facade_span=None)
+    mismatches = [f for f in result['errors'] if f['kind'] == 'stair_join_mismatch']
+    assert [f['samples'] for f in mismatches] == [[(1, 10, 0), (2, 12, 0)]]
+
+
 @pytest.mark.parametrize(
     'view,mode',
     [('section_x', 'semantic'), ('section_y', 'material'), ('section_z', 'material'), ('plan', 'diff')],

@@ -132,8 +132,11 @@ def walk_graph(source, nodes, features, structural, finding, *, mask=(), headroo
                     )
     for _, p, (dx, dz) in endpoints:
         near = columns.get((p[0] + dx, p[2] + dz))
-        if near and min(abs(y - p[1]) for y in near) > 1:
-            flag('stair_join_mismatch', p, (p[0] + dx, min(near), p[2] + dz))
+        if not near:
+            continue
+        nearest_y = min(near, key=lambda y: abs(y - p[1]))
+        if abs(nearest_y - p[1]) > 1:
+            flag('stair_join_mismatch', p, (p[0] + dx, nearest_y, p[2] + dz))
     components = {}
     sizes = []
     for (x, z), levels in columns.items():
