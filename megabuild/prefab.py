@@ -268,27 +268,42 @@ class Assembler:
 
     def _write(self, destination, origin, values, strategy):
         if self.protect_mask is not None:
-            axes = tuple(slice(start,start+size) for start,size in zip(origin, values.shape))
+            axes = tuple(slice(start, start + size) for start, size in zip(origin, values.shape))
             mask = (values != UNSET) & self.protect_mask(*np.ogrid[axes])
             self.avoided_voxels += int(mask.sum())
-            values = np.where(mask,UNSET,values).astype(np.uint16,copy=False)
+            values = np.where(mask, UNSET, values).astype(np.uint16, copy=False)
         destination.write(origin, values, strategy)
 
     def place_with_report(self, prefab, at, **options):
         before = self.avoided_voxels
-        ports = self.place(prefab,at,**options)
-        return dict(ports=ports, avoided_voxels=self.avoided_voxels-before)
+        ports = self.place(prefab, at, **options)
+        return dict(ports=ports, avoided_voxels=self.avoided_voxels - before)
 
-    def cut_stairway(self, start, end, width, *, headroom=4, shoulder=2, materials=None):
+    def cut_stairway(self, start, end, width, *, headroom=4, shoulder=2, materials=None, ceiling_clamp=None):
         from .grammar import WHITE, grounded_stairway
         from .terrain import cut_stair_clearance
 
         if self.terrain is None:
             raise ValueError('Stairway cuts require a terrain field')
-        flight = grounded_stairway(start, end, width, self.terrain, materials=materials or WHITE,
-                                   palette=self.patch.palette)
-        cut_stair_clearance(flight, self.terrain, flight.features[0], headroom=headroom,
-                            shoulder=shoulder, retaining=(materials or WHITE).rib)
+        flight = grounded_stairway(
+            start, end, width, materials=materials or WHITE, palette=self.patch.palette
+        )
+        for part in ground_skirt(flight, self.terrain):
+            key = part.cx, part.sy, part.cz
+            # An earlier deck or explicitly carved tunnel takes precedence over new fill.
+            previous = self.patch.sections.get(key)
+            ids = np.where(previous == UNSET, part.ids, UNSET) if previous is not None else part.ids
+            flight.write(self._offset(part,(0,0,0)),ids,'keep_solid')
+        cut_stair_clearance(
+            flight,
+            self.terrain,
+            flight.features[0],
+            headroom=headroom,
+            shoulder=shoulder,
+            retaining=(materials or WHITE).rib,
+            existing=self.patch,
+            ceiling_clamp=ceiling_clamp,
+        )
         return self.place(Prefab(flight), (0, 0, 0), strategy='carve_air', grounded=False)
 
     def place(self, prefab, at, *, turns=0, mirror=None, palette_swap=None,
@@ -306,7 +321,7 @@ class Assembler:
         if turns or mirror is not None:
             prefab = prefab.transformed(turns, mirror)
         if cut is not None and (self.terrain is None or not isinstance(cut, dict)
-                                or not cut.keys() <= {'headroom', 'shoulder', 'retaining'}
+                                or not cut.keys() <= {'headroom', 'shoulder', 'retaining', 'ceiling_clamp'}
                                 or not any(f['kind'] == 'stairs' and 'treads' in f for f in prefab.patch.features)):
             raise ValueError('Road cuts require terrain and a prefab with registered stair cross-sections')
         delta = tuple(a - b for a, b in zip(at, prefab.anchor))
@@ -342,7 +357,7 @@ class Assembler:
             levels = np.flatnonzero(active.any(axis=(0, 2)))
             lx, ly, lz = self._offset(part, delta)
             first, last = int(levels[0]), int(levels[-1])
-            values = mapping[part.ids[:, first:last + 1, :]]
+            values = mapping[part.ids[:, first : last + 1, :]]
             self._write(self.patch, (lx,ly+first,lz), values, strategy)
         features = list(_move_features(prefab.patch.features, move))
         if cut is not None:
@@ -351,7 +366,7 @@ class Assembler:
             for feature in features:
                 if feature['kind'] == 'stairs':
                     excavation = VoxelPatch(self.patch.palette)
-                    cut_stair_clearance(excavation, self.terrain, feature, **cut)
+                    cut_stair_clearance(excavation, self.terrain, feature, existing=self.patch, **cut)
                     for part in excavation:
                         self._write(self.patch, self._offset(part,(0,0,0)), part.ids, 'carve_air')
         self.patch.features.extend(features)

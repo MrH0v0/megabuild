@@ -1,4 +1,5 @@
 """Version-bound scene nodes and exact intersections of sparse layer writes."""
+
 from collections import defaultdict
 from dataclasses import asdict, dataclass, field
 import json
@@ -9,7 +10,7 @@ from .anvil import UNSET
 from .geometry import box_bounds
 from .inspect import layer_sections
 
-DIRECTIONS = dict(north=(0,-1), south=(0,1), east=(1,0), west=(-1,0))
+DIRECTIONS = dict(north=(0, -1), south=(0, 1), east=(1, 0), west=(-1, 0))
 
 
 @dataclass
@@ -27,17 +28,22 @@ class SceneNode:
     parent: str | None = None
 
     def record(self, bounds):
-        if not all(isinstance(v,str) and v.strip() for v in (self.id,self.kind,self.layer)):
+        if not all(isinstance(v, str) and v.strip() for v in (self.id, self.kind, self.layer)):
             raise ValueError('Scene nodes need an id, kind and layer')
-        if self.protection not in ('locked','carve_only_registered','writable'):
+        if self.protection not in ('locked', 'carve_only_registered', 'writable'):
             raise ValueError('Unknown scene protection')
         box = box_bounds(self.bbox)
-        if any(box[i] < bounds[i] or box[i+3] > bounds[i+3] for i in range(3)):
+        if any(box[i] < bounds[i] or box[i + 3] > bounds[i + 3] for i in range(3)):
             raise ValueError('Scene node outside site')
         for port in self.ports.values():
             point = port['xyz']
-            if (len(point) != 3 or any(type(n) != int for n in point)
-                    or port.get('facing') not in (*DIRECTIONS, None) or port.get('width', 1) < 1):
+            if (
+                len(point) != 3
+                or any(type(n) != int for n in point)
+                or port.get('facing') not in (*DIRECTIONS, None)
+                or type(port.get('width', 1)) != int
+                or port.get('width', 1) < 1
+            ):
                 raise ValueError('Invalid scene port')
         for volume in self.clearances:
             box_bounds(volume)
@@ -45,16 +51,23 @@ class SceneNode:
 
 
 def intersects(a, b):
-    return all(a[i] <= b[i+3] and b[i] <= a[i+3] for i in range(3))
+    return all(a[i] <= b[i + 3] and b[i] <= a[i + 3] for i in range(3))
 
 
 def nodes(db, kind=None, layer=None, bbox=None):
     if db is None or not db.execute("SELECT 1 FROM sqlite_master WHERE name='scene_nodes'").fetchone():
         return []
-    rows = db.execute('SELECT n.data FROM scene_nodes n JOIN layers l ON l.version=n.version ORDER BY l.name,n.id')
-    return [n for (raw,) in rows for n in [json.loads(raw)]
-            if (kind is None or n['kind']==kind) and (layer is None or n['layer']==layer)
-            and (bbox is None or intersects(bbox, n['bbox']))]
+    rows = db.execute(
+        'SELECT n.data FROM scene_nodes n JOIN layers l ON l.version=n.version ORDER BY l.name,n.id'
+    )
+    return [
+        n
+        for (raw,) in rows
+        for n in [json.loads(raw)]
+        if (kind is None or n['kind'] == kind)
+        and (layer is None or n['layer'] == layer)
+        and (bbox is None or intersects(bbox, n['bbox']))
+    ]
 
 
 def save_nodes(db, version, layer, records, bounds):
@@ -64,46 +77,60 @@ def save_nodes(db, version, layer, records, bounds):
         if node.layer != layer or node.id in others:
             raise ValueError('Scene node id or layer conflict')
         record = node.record(bounds)
-        db.execute('INSERT INTO scene_nodes VALUES (?,?,?)', (version,node.id,json.dumps(record)))
+        others.add(node.id)
+        db.execute('INSERT INTO scene_nodes VALUES (?,?,?)', (version, node.id, json.dumps(record)))
 
 
 def conflicts(db, *, candidate=None, layer_pairs=()):
     """A candidate (name, patch) replaces that layer only for this preview."""
     events = {}
+    if db is None:
+        return {'events': [], 'registered_carve': 0}
     protected = [n for n in nodes(db) if n['protection'] != 'writable']
     if layer_pairs:
         for origin, culprit in layer_pairs:
-            query = ('SELECT min(cx),min(sy),min(cz),max(cx),max(sy),max(cz) FROM patches p '
-                     'JOIN layers l ON l.version=p.version WHERE l.name=?')
-            box = db.execute(query,(origin,)).fetchone()
+            query = (
+                'SELECT min(cx),min(sy),min(cz),max(cx),max(sy),max(cz) FROM patches p '
+                'JOIN layers l ON l.version=p.version WHERE l.name=?'
+            )
+            box = db.execute(query, (origin,)).fetchone()
             if box[0] is not None:
-                protected.append(dict(layer=origin, bbox=[n*16+(15 if i>=3 else 0) for i,n in enumerate(box)],
-                                      protection='locked', only=culprit))
+                protected.append(
+                    dict(
+                        layer=origin,
+                        bbox=[n * 16 + (15 if i >= 3 else 0) for i, n in enumerate(box)],
+                        protection='locked',
+                        only=culprit,
+                    )
+                )
     for node in protected:
         origin = node['layer']
         b = node['bbox']
-        query = ('SELECT p.cx,p.sy,p.cz FROM patches p JOIN layers l ON l.version=p.version '
-                 'WHERE l.name=? AND p.cx BETWEEN ? AND ? AND p.sy BETWEEN ? AND ? AND p.cz BETWEEN ? AND ?')
-        keys = {tuple(row) for row in db.execute(query,(origin, *(b[i]>>4 for i in (0,3,1,4,2,5))))}
-        if candidate and candidate[0]==origin:
+        query = (
+            'SELECT p.cx,p.sy,p.cz FROM patches p JOIN layers l ON l.version=p.version '
+            'WHERE l.name=? AND p.cx BETWEEN ? AND ? AND p.sy BETWEEN ? AND ? AND p.cz BETWEEN ? AND ?'
+        )
+        keys = {tuple(row) for row in db.execute(query, (origin, *(b[i] >> 4 for i in (0, 3, 1, 4, 2, 5))))}
+        if candidate and candidate[0] == origin:
             keys = set(candidate[1].sections)
-        for cx,sy,cz in keys:
-            start = (16*cx,16*sy,16*cz)
-            clipped = tuple(max(b[i],start[i]) for i in range(3)) + tuple(
-                min(b[i+3],start[i]+15) for i in range(3))
-            if any(clipped[i]>clipped[i+3] for i in range(3)):
+        for cx, sy, cz in keys:
+            start = (16 * cx, 16 * sy, 16 * cz)
+            clipped = tuple(max(b[i], start[i]) for i in range(3)) + tuple(
+                min(b[i + 3], start[i] + 15) for i in range(3)
+            )
+            if any(clipped[i] > clipped[i + 3] for i in range(3)):
                 continue
-            local = tuple(slice(clipped[i]-start[i],clipped[i+3]-start[i]+1) for i in range(3))
-            stack = {name: ids for name, _, _, ids in layer_sections(db,cx,cz,sy)}
+            local = tuple(slice(clipped[i] - start[i], clipped[i + 3] - start[i] + 1) for i in range(3))
+            stack = {name: ids for name, _, _, ids in layer_sections(db, cx, cz, sy)}
             if candidate:
                 name, patch = candidate
-                stack.pop(name,None)
-                if (ids := patch.sections.get((cx,sy,cz))) is not None:
+                stack.pop(name, None)
+                if (ids := patch.sections.get((cx, sy, cz))) is not None:
                     # Compare using the persistent palette. Unknown states are new solids.
-                    table = np.full(65536,65536,np.int32)
+                    table = np.full(65536, 65536, np.int32)
                     table[UNSET] = UNSET
-                    for i,state in enumerate(patch.palette.states):
-                        row = db.execute('SELECT id FROM palette WHERE state=?',(state,)).fetchone()
+                    for i, state in enumerate(patch.palette.states):
+                        row = db.execute('SELECT id FROM palette WHERE state=?', (state,)).fetchone()
                         if row:
                             table[i] = row[0]
                     stack[name] = table[ids]
@@ -122,21 +149,41 @@ def conflicts(db, *, candidate=None, layer_pairs=()):
                         culprit in node.get('allowed_carvers', ())
                         or any(intersects((*xyz, *xyz), box) for box in node.get('clearances', ()))
                     )
-                    kind = ('registered_carve' if allowed else 'unauthorized_carve') if carve else 'unauthorized_overwrite'
-                    events[origin,culprit,xyz] = kind
+                    kind = (
+                        ('registered_carve' if allowed else 'unauthorized_carve')
+                        if carve
+                        else 'unauthorized_overwrite'
+                    )
+                    key = origin, culprit, xyz
+                    if kind != 'registered_carve' or key not in events:
+                        events[key] = kind
     groups = defaultdict(list)
-    for (origin,culprit,xyz),kind in sorted(events.items()):
-        groups[kind,origin,culprit].append(xyz)
+    for (origin, culprit, xyz), kind in sorted(events.items()):
+        groups[kind, origin, culprit].append(xyz)
     findings = []
-    for (kind,origin,culprit),cells in groups.items():
+    for (kind, origin, culprit), cells in groups.items():
         points = np.array(cells)
-        findings.append(dict(kind=kind,origin_layer=origin,culprit_layer=culprit,voxel_count=len(cells),
-                             bbox=[*points.min(0).tolist(),*points.max(0).tolist()],samples=cells[:16]))
-    return dict(events=findings, registered_carve=sum(f['voxel_count'] for f in findings if f['kind']=='registered_carve'))
+        findings.append(
+            dict(
+                kind=kind,
+                origin_layer=origin,
+                culprit_layer=culprit,
+                voxel_count=len(cells),
+                bbox=[*points.min(0).tolist(), *points.max(0).tolist()],
+                samples=cells[:16],
+            )
+        )
+    return dict(
+        events=findings,
+        registered_carve=sum(f['voxel_count'] for f in findings if f['kind'] == 'registered_carve'),
+    )
 
 
 def enforce(db, changed):
-    hits = [f for f in conflicts(db)['events'] if changed in (f['origin_layer'],f['culprit_layer'])
-            and f['kind'] != 'registered_carve']
+    hits = [
+        f
+        for f in conflicts(db)['events']
+        if changed in (f['origin_layer'], f['culprit_layer']) and f['kind'] != 'registered_carve'
+    ]
     if hits:
         raise ValueError(json.dumps(hits))

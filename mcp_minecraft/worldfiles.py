@@ -43,8 +43,13 @@ def file_lock(handle, *, shared):
         from ctypes import wintypes
 
         class Overlapped(ctypes.Structure):
-            _fields_ = [('internal', ctypes.c_size_t), ('internal_high', ctypes.c_size_t),
-                        ('offset', wintypes.DWORD), ('offset_high', wintypes.DWORD), ('event', wintypes.HANDLE)]
+            _fields_ = [
+                ('internal', ctypes.c_size_t),
+                ('internal_high', ctypes.c_size_t),
+                ('offset', wintypes.DWORD),
+                ('offset_high', wintypes.DWORD),
+                ('event', wintypes.HANDLE),
+            ]
 
         kernel = ctypes.WinDLL('kernel32', use_last_error=True)
         native = wintypes.HANDLE(msvcrt.get_osfhandle(handle.fileno()))

@@ -1,6 +1,6 @@
 # Megabuild 下游建造手册
 
-Megabuild 面向 Minecraft Java 26.3 的千格级白石山城。用稀疏 section 生成地形、构件和建筑图层，再离线合成到 `.mca`。成图标准以 `wish/` 参考为准，重点看自然崖壁、贯通拱洞、真凹进的窗廊、承重接触和远近光影。
+Megabuild 在 Minecraft Java 26.3 高世界中用稀疏 section 生成地形、构件和建筑图层，再离线合成到 `.mca`。
 
 ## 启动独立 MCP
 
@@ -10,9 +10,19 @@ Megabuild 面向 Minecraft Java 26.3 的千格级白石山城。用稀疏 sectio
 .\.venv\Scripts\python.exe lab/lab.py mega-mcp
 ```
 
-服务名为 `megabuild`。用 `mega_world_init` 声明包含两端的 `[x0,y0,z0,x1,y1,z1]` 场地盒。它会在 `mcserver/megabuild-audit/<world_id>/` 新建工作世界和 `layers.sqlite3`。本机需要已安装的 26.3 客户端 JAR、服务端 JAR 与 Java 25。服务器冷启只用于隔离工作世界的初始化和验服。
+服务名为 `megabuild`。用 `mega_world_init` 声明包含两端的 `[x0,y0,z0,x1,y1,z1]` 场地盒。它会在 `mcserver/megabuild-audit/<world_id>/` 新建工作世界和 `layers.sqlite3`。原生冷启需要已安装的 26.3 服务端 JAR 与 Java 25。软件渲染有客户端纹理时使用纹理，缺少纹理时按方块颜色出图。服务器冷启只用于隔离工作世界的初始化和验服。
 
-## 五步建造流程
+## v2 场景工作流
+
+1. **灰模推演。** 给 `mega_layer_commit` 传 `blockout` 数组。每项填唯一的 `id`、`kind` 和包含两端的世界坐标 `bbox`，可附 `land_use`、`ports` 和 `parent`。默认生成 `05_blockout` 图层及其场景节点。白色代表建筑体量，黄、绿、浅蓝分别标示道路、园林和水院。先看体量、路网与用地面积。
+2. **登记构件和保护范围。** `mega_scene(op="list")` 可按 `kind`、`layer` 或 `bbox` 过滤。随图层提交 `nodes`，或在已有层上用 `upsert`、`remove` 修改登记。节点的 `ports` 字典按名字记录可站立踏面方块的世界坐标 `xyz`、`facing`、`width` 和 `kind="walk"`。需互通的端口用 `connects_to="节点名.端口名"` 指向另一端。随预制件放置传 `node` 时，资产连接点随旋转、镜像和平移转成世界坐标。
+3. **核实空间关系。** 调 `mega_probe`，其中 `op` 可以是 `column`、`box`、`surface_map`、`layer_of`、`raycast`。先看列游程、净空和最终写入层。用 `mega_render(quality="preview", view="plan", mode="semantic")` 查看分区，用 `view="section_x"`、`section_y` 或 `section_z` 加整数 `slice_at` 和 `slab_thickness` 核对内部。语义图会叠加当前修订已审出的浮空、破坏和断路位置。透视草图默认输出 480×270，先以 240×135 采样，再放大成图。返回的 `sample_pixels` 记录实际采样尺寸。
+4. **提交精模、审计路线。** 记录灰模的 `layer_version` 后以 `drop=true` 移出活动层，可用 `rollback` 恢复。每次提交记录 `world_revision` 和 `diff` 的增、删、替换计数。固定相机和边界比较前后两版。俯视或剖切图的 `mode="diff"` 以绿、红、黄表示新增、删除和修改，默认比较上次发布，传 `revision` 可选择有记录的旧修订。用 `mega_audit` 复查楼梯接缝、桥端落地、四格净空和端口连通。优先按 `floating_closeups` 检查较大的悬空组件，补齐基座后复审。用 `land_use_summary` 对比同一场地的屋面与公共空间面积。
+5. **终审与交付。** 给 `mega_render` 传节点名或包围盒 `frame_target`，用 `azimuth`、`elevation` 和 `margin` 调整构图。相机碰墙时按返回坐标调整。用 `mega_export_mesh` 传 `name` 和 `node` 或 `bounds`，从返回的 `obj`、`mtl` 路径取得同目录模型与材质。导出的四边面以整格外表面表示体量，实际方块属性保存在世界内。完成原生冷启、日志及抽样属性检查后，由 `mega_world_finalize` 发布可游玩的世界副本。
+
+`writable` 层可正常叠放。`locked` 保护节点范围内由本层写入的实心格。`carve_only_registered` 配合 `allowed_carvers` 图层名单或 `clearances` 盒列表登记合法开洞。提交前可用 `mega_scene(op="check_overlaps", layer=层名, voxels=体素配方)` 预演。旧地块可向 `mega_audit` 提供 `layer_pairs` 和 `walk_mask`，分别指定需检查的层对和踏面坐标。
+
+## 资产与精模施工
 
 ### 1. 逐件制作并验收资产
 
@@ -68,7 +78,7 @@ Megabuild 面向 Minecraft Java 26.3 的千格级白石山城。用稀疏 sectio
 ## 连续台地与自定义建筑资产
 
 - 在 `mega_layer_commit` 的地形对象里传 `benches`，每项用 `x,z,y,radius_x,radius_z,height,depth,bay,stories` 定义连续台面、挡墙高度和下缘券廊。多层同心台地按高度由低到高裁切，台缘券廊沿整圈排券，保留靠山侧支承。
-- 台阶和大道可用 `Assembler.cut_stairway` 直接切开完整通道到地表，也可给已验收台阶资产的 `placements` 项传 `cut: {"headroom": 5, "shoulder": 2}`。工具按旋转、镜像后的实际截面切坡，两侧砌颊墙并登记完整净空。
+- 台阶和大道可用 `Assembler.cut_stairway` 按全宽切出通道净空，也可给已验收台阶资产的 `placements` 项传 `cut: {"headroom": 5, "shoulder": 2}`。工具按变换后的截面切坡，单层露天台地可切到坡面。叠层作业保护上方结构，在返回的阶梯特征中查看 `capped_columns`。已知顶界可传 `ceiling_clamp`。工具按坡面和指定顶界中较低的一处收住，遇到更低的上层台地或已有顶板会提前停止。
 - `mega_prefab_save` 支持 `columned_portico`、`bracket_balcony`、`gothic_parapet`、`ceremonial_arch`、`royal_dome` 和 `court_complex`。材质可用 `"warm_white"` 或自行传 `Masonry` 参数。皇家穹顶用青金石、蓝混凝土、金块与铜肋。
 - 自定义资产可提交 `recipe: {"voxels": {"boxes": [{"bounds": [0,0,0,8,1,8], "state": "sandstone"}], "blocks": [[4,1,8,"air"]]}}`。复杂脚本可在本地生成 `VoxelPatch` 并用 `voxel_recipe(patch)` 编码区段。体素数据可作为组合资产的子件，净空登记随子件变换，组合整体根据合成后的脚位推断承重。单件可以显式登记 `supports`，保存时可填写资产锚点和连接口。入库仍须生成四向转台并通过几何体检，再显式 `accept`。
 
@@ -78,6 +88,12 @@ Megabuild 面向 Minecraft Java 26.3 的千格级白石山城。用稀疏 sectio
 - `sweep` 可沿半径逐渐弯转横向街线，南北中轴位置固定。栅格化和 `point` 使用同一坐标变换，便于在大道节点落位门楼、桥头和广场。
 - 将广播兼容的 X、Z 数组传给 `plan.raster(x, z)`。结果含环路、放射道、地块间小巷、广场、地块 ID，以及距两类地块边界的距离。地块 ID 随道路与广场切分，在道路和地块范围之外为负值。
 - `raster.perimeter_wings(wing_depth, stories=(2, 3, 4), floor_height=8, ridge_height=4)` 生成合围建筑和中庭的掩码、相对地面高度、立面与沿墙方向距离。沿墙距离可用来布窗、排券与错开屋面瓦缝。将建筑、中庭、水景和道路按掩码写入独立的稀疏层。路网是平面规划，落盘时要接上各级地面、雕出完整的拱券净空，并复核阶梯接缝及承重。
+
+## 分区、基础与公共空间
+
+`ContourBench` 与 `PolarPlan` 使用相同的 `taper` 和 `shoulder` 轮廓。`Terrace` 只传旧式 `shoulder` 时，该值须非负，正值表示过渡坡宽。启用 `taper` 或显式指定 `blend_width` 时，轮廓参数 `shoulder` 的取值范围为 -0.5 到 0.5（含两端）。要单独控制轮廓饱满度与过渡坡宽，同时传 `shoulder` 与 `blend_width`。按从内向外的环带索引和从小到大排列的径向方位索引设置 `PolarPlan.zoning[(环带, 扇区)]`。在 `park`、`water_court`、`buffer` 分区内保留公共空间，`raster.zone_areas()` 返回各类地块的面积。
+
+给单列承重柱或树干调用 `ground_skirt(..., strict=True)`，可在结果的 `skirt_report` 查看实际接地和跳过的列数。公共空间可从 `water_court`、`garden_pergola`、`arcade_hall` 开始组合。上述原语与自定义资产共用同一套预览、承重及净空检查。
 
 ## 复现实验
 

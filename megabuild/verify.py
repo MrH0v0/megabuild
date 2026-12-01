@@ -1,4 +1,5 @@
 """Native Minecraft block predicates compare omitted default properties correctly."""
+
 import time
 
 
@@ -18,7 +19,7 @@ def verify(connection, samples):
     for start in range(0, len(chunks), 5):
         loaded = []
         try:
-            for cx, cz in chunks[start:start + 5]:
+            for cx, cz in chunks[start : start + 5]:
                 reply = connection.command(f'forceload add {cx * 16} {cz * 16}')
                 if not reply.lower().startswith('marked'):
                     raise RuntimeError(f'Minecraft failed to load sample chunk ({cx}, {cz})')
@@ -31,8 +32,16 @@ def verify(connection, samples):
                     if type_match and name != state:
                         reply = _matches(connection, xyz, state)
                     matched = reply.startswith('Test passed')
-                    outcomes.append(dict(xyz=list(xyz), expected=state, matched=matched, response=reply,
-                                         type_match=type_match, state_match=matched))
+                    outcomes.append(
+                        dict(
+                            xyz=list(xyz),
+                            expected=state,
+                            matched=matched,
+                            response=reply,
+                            type_match=type_match,
+                            state_match=matched if name != state else None,
+                        )
+                    )
         finally:
             for cx, cz in loaded:
                 connection.command(f'forceload remove {cx * 16} {cz * 16}')

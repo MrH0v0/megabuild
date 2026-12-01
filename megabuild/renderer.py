@@ -386,13 +386,13 @@ def _trace(scene, materials, origins, directions, maximum, *, start=0.0, shadows
             hits[take], hit_time[take] = states[visible], t[visible]
             normal_axis = face[visible]
             hit_face[take] = normal_axis * 2 + ~positive[visible, normal_axis]
-        remaining = ~visible
-        active = active[remaining]
-        if not len(active):
-            break
-        cell, code = cell[remaining], code[remaining]
-        origin, ray, inv, par = origin[remaining], ray[remaining], inv[remaining], par[remaining]
-        positive = positive[remaining]
+            remaining = ~visible
+            active = active[remaining]
+            if not len(active):
+                break
+            cell, code = cell[remaining], code[remaining]
+            origin, ray, inv, par = origin[remaining], ray[remaining], inv[remaining], par[remaining]
+            positive = positive[remaining]
         size = scene.jump(*cell.T, code)
         boundary = (cell // size[:, None] + positive) * size[:, None]
         following = np.where(par, np.inf, (boundary - origin) * inv)
@@ -401,6 +401,8 @@ def _trace(scene, materials, origins, directions, maximum, *, start=0.0, shadows
         keep = following_t + _EPS < exit_at[active]
         # Set crossed coordinates from integer grid boundaries. A time epsilon
         # alone cannot cross a face on nearly parallel, negative-going rays.
+        if keep.all():
+            keep = slice(None)
         crossed = following[keep] == following_t[keep, None]
         at = np.floor(origin[keep] + following_t[keep, None] * ray[keep]).astype(np.int32)
         low = (cell[keep] // size[keep, None]) * size[keep, None]
@@ -575,6 +577,22 @@ class Renderer:
                 tile = tile.resize((width, end - start), Image.Resampling.LANCZOS)
             full.paste(tile.crop((0, y0 - start, width, y1 - start)), (0, y0))
         return full
+
+    def preview(self, view, camera=None, *, width=480, height=270):
+        """Fast framing pass. Report the sampling grid separately from the output size."""
+        from copy import copy
+        from dataclasses import replace
+
+        sketch = copy(self)
+        sketch.light = replace(self.light, shadows=False, ambient_occlusion=False)
+        scale = 0.5 if width * height >= 480 * 270 else 1.0
+        w, h = max(1, round(width * scale)), max(1, round(height * scale))
+        img = (
+            sketch.perspective(camera, width=w, height=h)
+            if view == 'perspective'
+            else sketch.elevation(view, width=w, height=h)
+        )
+        return img.resize((width,height),Image.Resampling.BILINEAR),(w,h)
 
     def perspective(self, camera, *, width=1600, height=900, ssaa=1):
         if width > 1920:
