@@ -324,8 +324,11 @@ def cut_stair_clearance(patch, terrain, feature, *, headroom=4, shoulder=2,
         raise ValueError('Cut each straight flight separately')
     spans = []
     cross = 0 if dz else 2
-    for (x, y, z), (left, right) in zip(cells, feature['treads'], strict=True):
+    steps = list(zip(cells, feature['treads'], strict=True))
+    for (_, y, _), _ in steps:
+        block_y(y)
         block_y(y + headroom)
+    for (x, y, z), (left, right) in steps:
         first, last = sorted((left[cross], right[cross]))
         first, last = first - 1, last + 1
         for i in range(first - shoulder, last + shoulder + 1):

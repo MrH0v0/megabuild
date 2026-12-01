@@ -578,7 +578,11 @@ def _features(source, features, structural):
             if type(headroom) is not int or headroom < 4:
                 raise ValueError('Stairway headroom must be at least four blocks')
             blocked = set(_clearance(source, spans))
-            blocked.update(_clearance(source, (((x, y + 1, z), (x, y + headroom, z)) for x, y, z in walkable)))
+            ceiling = [cell for cell in walkable if cell[1] + headroom > MAX_Y]
+            if ceiling:
+                errors.append(_feature_error('insufficient_world_headroom', ceiling, feature))
+            blocked.update(_clearance(source, (((x, y + 1, z), (x, min(MAX_Y, y + headroom), z))
+                                               for x, y, z in walkable if y < MAX_Y)))
             if blocked:
                 errors.append(_feature_error('blocked_stairway', blocked, feature, source))
             broken = {(x, y, z) for x, y, z in walkable

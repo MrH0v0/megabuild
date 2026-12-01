@@ -228,3 +228,21 @@ def test_retry_after_interrupted_second_region_uses_original_base(world, monkeyp
     store.replace_layer('00', [], palette)
     store.commit()
     assert world.payload(0, 0) is None and world.payload(32, 0) is None
+
+
+@pytest.mark.parametrize('block', ['lantern', 'soul_lantern', 'copper_lantern', 'waxed_oxidized_copper_lantern'])
+def test_lantern_properties(block):
+    from megabuild.anvil import canonical_state
+
+    assert 'hanging=true' in canonical_state(f'{block}[hanging=true]')
+    with pytest.raises(ValueError, match='Invalid block property'):
+        canonical_state(f'{block}[facing=north]')
+
+
+def test_jack_o_lantern_properties():
+    from megabuild.anvil import canonical_state
+
+    assert canonical_state('jack_o_lantern[facing=north]') == 'minecraft:jack_o_lantern[facing=north]'
+    for properties in ('facing=up', 'hanging=true'):
+        with pytest.raises(ValueError, match='Invalid block property'):
+            canonical_state(f'jack_o_lantern[{properties}]')

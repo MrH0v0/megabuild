@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 import time
 
-from . import grammar
+from . import grammar, inspect
 from .anvil import DATA_VERSION, MAX_Y, MIN_Y, AnvilWorld, Palette, canonical_state, nbt, worldfiles
 from .audit import audit, effective_terrain
 from .chunky import DEFAULT_EXPOSURE, final_render, render_chunky, validate_exposure
@@ -32,6 +32,11 @@ def _name(name):
     if not isinstance(name, str) or not _NAME.fullmatch(name):
         raise ValueError('Use 1 to 64 letters, digits, underscores or hyphens')
     return name
+
+
+def _texture_jar():
+    jar = Path(__file__).resolve().parents[1] / 'mcserver/lab/minecraft/versions/26.3/26.3.jar'
+    return jar if jar.is_file() else None
 
 
 def _bounds(bounds):
@@ -179,7 +184,7 @@ class MegaBuild:
                 raise ValueError('Turntable tile size must be 160–900 pixels')
             path = folder / 'prefab-renders' / f'{name}.png'
             path.parent.mkdir(exist_ok=True)
-            picture = asset_turntable(Renderer(prefab.patch, bounds, client_jar=lab_config().CLIENT_JAR), size=size)
+            picture = asset_turntable(Renderer(prefab.patch, bounds, client_jar=_texture_jar()), size=size)
             picture.save(path)
         return {'name': name, 'verified': accept or prefab.verified, 'audit': report, 'image': str(path)}, path
 
@@ -189,8 +194,17 @@ class MegaBuild:
                 for manifest in sorted(directory.glob('*.json')) for record in (_read(manifest),)
                 if (directory / f"{record['name']}.mbprefab.npz").is_file()]
 
-    def layer_commit(self, world_id, *, layer=None, terrain=None, placements=None, features=None, rollback=None):
+    def probe(self, world_id, op, **options):
+        folder = _folder(world_id)
+        store = _store(folder)
+        with store.reading() as db:
+            return inspect.Probe(store.world.world, db, _read(folder / "site.json")["bounds"]).query(op, options)
+
+    def layer_commit(self, world_id, *, layer=None, terrain=None, placements=None, features=None, rollback=None, drop=False):
         primary = [value is not None for value in (terrain, placements, rollback)]
+        primary.append(drop)
+        if drop and features is not None:
+            raise ValueError('Cannot set features when dropping a layer')
         if sum(primary) > 1 or (any(primary) and layer is None):
             raise ValueError('Terrain, placements and rollback each require a layer and are mutually exclusive')
         if layer is not None:
@@ -241,13 +255,13 @@ class MegaBuild:
         self.cached = None
         started = time.perf_counter()
         result = store.commit_site(site_path, _json, name=layer, sections=sections, palette=palette,
-                                   terrain=terrain, features=features, rollback=rollback)
+                                   terrain=terrain, features=features, rollback=rollback, drop=drop)
         return {**result, 'commit_seconds': round(time.perf_counter() - started, 3)}
 
     def audit(self, world_id, *, intents=(), facade_span=28, support_y=None):
         folder = _folder(world_id)
         started = time.perf_counter()
-        with worldfiles.instance_lock(_world(folder).parent), worldfiles.offline_world(_world(folder)):
+        with worldfiles.instance_lock(_world(folder).parent, shared=True), worldfiles.offline_world(_world(folder)):
             _store(folder).check_published()
             site = _read(folder / 'site.json')
             result = audit(_world(folder), site['bounds'], site=site['bounds'], terrain=_site_terrain(site),
@@ -261,7 +275,6 @@ class MegaBuild:
 
     def render(self, world_id, *, name, view='perspective', bounds=None, camera=None, width=1600, height=900,
                quality='draft', use_chunky=False, spp=24, sun=None, exposure=DEFAULT_EXPOSURE):
-        lab = lab_config()
         folder = _folder(world_id)
         name = _name(name)
         if quality not in ('draft', 'final'):
@@ -277,9 +290,9 @@ class MegaBuild:
             raise ValueError('Render bounds must be within the declared site')
         light = Light(**(sun or {}))
         start = time.perf_counter()
-        key = (world_id, box, light)
         world = _world(folder)
-        with worldfiles.instance_lock(world.parent):
+        with worldfiles.instance_lock(world.parent, shared=True):
+            key = (world_id, box, light, _store(folder).check_published())
             camera = camera or camera_suite(box)['southeast']
             ssaa = 2 if quality == 'final' else 1
             info = {'engine': 'megabuild', 'ssaa': ssaa, 'chunky': None}
@@ -287,6 +300,7 @@ class MegaBuild:
             if view == 'perspective' and quality == 'final' and use_chunky:
                 self.cached = None
                 out = folder / 'chunky' / f'{name}-{time.time_ns()}'
+                lab = lab_config()
                 chunky = render_chunky(world, box, camera, out, java=lab.java(), client_jar=lab.CLIENT_JAR,
                                        width=width, height=height, spp=spp, light=light, exposure=exposure)
             index_start = time.perf_counter()
@@ -297,7 +311,7 @@ class MegaBuild:
                 with worldfiles.offline_world(world):
                     if self.cached is None or self.cached[0] != key:
                         self.cached = None
-                        self.cached = key, Renderer(world, box, client_jar=lab.CLIENT_JAR, light=light)
+                        self.cached = key, Renderer(world, box, client_jar=_texture_jar(), light=light)
                     renderer = self.cached[1]
                 index_seconds = time.perf_counter() - index_start
                 if view == 'perspective' and quality == 'final':
@@ -334,7 +348,7 @@ class MegaBuild:
             if (len(spawn) != 3 or any(type(axis) is not int for axis in spawn)
                     or not _inside((*spawn, *spawn), site['bounds'])):
                 raise ValueError('Spawn requires three coordinates within the site')
-        from lab.mega_scale_probe import verify
+        from .verify import verify
 
         samples = defaultdict(dict)
         if not isinstance(checks, (list, tuple)) or len(checks) > 2_000:
@@ -347,6 +361,9 @@ class MegaBuild:
                 raise ValueError('Readback point is outside the site')
             samples[position[0] >> 4, position[2] >> 4][position] = canonical_state(check['state'])
         with worldfiles.instance_lock(runtime.server):
+            _store(folder).check_published()
+            if output.exists():
+                raise FileExistsError(output)
             if spawn is not None:
                 runtime.set_spawn(spawn)
             start = time.perf_counter()
@@ -359,6 +376,9 @@ class MegaBuild:
                       'cold_start_seconds': round(cold - start, 3),
                       'validation_seconds': round(time.perf_counter() - start, 3),
                       'samples': len(outcomes), 'matches': good,
+                      'game_port': runtime.game_port, 'rcon_port': runtime.rcon_port,
+                      'type_matches': sum(row['type_match'] for row in outcomes),
+                      'state_matches': sum(row['state_match'] for row in outcomes),
                       'log_error_count': errors, 'log_error_first_lines': lines}
             _json(folder / 'finalize-samples.json', outcomes)
             _json(folder / 'finalize-report.json', report)
@@ -366,10 +386,22 @@ class MegaBuild:
                 raise ValueError('Native cold verification failed. See finalize-report.json and finalize-samples.json.')
             self.cached = None
             output.parent.mkdir(exist_ok=True)
-            worldfiles.copy_world(runtime.world, output)
+            export_copy(runtime.world, output)
         report['export'] = str(output)
         _json(folder / 'finalize-report.json', report)
         return report
+
+
+def export_copy(world, output):
+    from tempfile import TemporaryDirectory
+    from .anvil import mc
+    with TemporaryDirectory(dir=output.parent, prefix='.staging-') as temporary:
+        stage = Path(temporary) / 'world'
+        worldfiles.copy_world(world, stage)
+        mc._checked_level(stage)
+        if output.exists():
+            raise FileExistsError(output)
+        stage.rename(output)
 
 
 def main():
@@ -412,7 +444,11 @@ def main():
              world, ('world_id',))
     register('mega_layer_commit', 'Compose staged layers into atomic Minecraft 26.3 region updates.',
              app.layer_commit, {**world, 'layer': string, 'terrain': obj, 'placements': array, 'features': array,
-                                'rollback': integer}, ('world_id',))
+                                'rollback': integer, 'drop': boolean}, ('world_id',))
+    register('mega_probe', 'Inspect a column, box, ray, surface map or layer ownership.', app.probe,
+             {**world, 'op': string, 'x': integer, 'z': integer, 'y0': integer, 'y1': integer,
+              'xyz': array, 'bounds': bounds, 'eye': array, 'target': array, 'stride': integer,
+              'max_distance': {'type': 'number'}, 'stop_at_target': boolean}, ('world_id', 'op'))
     register('mega_audit', 'Find world bounds defects, unsupported geometry and obstructed openings.',
              app.audit, {**world, 'intents': array, 'facade_span': integer, 'support_y': integer}, ('world_id',))
     register('mega_render', 'Render a saved scene in warm sun and cool shade. Final mode supports 2× or Chunky.',

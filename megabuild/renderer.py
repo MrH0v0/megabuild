@@ -235,7 +235,10 @@ class Scene:
 class _Textures(native.Textures):
     def __init__(self, jar):
         if jar is None:
-            super().__init__()
+            try:
+                super().__init__()
+            except FileNotFoundError:
+                self.z, self.names, self.cache = None, set(), {}
         else:
             self.z = ZipFile(jar)
             prefix = 'assets/minecraft/textures/block/'
@@ -315,7 +318,8 @@ class Materials:
                     self.partial[i] = True
                     self.boxes[i, :len(boxes)] = boxes
         finally:
-            textures.z.close()
+            if textures.z is not None:
+                textures.z.close()
         self.mean = self.texture.mean(axis=(2, 3))
 
 
@@ -362,9 +366,9 @@ def _trace(scene, materials, origins, directions, maximum, *, start=0.0, shadows
     t, face = entry[active], near[active].argmax(axis=1)
     origin, ray, inv, par = origins[active], directions[active], inverse[active], parallel[active]
     positive = ray > 0
+    cell = np.floor(origin + (t[:, None] + _EPS) * ray).astype(np.int32)
+    cell = cell.clip(scene.minimum, scene.maximum - 1).astype(np.int32, copy=False)
     while len(active):
-        cell = np.floor(origin + (t[:, None] + _EPS) * ray).astype(np.int32)
-        cell = cell.clip(scene.minimum, scene.maximum - 1).astype(np.int32, copy=False)
         x, y, z = cell.T
         code = scene.section_codes(x, y, z, bounded=True)
         states = scene.states(x, y, z, code)
@@ -395,6 +399,13 @@ def _trace(scene, materials, origins, directions, maximum, *, start=0.0, shadows
         axis = following.argmin(axis=1)
         following_t = following[np.arange(len(active)), axis]
         keep = following_t + _EPS < exit_at[active]
+        # Set crossed coordinates from integer grid boundaries. A time epsilon
+        # alone cannot cross a face on nearly parallel, negative-going rays.
+        crossed = following[keep] == following_t[keep, None]
+        at = np.floor(origin[keep] + following_t[keep, None] * ray[keep]).astype(np.int32)
+        low = (cell[keep] // size[keep, None]) * size[keep, None]
+        cell = np.where(crossed, boundary[keep] - ~positive[keep], at.clip(low, low + size[keep, None] - 1))
+        cell = cell.clip(scene.minimum, scene.maximum - 1)
         t, face = following_t[keep], axis[keep]
         active, origin, ray, inv, par, positive = (a[keep] for a in (active, origin, ray, inv, par, positive))
     return hits, hit_time, hit_face

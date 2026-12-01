@@ -4,7 +4,6 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 import json
-import msvcrt
 import os
 from pathlib import Path
 import shutil
@@ -31,19 +30,20 @@ PACK = 'lab-height'
 PACK_ID = f'file/{PACK}'
 MIN_Y, MAX_Y = -64, 2031
 
-os.environ.update(MC_DIR=str(GAME), MC_SERVER_DIR=str(SERVER), MC_VERSION=VERSION,
-                  MC_FLUSH_BEFORE_UNLOAD='1')
 MCB_SOURCE = Path(os.environ.get('LAB_MCB_SOURCE', ROOT)).resolve()
 sys.path.insert(0, str(MCB_SOURCE / 'mcp_minecraft'))
 import mc
 
-mc.GAME_PORT, mc.RCON_PORT = GAME_PORT, RCON_PORT
-if INSTANCE == 'audit':
-    existing = mc.read_props()
-    if (existing.get('server-port', str(GAME_PORT)), existing.get('rcon.port', str(RCON_PORT))) != (
-        str(GAME_PORT), str(RCON_PORT)
-    ):
-        raise SystemExit('Audit instance must use game port 25566 and RCON port 25576')
+def configure():
+    os.environ.update(MC_DIR=str(GAME), MC_SERVER_DIR=str(SERVER), MC_VERSION=VERSION,
+                      MC_FLUSH_BEFORE_UNLOAD='1')
+    mc.MC, mc.SAVES, mc.SERVER_DIR, mc.VERSION = str(GAME), str(GAME / 'saves'), str(SERVER), VERSION
+    mc.GAME_PORT, mc.RCON_PORT = GAME_PORT, RCON_PORT
+    if INSTANCE == 'audit':
+        props = mc.read_props()
+        if (props.get('server-port', str(GAME_PORT)), props.get('rcon.port', str(RCON_PORT))) != (
+                str(GAME_PORT), str(RCON_PORT)):
+            raise SystemExit('Audit instance must use game port 25566 and RCON port 25576')
 
 
 def java():
@@ -87,6 +87,7 @@ def enable_height_pack(world):
 
 @contextmanager
 def lifecycle_lock():
+    import msvcrt
     STATE.mkdir(parents=True, exist_ok=True)
     with (STATE / 'lifecycle.lock').open('a+b') as handle:
         try:
@@ -102,6 +103,7 @@ def lifecycle_lock():
 @contextmanager
 def offline_world(world):
     """Hold a shared Windows byte lock overlapping Minecraft's exclusive session lock."""
+    import msvcrt
     lock = world / 'session.lock'
     if not lock.exists():
         # Offline archives can omit this file. Do not create it in the source.
@@ -308,6 +310,8 @@ def main():
     actions.add_parser('export').add_argument('name')
     actions.add_parser('import-world').add_argument('source', type=Path)
     args = parser.parse_args()
+    if args.action != 'mega-mcp':
+        configure()
     if args.action == 'mcp':
         serve()
     elif args.action == 'mega-mcp':
