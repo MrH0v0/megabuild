@@ -13,6 +13,7 @@ import zlib
 
 import numpy as np
 
+from . import scene
 from .anvil import (AIR, SECTION_SHAPE, UNSET, AnvilWorld, ChunkBuffer, Palette, SparseSection,
                     canonical_state, mc, nbt)
 
@@ -37,6 +38,8 @@ CREATE TABLE IF NOT EXISTS base (
 CREATE TABLE IF NOT EXISTS version_site (version INTEGER PRIMARY KEY, description TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS feature_overrides (layer TEXT PRIMARY KEY, features TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS before_publish (cx INTEGER, cz INTEGER, payload BLOB, PRIMARY KEY(cx, cz));
+CREATE TABLE IF NOT EXISTS scene_nodes (version INTEGER, id TEXT, data TEXT NOT NULL,
+    PRIMARY KEY(version,id)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS publications (id INTEGER PRIMARY KEY, revision TEXT NOT NULL, summary TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS deltas (publication INTEGER, cx INTEGER, sy INTEGER, cz INTEGER, changes BLOB,
     PRIMARY KEY(publication,cx,sy,cz)) WITHOUT ROWID;
@@ -244,7 +247,9 @@ class LayerStore:
         if not isinstance(palette, Palette):
             raise TypeError('Expected a Palette for layer section IDs')
         with self.world.edit(), self._open() as db, db:
-            return self._replace_layer(db, name, sections, palette)
+            version = self._replace_layer(db, name, sections, palette)
+            scene.enforce(db, name)
+            return version
 
     def _replace_layer(self, db, name, sections, palette):
         stored = self._palette(db)
@@ -265,6 +270,10 @@ class LayerStore:
                 except sqlite3.IntegrityError as exc:
                     raise ValueError(f'Duplicate layer section ({patch.cx}, {patch.sy}, {patch.cz})') from exc
         db.executemany('INSERT OR IGNORE INTO palette VALUES (?, ?)', enumerate(stored.states))
+        previous = db.execute('SELECT version FROM layers WHERE name=?', (name,)).fetchone()
+        if previous:
+            db.execute('INSERT INTO scene_nodes SELECT ?,id,data FROM scene_nodes WHERE version=?',
+                       (version, previous[0]))
         self._select_version(db, name, version)
         return version
 
@@ -287,6 +296,7 @@ class LayerStore:
             if db.execute('SELECT 1 FROM versions WHERE id = ? AND layer = ?', (version, name)).fetchone() is None:
                 raise ValueError(f'Unknown layer version {name!r}/{version}')
             self._select_version(db, name, version)
+            scene.enforce(db, name)
 
     def _lookup(self, query, args=()):
         if self.database.is_file():
@@ -364,7 +374,7 @@ class LayerStore:
             result['features'] = features
         return result
 
-    def commit_site(self, site_path, publish, *, name, sections, palette, terrain, features, rollback, drop=False):
+    def commit_site(self, site_path, publish, *, name, sections, palette, terrain, features, rollback, drop=False, nodes=None, scene_edit=None):
         """Stage geometry and its description together, then publish under the same world lock."""
         with self.world.edit() as editor, self._open() as db:
             site = json.loads(site_path.read_text(encoding='utf-8'))
@@ -372,7 +382,28 @@ class LayerStore:
             with db:
                 self._import_site(db, site)
                 db.execute("INSERT OR IGNORE INTO metadata VALUES ('site_pending', '1')")
-                if drop:
+                if scene_edit is not None:
+                    current = db.execute('SELECT version FROM layers WHERE name=?', (name,)).fetchone()
+                    if current is None:
+                        raise ValueError('Scene node requires an active layer')
+                    previous = current[0]
+                    version = db.execute('INSERT INTO versions (layer) VALUES (?)', (name,)).lastrowid
+                    db.execute('INSERT INTO patches SELECT ?,cx,cz,sy,edges,blocks FROM patches WHERE version=?',
+                               (version, previous))
+                    description = self._project_site(db, site)
+                    record = dict(features=description.get('features', {}).get(name, []),
+                                  terrain=description.get('terrain_layers', {}).get(name))
+                    db.execute('INSERT INTO version_site VALUES (?,?)', (version,json.dumps(record)))
+                    old_nodes = scene.nodes(db,layer=name)
+                    op, value = scene_edit
+                    key = value['id'] if op == 'upsert' else value
+                    nodes = [n for n in old_nodes if n['id'] != key]
+                    if op == 'upsert':
+                        nodes.append(value)
+                    elif len(nodes) == len(old_nodes):
+                        raise ValueError(f'Unknown scene node {key!r}')
+                    db.execute('UPDATE layers SET version=? WHERE name=?', (version,name))
+                elif drop:
                     self._drop(db, name)
                 elif sections is not None:
                     if features is None:
@@ -387,6 +418,13 @@ class LayerStore:
                     if features is not None:
                         db.execute('INSERT OR REPLACE INTO feature_overrides VALUES (?, ?)',
                                    (name, json.dumps(features)))
+                if nodes is not None:
+                    if version is None:
+                        raise ValueError('Scene nodes require a new layer version')
+                    db.execute('DELETE FROM scene_nodes WHERE version=?', (version,))
+                    scene.save_nodes(db,version,name,nodes,site['bounds'])
+                if name is not None and not drop:
+                    scene.enforce(db, name)
             result = self._commit_regions(editor, db)
             projected = self._project_site(db, site)
             if projected != site:

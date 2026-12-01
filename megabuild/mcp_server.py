@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 import time
 
-from . import grammar, inspect
+from . import grammar, inspect, scene, views
 from .anvil import DATA_VERSION, MAX_Y, MIN_Y, AnvilWorld, Palette, canonical_state, nbt, worldfiles
 from .audit import audit, effective_terrain
 from .chunky import DEFAULT_EXPOSURE, final_render, render_chunky, validate_exposure
@@ -194,13 +194,35 @@ class MegaBuild:
                 for manifest in sorted(directory.glob('*.json')) for record in (_read(manifest),)
                 if (directory / f"{record['name']}.mbprefab.npz").is_file()]
 
+    def scene(self, world_id, op, *, node=None, id=None, kind=None, layer=None, bbox=None, voxels=None):
+        folder = _folder(world_id)
+        store = _store(folder)
+        if op in ('list','check_overlaps'):
+            with store.reading() as db:
+                if op == 'list':
+                    return {'nodes': scene.nodes(db, kind, layer, bbox)}
+                candidate = (layer, patch_from_voxels(voxels)) if voxels is not None and layer else None
+                return scene.conflicts(db, candidate=candidate)
+        if op not in ('upsert','remove'):
+            raise ValueError('Unknown scene operation')
+        if op == 'upsert':
+            layer = node['layer']
+        elif layer is None:
+            with store.reading() as db:
+                matches = [n for n in scene.nodes(db) if n['id']==id]
+            if not matches:
+                raise ValueError(f'Unknown scene node {id!r}')
+            layer = matches[0]['layer']
+        return store.commit_site(folder/'site.json', _json, name=layer, sections=None, palette=None,
+                                 terrain=None, features=None, rollback=None, scene_edit=(op,node if op=='upsert' else id))
+
     def probe(self, world_id, op, **options):
         folder = _folder(world_id)
         store = _store(folder)
         with store.reading() as db:
             return inspect.Probe(store.world.world, db, _read(folder / "site.json")["bounds"]).query(op, options)
 
-    def layer_commit(self, world_id, *, layer=None, terrain=None, placements=None, features=None, rollback=None, drop=False):
+    def layer_commit(self, world_id, *, layer=None, terrain=None, placements=None, features=None, rollback=None, drop=False, nodes=None):
         primary = [value is not None for value in (terrain, placements, rollback)]
         primary.append(drop)
         if drop and features is not None:
@@ -240,7 +262,16 @@ class MegaBuild:
                     raise ValueError(f"Review and accept prefab {spec['name']} before site placement")
                 options = {key: spec[key] for key in ('turns', 'mirror', 'palette_swap', 'strategy', 'grounded', 'cut')
                            if key in spec}
-                assembler.place(asset, spec['at'], **options)
+                ports = assembler.place(asset, spec['at'], **options)
+                if 'node' in spec:
+                    if nodes is None:
+                        nodes = []
+                    record = dict(spec['node'])
+                    node_ports = dict(record.get('ports', {}))
+                    for key, xyz in ports.items():
+                        node_ports[key] = {**node_ports.get(key, {}), 'xyz': xyz}
+                    record['ports'] = node_ports
+                    nodes = [*nodes, record]
             for patch in (assembler.patch, assembler.foundations):
                 if (occupied := patch.bounds()) is not None and not _inside(occupied, bounds):
                     raise ValueError('Assembly would edit outside the declared site')
@@ -255,30 +286,37 @@ class MegaBuild:
         self.cached = None
         started = time.perf_counter()
         result = store.commit_site(site_path, _json, name=layer, sections=sections, palette=palette,
-                                   terrain=terrain, features=features, rollback=rollback, drop=drop)
+                                   terrain=terrain, features=features, rollback=rollback, drop=drop, nodes=nodes)
         return {**result, 'commit_seconds': round(time.perf_counter() - started, 3)}
 
-    def audit(self, world_id, *, intents=(), facade_span=28, support_y=None):
+    def audit(self, world_id, *, intents=(), facade_span=28, support_y=None, layer_pairs=(), walk_mask=(), headroom=4):
         folder = _folder(world_id)
         started = time.perf_counter()
-        with worldfiles.instance_lock(_world(folder).parent, shared=True), worldfiles.offline_world(_world(folder)):
-            _store(folder).check_published()
+        store = _store(folder)
+        with store.reading() as db:
+            revision = store.check_published()
             site = _read(folder / 'site.json')
             result = audit(_world(folder), site['bounds'], site=site['bounds'], terrain=_site_terrain(site),
-                           support_y=support_y,
+                           support_y=support_y, nodes=scene.nodes(db), walk_mask=walk_mask, headroom=headroom,
+                           overlaps=scene.conflicts(db, layer_pairs=layer_pairs)["events"],
                            intents=intents, facade_span=facade_span,
                            features=[entry for group in site.get('features', {}).values() for entry in group])
+        result['world_revision'] = revision
         path = folder / 'audit.json'
         result.update(seconds=round(time.perf_counter() - started, 3), report=str(path), peak_mib=round(peak_mib(), 2))
         _json(path, result)
         return result
 
-    def render(self, world_id, *, name, view='perspective', bounds=None, camera=None, width=1600, height=900,
-               quality='draft', use_chunky=False, spp=24, sun=None, exposure=DEFAULT_EXPOSURE):
+    def render(self, world_id, *, name, view='perspective', bounds=None, camera=None, width=None, height=None,
+               quality='draft', use_chunky=False, spp=24, sun=None, exposure=DEFAULT_EXPOSURE,
+               mode='material', slice_at=None, slab_thickness=1, revision=None, auto_frame=False,
+               frame_target=None, azimuth=135, elevation=24, margin=.12, validate_camera=True):
         folder = _folder(world_id)
         name = _name(name)
-        if quality not in ('draft', 'final'):
-            raise ValueError('Quality must be draft or final')
+        width = (480 if quality=='preview' else 1600) if width is None else width
+        height = (270 if quality=='preview' else 900) if height is None else height
+        if quality not in ('draft', 'final', 'preview'):
+            raise ValueError('Quality must be draft, preview or final')
         if not isinstance(width, int) or not isinstance(height, int) or not 1 <= width <= 4096 or not 1 <= height <= 4096:
             raise ValueError('Requested render dimensions must be between 1 and 4096')
         if not isinstance(spp, int) or not 1 <= spp <= 128:
@@ -288,12 +326,28 @@ class MegaBuild:
         box = _bounds(bounds) if bounds is not None else declared
         if not _inside(box, declared):
             raise ValueError('Render bounds must be within the declared site')
-        light = Light(**(sun or {}))
+        options = dict(sun or {})
+        if quality=='preview':
+            options.update(shadows=False,ambient_occlusion=False)
+        light = Light(**options)
         start = time.perf_counter()
         world = _world(folder)
-        with worldfiles.instance_lock(world.parent, shared=True):
-            key = (world_id, box, light, _store(folder).check_published())
+        store = _store(folder)
+        with store.reading() as db:
+            published = store.check_published()
+            key = (world_id, box, light, published)
+            nodes = scene.nodes(db)
+            if frame_target is not None or auto_frame:
+                if isinstance(frame_target,str):
+                    target = next((n['bbox'] for n in nodes if n['id']==frame_target),None)
+                    if target is None:
+                        raise ValueError(f'Unknown camera target {frame_target!r}')
+                else:
+                    target = box if frame_target is None else _bounds(frame_target)
+                camera = views.auto_frame(target,width,height,azimuth,elevation,margin,(camera or {}).get('fov',50))
             camera = camera or camera_suite(box)['southeast']
+            if view=='perspective' and validate_camera:
+                views.validate_camera(inspect.Probe(world,db,declared), camera,width,height)
             ssaa = 2 if quality == 'final' else 1
             info = {'engine': 'megabuild', 'ssaa': ssaa, 'chunky': None}
             chunky = None
@@ -304,7 +358,13 @@ class MegaBuild:
                 chunky = render_chunky(world, box, camera, out, java=lab.java(), client_jar=lab.CLIENT_JAR,
                                        width=width, height=height, spp=spp, light=light, exposure=exposure)
             index_start = time.perf_counter()
-            if chunky is not None and chunky.enabled:
+            if view.startswith('section_') or view=='plan' or mode!='material':
+                index_seconds = 0
+                previous_audit = folder/'audit.json'
+                findings = _read(previous_audit) if mode=='semantic' and previous_audit.is_file() else {}
+                picture = views.diagnostic(world,db,nodes,box,view,mode,(width,height),slice_at,slab_thickness,
+                                           revision,findings.get('errors',()) if findings.get('world_revision')==published else ())
+            elif chunky is not None and chunky.enabled:
                 index_seconds = 0
                 picture, info = final_render(None, camera, width=width, height=height, chunky=chunky)
             else:
@@ -325,7 +385,7 @@ class MegaBuild:
         buffer = io.BytesIO()
         picture.save(buffer, 'PNG')
         worldfiles.atomic_write(path, buffer.getvalue())
-        report = {**info, 'image': str(path), 'view': view, 'bounds': box, 'pixels': picture.size,
+        report = {**info, 'image': str(path), 'view': view, 'bounds': box, 'pixels': picture.size, 'mode': mode, 'world_revision': published,
                   'index_seconds': round(index_seconds, 3), 'seconds': round(time.perf_counter() - start, 3),
                   'peak_mib': round(peak_mib(), 2)}
         if view == 'perspective':
@@ -444,17 +504,24 @@ def main():
              world, ('world_id',))
     register('mega_layer_commit', 'Compose staged layers into atomic Minecraft 26.3 region updates.',
              app.layer_commit, {**world, 'layer': string, 'terrain': obj, 'placements': array, 'features': array,
-                                'rollback': integer, 'drop': boolean}, ('world_id',))
+                                'rollback': integer, 'drop': boolean, 'nodes': array}, ('world_id',))
+    register('mega_scene', 'List, upsert, remove or preview overlaps of named scene nodes.', app.scene,
+             {**world, 'op': string, 'node': obj, 'id': string, 'kind': string, 'layer': string, 'bbox': bounds,
+              'voxels': obj}, ('world_id','op'))
     register('mega_probe', 'Inspect a column, box, ray, surface map or layer ownership.', app.probe,
              {**world, 'op': string, 'x': integer, 'z': integer, 'y0': integer, 'y1': integer,
               'xyz': array, 'bounds': bounds, 'eye': array, 'target': array, 'stride': integer,
               'max_distance': {'type': 'number'}, 'stop_at_target': boolean}, ('world_id', 'op'))
     register('mega_audit', 'Find world bounds defects, unsupported geometry and obstructed openings.',
-             app.audit, {**world, 'intents': array, 'facade_span': integer, 'support_y': integer}, ('world_id',))
+             app.audit, {**world, 'intents': array, 'facade_span': integer, 'support_y': integer, 'layer_pairs': array,
+                         'walk_mask': array, 'headroom': integer}, ('world_id',))
     register('mega_render', 'Render a saved scene in warm sun and cool shade. Final mode supports 2× or Chunky.',
              app.render, {**world, 'name': string, 'view': string, 'bounds': bounds, 'camera': obj,
                           'width': integer, 'height': integer, 'quality': string, 'use_chunky': boolean,
-                          'spp': integer, 'sun': obj, 'exposure': {'type': 'number', 'exclusiveMinimum': 0}},
+                          'mode': string, 'slice_at': integer, 'slab_thickness': integer, 'revision': string,
+                          'frame_target': {'oneOf':[string,bounds]}, 'azimuth': {'type':'number'},
+                          'elevation': {'type':'number'}, 'margin': {'type':'number'}, 'auto_frame': boolean,
+                          'validate_camera': boolean, 'spp': integer, 'sun': obj, 'exposure': {'type': 'number', 'exclusiveMinimum': 0}},
              ('world_id', 'name'), image=True)
     register('mega_world_finalize', 'Cold-boot a saved worksite, check blocks and export the playable world.',
              app.finalize, {**world, 'export_name': string, 'spawn': array, 'checks': array}, ('world_id', 'export_name'))
