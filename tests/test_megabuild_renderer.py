@@ -217,3 +217,15 @@ def test_packed_section_palette_sizes_all_round_trip():
     pool.finish()
     for row, ids in enumerate(values):
         np.testing.assert_array_equal(pool.read(np.full(4096, row), np.arange(4096)), ids)
+
+
+def test_parallel_ray_on_top_edge_hits_after_empty_sections(jar):
+    patch = VoxelPatch()
+    patch.put(0, 64, 2, 'stone')
+    patch.put(160, 64, 0, 'gold_block')
+    renderer = Renderer(patch, (0, 64, 0, 160, 64, 2), client_jar=jar)
+    origin = np.array([0.5, np.nextafter(65., -np.inf), 0.5])
+    ray = np.array([[1., 5e-13, 0.]])
+    hits, distances, _ = _trace(renderer.scene, renderer.materials, origin, ray, 200)
+    assert renderer.scene.palette[hits[0]] == 'minecraft:gold_block'
+    assert distances[0] == pytest.approx(159.5)

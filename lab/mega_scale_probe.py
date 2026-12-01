@@ -14,6 +14,7 @@ else:
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from megabuild.anvil import DATA_VERSION, MAX_Y, AnvilWorld, Palette, SparseSection, nbt
+from megabuild.verify import verify
 from megabuild.world_store import LayerStore
 
 FIRST_CHUNK, CHUNKS = 64, 64
@@ -109,34 +110,6 @@ def sample_points(ids, palette):
             if bid and bid != ids[6]:
                 cells[cx * 16 + x, sy * 16 + ly, cz * 16 + z] = palette[bid]
     return samples
-
-
-def verify(connection, samples):
-    outcomes = []
-    chunks = list(samples)
-    for start in range(0, len(chunks), 5):
-        group = chunks[start:start + 5]
-        loaded = []
-        try:
-            for cx, cz in group:
-                reply = connection.command(f'forceload add {cx * 16} {cz * 16}')
-                if not reply.lower().startswith('marked'):
-                    raise RuntimeError(f'Minecraft failed to load sample chunk ({cx}, {cz})')
-                loaded.append((cx, cz))
-            for cx, cz in group:
-                for (x, y, z), expected in samples[cx, cz].items():
-                    deadline = time.monotonic() + 30
-                    while True:
-                        reply = connection.command(f'execute if block {x} {y} {z} {expected}')
-                        if 'not loaded' not in reply.lower() or time.monotonic() >= deadline:
-                            break
-                        time.sleep(0.15)
-                    outcomes.append({'xyz': [x, y, z], 'expected': expected,
-                                     'matched': reply.startswith('Test passed'), 'response': reply})
-        finally:
-            for cx, cz in loaded:
-                connection.command(f'forceload remove {cx * 16} {cz * 16}')
-    return outcomes
 
 
 def main():

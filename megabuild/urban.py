@@ -1,10 +1,16 @@
 """Elliptical streets and perimeter/courtyard footprints for offline voxel cities."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 
 import numpy as np
+
+
+def contour_scale(relative_z, taper=0.0, shoulder=0.0):
+    relative = np.clip(relative_z, -1.25, 1.25)
+    curve = np.minimum(abs(relative), 1) ** 2
+    return (1 + taper * relative) * (1 + 4 * shoulder * curve * (1 - curve))
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +47,13 @@ class PlanRaster:
     radial: np.ndarray
     lane: np.ndarray
     plaza: np.ndarray
+    zoning: np.ndarray | None = None
+
+    def zone_areas(self):
+        if self.zoning is None:
+            return {}
+        labels, counts = np.unique(self.zoning[self.parcel >= 0], return_counts=True)
+        return dict(zip(labels.tolist(),counts.tolist()))
 
     @property
     def pavement(self):
@@ -52,6 +65,8 @@ class PlanRaster:
             raise ValueError('Wing depth must be finite and positive')
         plot = (self.parcel >= 0) & ~self.pavement
         court = plot & (self.depth >= wing_depth) & (self.frontage >= wing_depth)
+        public = np.isin(self.zoning, ('park', 'water_court', 'buffer')) if self.zoning is not None else False
+        court = court | (plot & public)
         return plot & ~court, court
 
     def perimeter_wings(self, wing_depth, *, stories=(2, 3, 4), floor_height=8, ridge_height=4):
@@ -97,6 +112,7 @@ class PolarPlan:
     sweep: float = 0.0
     radial_widths: tuple = ()
     sector_frontages: tuple = ()
+    zoning: dict = field(default_factory=dict)
 
     def __post_init__(self):
         rings = tuple(self.rings)
@@ -127,9 +143,7 @@ class PolarPlan:
         object.__setattr__(self,'sector_frontages',tuple(entry[2] for entry in entries))
 
     def _x_scale(self, pz):
-        relative=np.clip(pz/self.rings[-1],-1.25,1.25)
-        shoulder=np.minimum(abs(relative),1)**2
-        return self.scale[0]*(1+self.taper*relative)*(1+4*self.shoulder*shoulder*(1-shoulder))
+        return self.scale[0]*contour_scale(pz/self.rings[-1], self.taper, self.shoulder)
 
     def point(self, radius, bearing):
         """Map a polar coordinate back to a world-space point on the contour."""
@@ -187,4 +201,11 @@ class PolarPlan:
         stride = math.ceil(self.rings[-1]*math.tau/min(self.sector_frontages))+1
         ids = (safe*len(self.radials)+sector)*stride+slot
         parcel = np.where(active & ~(ring|radial|lane|plaza),ids,-1)
-        return PlanRaster(radius,angle,band,parcel,depth,frontage,ring,radial,lane,plaza)
+        zones = None
+        if self.zoning:
+            zones = np.full(radius.shape, 'residential', dtype=object)
+            for (ring_index, sector_index), use in self.zoning.items():
+                if not 0 <= ring_index < len(self.rings) - 1 or not 0 <= sector_index < len(self.radials):
+                    raise ValueError('Zone band or sector outside plan')
+                zones[(band == ring_index) & (sector == sector_index)] = use
+        return PlanRaster(radius,angle,band,parcel,depth,frontage,ring,radial,lane,plaza,zones)

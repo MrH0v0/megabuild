@@ -13,6 +13,7 @@ import zlib
 
 import numpy as np
 
+from . import scene
 from .anvil import (AIR, SECTION_SHAPE, UNSET, AnvilWorld, ChunkBuffer, Palette, SparseSection,
                     canonical_state, mc, nbt)
 
@@ -36,6 +37,12 @@ CREATE TABLE IF NOT EXISTS base (
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS version_site (version INTEGER PRIMARY KEY, description TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS feature_overrides (layer TEXT PRIMARY KEY, features TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS before_publish (cx INTEGER, cz INTEGER, payload BLOB, PRIMARY KEY(cx, cz));
+CREATE TABLE IF NOT EXISTS scene_nodes (version INTEGER, id TEXT, data TEXT NOT NULL,
+    PRIMARY KEY(version,id)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS publications (id INTEGER PRIMARY KEY, revision TEXT NOT NULL, summary TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS deltas (publication INTEGER, cx INTEGER, sy INTEGER, cz INTEGER, changes BLOB,
+    PRIMARY KEY(publication,cx,sy,cz)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 
@@ -154,6 +161,42 @@ class _Composition:
         return chunk.payload(self.world.compression), non_air, fixed
 
 
+def _record_diff(db, publication, chunk, old, summary):
+    empty = np.zeros(SECTION_SHAPE, dtype=np.uint16)
+    count = 0
+    for sy in old.keys() | chunk.sections.keys():
+        before, after = old.get(sy, empty), chunk.sections.get(sy, empty)
+        changed = np.flatnonzero(before != after)
+        if not changed.size:
+            continue
+        previous, current = before.flat[changed], after.flat[changed]
+        rows = np.column_stack((changed, previous, current)).astype('<u2')
+        db.execute(
+            'INSERT INTO deltas VALUES (?,?,?,?,?)',
+            (publication, chunk.cx, sy, chunk.cz, zlib.compress(rows.tobytes(), 1)),
+        )
+        added, removed = int((previous == 0).sum()), int((current == 0).sum())
+        summary['added_voxels'] += added
+        summary['removed_voxels'] += removed
+        summary['replaced_voxels'] += len(changed) - added - removed
+        coordinates = np.asarray(np.unravel_index(changed, SECTION_SHAPE)).T + (
+            chunk.cx * 16,
+            sy * 16,
+            chunk.cz * 16,
+        )
+        lo, hi = coordinates.min(axis=0), coordinates.max(axis=0)
+        if summary['bbox'] is not None:
+            lo = np.minimum(lo, summary['bbox'][:3])
+            hi = np.maximum(hi, summary['bbox'][3:])
+        summary['bbox'] = np.concatenate((lo, hi)).tolist()
+        count += len(changed)
+    if count:
+        summary['changed_chunks'] += 1
+        summary['top_chunks'].append([chunk.cx, chunk.cz, count])
+        summary['top_chunks'].sort(key=lambda row: (-row[2], row[0], row[1]))
+        del summary['top_chunks'][20:]
+
+
 class LayerStore:
     """Store immutable layer versions. Restage an earlier version to roll back a layer.
 
@@ -197,6 +240,7 @@ class LayerStore:
             if row[0] == version:
                 return
             _dirty_for_version(db, row[0])
+        db.execute("INSERT OR REPLACE INTO metadata VALUES ('layers_pending', '1')")
         db.execute('DELETE FROM feature_overrides WHERE layer = ?', (name,))
         _dirty_for_version(db, version)
         db.execute('INSERT OR REPLACE INTO layers VALUES (?, ?)', (name, version))
@@ -208,7 +252,9 @@ class LayerStore:
         if not isinstance(palette, Palette):
             raise TypeError('Expected a Palette for layer section IDs')
         with self.world.edit(), self._open() as db, db:
-            return self._replace_layer(db, name, sections, palette)
+            version = self._replace_layer(db, name, sections, palette)
+            scene.enforce(db, name)
+            return version
 
     def _replace_layer(self, db, name, sections, palette):
         stored = self._palette(db)
@@ -229,14 +275,35 @@ class LayerStore:
                 except sqlite3.IntegrityError as exc:
                     raise ValueError(f'Duplicate layer section ({patch.cx}, {patch.sy}, {patch.cz})') from exc
         db.executemany('INSERT OR IGNORE INTO palette VALUES (?, ?)', enumerate(stored.states))
+        previous = db.execute('SELECT version FROM layers WHERE name=?', (name,)).fetchone()
+        if previous:
+            db.execute(
+                'INSERT INTO scene_nodes SELECT ?,id,data FROM scene_nodes WHERE version=?',
+                (version, previous[0]),
+            )
         self._select_version(db, name, version)
         return version
+
+    @staticmethod
+    def _drop(db, name):
+        row = db.execute('SELECT version FROM layers WHERE name=?', (name,)).fetchone()
+        if row is None:
+            raise ValueError(f'Unknown active layer {name!r}')
+        _dirty_for_version(db, row[0])
+        db.execute("INSERT OR REPLACE INTO metadata VALUES ('layers_pending', '1')")
+        db.execute('DELETE FROM layers WHERE name=?', (name,))
+        db.execute('DELETE FROM feature_overrides WHERE layer=?', (name,))
+
+    def drop_layer(self, name):
+        with self.world.edit(), self._open() as db, db:
+            self._drop(db, name)
 
     def rollback_layer(self, name, version):
         with self.world.edit(), self._open() as db, db:
             if db.execute('SELECT 1 FROM versions WHERE id = ? AND layer = ?', (version, name)).fetchone() is None:
                 raise ValueError(f'Unknown layer version {name!r}/{version}')
             self._select_version(db, name, version)
+            scene.enforce(db, name)
 
     def _lookup(self, query, args=()):
         if self.database.is_file():
@@ -249,8 +316,28 @@ class LayerStore:
             raise ValueError(f'Unknown layer version {name!r}/{version}')
 
     def check_published(self):
-        if self._lookup("SELECT 1 FROM metadata WHERE key = 'site_pending'"):
+        if self._lookup(
+            "SELECT 1 FROM metadata WHERE key IN ('site_pending','layers_pending')"
+        ) or self._lookup('SELECT 1 FROM dirty LIMIT 1'):
             raise ValueError('Site publication was interrupted. Retry layer_commit(world_id) before auditing.')
+
+        row = self._lookup("SELECT value FROM metadata WHERE key='revision'")
+        return row[0] if row else None
+
+    @contextmanager
+    def reading(self):
+        from .anvil import worldfiles
+
+        with (
+            worldfiles.instance_lock(self.world.instance_dir, shared=True),
+            worldfiles.offline_world(self.world.world),
+        ):
+            self.check_published()
+            if self.database.exists():
+                with closing(sqlite3.connect(self.database.resolve().as_uri() + '?mode=ro', uri=True)) as db:
+                    yield db
+            else:
+                yield None
 
     @staticmethod
     def _import_site(db, site):
@@ -280,7 +367,7 @@ class LayerStore:
         for name, version, data in db.execute(
                 'SELECT v.layer, v.id, s.description FROM versions v JOIN version_site s ON s.version = v.id'):
             history.setdefault(name, {})[str(version)] = json.loads(data)
-        features = dict(site.get('features', {}))
+        features = {k: v for k, v in site.get('features', {}).items() if k not in history}
         for name, version in db.execute('SELECT name, version FROM layers ORDER BY name'):
             if name in history:
                 record = history[name].get(str(version), {})
@@ -299,7 +386,7 @@ class LayerStore:
             result['features'] = features
         return result
 
-    def commit_site(self, site_path, publish, *, name, sections, palette, terrain, features, rollback):
+    def commit_site(self, site_path, publish, *, name, sections, palette, terrain, features, rollback, drop=False, nodes=None, scene_edit=None):
         """Stage geometry and its description together, then publish under the same world lock."""
         with self.world.edit() as editor, self._open() as db:
             site = json.loads(site_path.read_text(encoding='utf-8'))
@@ -307,7 +394,34 @@ class LayerStore:
             with db:
                 self._import_site(db, site)
                 db.execute("INSERT OR IGNORE INTO metadata VALUES ('site_pending', '1')")
-                if sections is not None:
+                if scene_edit is not None:
+                    current = db.execute('SELECT version FROM layers WHERE name=?', (name,)).fetchone()
+                    if current is None:
+                        raise ValueError('Scene node requires an active layer')
+                    previous = current[0]
+                    version = db.execute('INSERT INTO versions (layer) VALUES (?)', (name,)).lastrowid
+                    db.execute(
+                        'INSERT INTO patches SELECT ?,cx,cz,sy,edges,blocks FROM patches WHERE version=?',
+                        (version, previous),
+                    )
+                    description = self._project_site(db, site)
+                    record = dict(
+                        features=description.get('features', {}).get(name, []),
+                        terrain=description.get('terrain_layers', {}).get(name),
+                    )
+                    db.execute('INSERT INTO version_site VALUES (?,?)', (version, json.dumps(record)))
+                    old_nodes = scene.nodes(db, layer=name)
+                    op, value = scene_edit
+                    key = value['id'] if op == 'upsert' else value
+                    nodes = [n for n in old_nodes if n['id'] != key]
+                    if op == 'upsert':
+                        nodes.append(value)
+                    elif len(nodes) == len(old_nodes):
+                        raise ValueError(f'Unknown scene node {key!r}')
+                    db.execute('UPDATE layers SET version=? WHERE name=?', (version, name))
+                elif drop:
+                    self._drop(db, name)
+                elif sections is not None:
                     if features is None:
                         features = self._project_site(db, site).get('features', {}).get(name, [])
                     version = self._replace_layer(db, name, sections, palette)
@@ -320,6 +434,13 @@ class LayerStore:
                     if features is not None:
                         db.execute('INSERT OR REPLACE INTO feature_overrides VALUES (?, ?)',
                                    (name, json.dumps(features)))
+                if nodes is not None:
+                    if version is None:
+                        raise ValueError('Scene nodes require a new layer version')
+                    db.execute('DELETE FROM scene_nodes WHERE version=?', (version,))
+                    scene.save_nodes(db, version, name, nodes, site['bounds'])
+                if name is not None and not drop:
+                    scene.enforce(db, name)
             result = self._commit_regions(editor, db)
             projected = self._project_site(db, site)
             if projected != site:
@@ -340,21 +461,41 @@ class LayerStore:
             digest.update(repr((layer, version)).encode('utf-8') + b'\0')
         result = {'world_revision': digest.hexdigest(), 'regions': 0, 'chunks': 0, 'non_air_voxels': 0,
                   'connections_fixed': 0}
+        result['diff'] = diff = dict(
+            bbox=None, added_voxels=0, removed_voxels=0, replaced_voxels=0, changed_chunks=0, top_chunks=[]
+        )
+        previous = db.execute("SELECT value FROM metadata WHERE key = 'revision'").fetchone()
+        if previous and not db.execute('SELECT 1 FROM publications LIMIT 1').fetchone():
+            with db:
+                db.execute('INSERT INTO publications (revision,summary) VALUES (?,?)',(previous[0],json.dumps(diff)))
         if not rows:
-            previous = db.execute("SELECT value FROM metadata WHERE key = 'revision'").fetchone()
             if previous == (result['world_revision'],):
+                with db:
+                    db.execute("DELETE FROM metadata WHERE key='layers_pending'")
                 return result
 
         # Persist the base before touching any region, including an absent slot.
         with db:
             for _, _, cx, cz in rows:
+                db.execute('INSERT OR IGNORE INTO before_publish VALUES (?, ?, ?)', (cx, cz, self.world.payload(cx, cz)))
                 if db.execute('SELECT 1 FROM base WHERE cx = ? AND cz = ?', (cx, cz)).fetchone() is None:
                     db.execute('INSERT INTO base VALUES (?, ?, ?)', (cx, cz, self.world.payload(cx, cz)))
-        with _Composition(self.world, db, self._palette(db)) as composition:
+        publication = db.execute('SELECT coalesce(max(id), 0) + 1 FROM publications').fetchone()[0]
+        palette = self._palette(db)
+        with _Composition(self.world, db, palette) as composition:
             for (rx, rz), group in groupby(rows, key=lambda row: row[:2]):
                 changes = {}
                 for _, _, cx, cz in group:
                     payload, non_air, fixed = composition.payload(cx, cz)
+                    (before,) = db.execute(
+                        'SELECT payload FROM before_publish WHERE cx=? AND cz=?', (cx, cz)
+                    ).fetchone()
+                    if payload != before:
+                        chunk, _, _ = composition.load(cx, cz)
+                        old = (
+                            ChunkBuffer.from_nbt(nbt.decode_chunk(before), palette).sections if before else {}
+                        )
+                        _record_diff(db, publication, chunk, old, diff)
                     result['non_air_voxels'] += non_air
                     result['connections_fixed'] += fixed
                     if payload != self.world.payload(cx, cz):
@@ -365,5 +506,12 @@ class LayerStore:
                     result['chunks'] += len(changes)
         with db:
             db.execute("INSERT OR REPLACE INTO metadata VALUES ('revision', ?)", (result['world_revision'],))
+            db.executemany('INSERT OR IGNORE INTO palette VALUES (?, ?)', enumerate(palette.states))
+            db.execute(
+                'INSERT INTO publications VALUES (?, ?, ?)',
+                (publication, result['world_revision'], json.dumps(diff)),
+            )
+            db.execute("DELETE FROM metadata WHERE key='layers_pending'")
+            db.execute('DELETE FROM before_publish')
             db.execute('DELETE FROM dirty')
         return result

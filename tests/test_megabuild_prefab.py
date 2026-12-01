@@ -201,6 +201,26 @@ def test_strategies_swaps_and_placement_at_ceiling():
         a.place(Prefab(p), (12, MAX_Y, -1))
 
 
+def test_place_with_report_preserves_masked_blocks_and_counts_each_placement():
+    blocks = VoxelPatch()
+    blocks.paint((0, 0, 0, 1, 0, 0), 'stone')
+    blocks.paint((0, 0, 1, 1, 0, 1), 'air')
+    prefab = Prefab(blocks, ports={'entry': (1, 0, 0)})
+    assembly = Assembler(protect_mask=lambda x, y, z: x == 16)
+    assembly.patch.paint((16, 8, 1, 17, 8, 2), 'bricks')
+
+    first = assembly.place_with_report(prefab, (16, 8, 1), strategy='carve_air')
+    assert first == {'ports': {'entry': (17, 8, 1)}, 'avoided_voxels': 2}
+    assert assembly.patch.state(16, 8, 1) == 'minecraft:bricks'
+    assert assembly.patch.state(16, 8, 2) == 'minecraft:bricks'
+    assert assembly.patch.state(17, 8, 1) == 'minecraft:stone'
+    assert assembly.patch.state(17, 8, 2) == AIR
+
+    second = assembly.place_with_report(prefab, (20, 8, 1), strategy='carve_air')
+    assert second == {'ports': {'entry': (21, 8, 1)}, 'avoided_voxels': 0}
+    assert assembly.avoided_voxels == 2
+
+
 def test_coordinates_and_palette_round_trip_through_four_turns():
     p = VoxelPatch()
     p.put(-17, 6, 32, 'diorite_wall[north=tall,east=low]')
