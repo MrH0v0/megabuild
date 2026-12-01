@@ -785,6 +785,28 @@ def dimension_region(world, dimension):
     return key, region
 
 
+def decode_section(states, cx, cz, sy):
+    """Decode [y,z,x] indices, including validation for uniform sections."""
+    try:
+        palette = [_entry_name(entry) for entry in states['palette']]
+        if not 1 <= len(palette) <= 4096:
+            raise ValueError('Invalid palette length')
+        if len(palette) == 1 and 'data' not in states:
+            return _UNIFORM_SECTION, palette
+        bits = max(4, (len(palette) - 1).bit_length())
+        stride = 64 // bits
+        words = np.asarray(states['data'], dtype=np.int64)
+        if words.shape != ((4096 + stride - 1) // stride,):
+            raise ValueError('Invalid section palette data length')
+        shifts = np.arange(stride, dtype=np.uint64) * bits
+        ids = ((words.view(np.uint64)[:, None] >> shifts) & ((1 << bits) - 1)).ravel()[:4096]
+        if ids.max() >= len(palette):
+            raise ValueError('Palette index out of range')
+        return ids.astype(np.int32).reshape(16, 16, 16), palette
+    except (KeyError, TypeError, ValueError, IndexError, OverflowError, AttributeError) as exc:
+        raise ValueError(f'Invalid block states ({cx}, {cz}, {sy}): {exc}') from exc
+
+
 class WorldReader:
     """Reads blocks straight from the server's region files (call save-all flush first)."""
 
@@ -806,30 +828,18 @@ class WorldReader:
         if os.path.exists(path):
             try:
                 c = self._read_chunk(path, cx, cz)
+                if c is not None:
+                    secs = {
+                        int(s['Y']): decode_section(s['block_states'], cx, cz, s['Y'])
+                        for s in c.get('sections', ())
+                        if 'block_states' in s
+                    }
+                    res = (c.get('yPos', -4) * 16, secs)
             except FileNotFoundError:
-                c = None
+                pass
             except Exception as exc:
                 if self.strict:
                     raise OSError(f'Cannot read chunk ({cx}, {cz}) in {path}: {exc}') from exc
-                c = None
-            if c is not None:
-                ymin = c.get('yPos', -4) * 16
-                secs = {}
-                for s in c.get('sections', []):
-                    bs = s.get('block_states')
-                    if not bs:
-                        continue
-                    pal = [_entry_name(e) for e in bs['palette']]
-                    if 'data' not in bs:
-                        arr = _UNIFORM_SECTION
-                    else:
-                        bits = max(4, math.ceil(math.log2(len(pal))))
-                        vpl = 64 // bits
-                        longs = np.array(bs['data'], np.int64).view(np.uint64)
-                        arr = ((longs[:, None] >> (np.arange(vpl, dtype=np.uint64) * np.uint64(bits)))
-                               & np.uint64((1 << bits) - 1)).reshape(-1)[:4096].astype(np.int32)
-                    secs[int(s['Y'])] = (arr.reshape(16, 16, 16), pal)  # [y, z, x]
-                res = (ymin, secs)
         self.chunks[key] = res
         return res
 

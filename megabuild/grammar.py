@@ -544,3 +544,85 @@ def court_complex(width, depth, height, *, wing=12, layout='u', materials=WARM, 
                     lambda x, y, z: ((x == x0) | (x == x1) | (z == z0) | (z == z1))
                     & ((y == top+1) | ((x+z) % 6 < 2)))
     return patch
+
+
+def water_court(radius_x, radius_z, rim_height=2, fountain_height=4, *, materials=WHITE, palette=None):
+    """A lined elliptical pool with a raised coping and contained fountain."""
+    if min(radius_x, radius_z) < 3 or rim_height < 2 or fountain_height < rim_height:
+        raise ValueError('Pool radii, coping and fountain height are too small')
+    patch = VoxelPatch(palette)
+    for x in range(-radius_x, radius_x + 1):
+        for z in range(-radius_z, radius_z + 1):
+            if (x / radius_x) ** 2 + (z / radius_z) ** 2 > 1:
+                continue
+            inside = (x / (radius_x - 1)) ** 2 + (z / (radius_z - 1)) ** 2 <= 1
+            patch.put(x, 0, z, materials.body)
+            patch.support(x, 0, z)
+            if inside:
+                patch.paint((x, 1, z, x, rim_height - 1, z), 'water')
+            else:
+                patch.paint((x, 1, z, x, rim_height, z), materials.rib)
+    patch.paint((0, 1, 0, 0, fountain_height - 1, 0), materials.trim)
+    patch.put(0, fountain_height, 0, 'water')
+    return patch
+
+
+def garden_pergola(width, depth, height, *, materials=WARM, palette=None):
+    """Pairs of columns support an open timber trellis over a garden walk."""
+    if min(width, depth) < 5 or height < 4:
+        raise ValueError('Pergola needs a walkable central aisle')
+    patch = VoxelPatch(palette)
+    for x in (0, width - 1):
+        for z in sorted({0, depth - 1, *range(0, depth, 5)}):
+            patch.paint((x, 0, z, x, height - 1, z), materials.trim)
+            patch.support(x, 0, z)
+        patch.paint((x, height - 1, 0, x, height - 1, depth - 1), 'stripped_oak_log[axis=z]')
+    for z in sorted({0, depth - 1, *range(0, depth, 2)}):
+        patch.paint((0, height, z, width - 1, height, z), 'stripped_oak_log[axis=x]')
+    center = width // 2
+    spans = [((x, 0, z), (x, height - 2, z)) for x in range(1, width - 1) for z in range(depth)]
+    patch.features.append(dict(kind='arch', cells=[(center, 0, 0)], clearance_spans=spans))
+    return patch
+
+
+def arcade_hall(width, depth, stories=1, roof='gable', *, materials=WARM, palette=None):
+    """An open two-sided market arcade, upper galleries and pitched roof."""
+    if width < 9 or depth < 7 or not 1 <= stories <= 6 or roof not in ('gable', 'hip'):
+        raise ValueError('Hall needs a full arcade bay and a gable or hip roof')
+    patch = VoxelPatch(palette)
+    floor_height = 9
+    bays = max(1, (width - 1) // 8)
+    ends = np.rint(np.linspace(0, width - 1, bays + 1)).astype(int).tolist()
+    for y in range(0, stories * floor_height + 1, floor_height):
+        patch.paint((0, y, 0, width - 1, y, depth - 1), materials.body)
+    for left, right in zip(ends, ends[1:]):
+        center = (left + right) / 2
+        for z in (0, depth - 2):
+            for story in range(stories):
+                y0 = story * floor_height
+                patch.paint(
+                    (left, y0 + 1, z, right, y0 + 8, z + 1),
+                    materials.rib,
+                    lambda x, y, _: ~_arch(x - center, y - y0, (right - left) * 0.38, 4, 3, False),
+                )
+                point = (round(center), y0 + 1, z)
+                patch.features.append(
+                    dict(
+                        kind='arch',
+                        cells=[point],
+                        clearance_spans=[
+                            ((x, y0 + 1, zz), (x, y0 + 4, zz))
+                            for zz in (z, z + 1)
+                            for x in range(left + 1, right)
+                            if abs(x - center) <= (right - left) * 0.38
+                        ],
+                    )
+                )
+            for x in (left, right):
+                patch.support(x, 0, z)
+    roof_patch = pitched_roof(width, depth, hipped=roof == 'hip', materials=materials, palette=patch.palette)
+    for part in roof_patch:
+        patch.write(
+            (16 * part.cx, stories * floor_height + 16 * part.sy, 16 * part.cz), part.ids, 'overwrite'
+        )
+    return patch

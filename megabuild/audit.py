@@ -10,6 +10,7 @@ import math
 import numpy as np
 
 from .anvil import AIR, MIN_Y, MAX_Y, UNSET, mc
+from .walk import land_use_summary, walk_graph
 from .geometry import VoxelPatch, box_bounds
 
 
@@ -578,7 +579,15 @@ def _features(source, features, structural):
             if type(headroom) is not int or headroom < 4:
                 raise ValueError('Stairway headroom must be at least four blocks')
             blocked = set(_clearance(source, spans))
-            blocked.update(_clearance(source, (((x, y + 1, z), (x, y + headroom, z)) for x, y, z in walkable)))
+            ceiling = [cell for cell in walkable if cell[1] + headroom > MAX_Y]
+            if ceiling:
+                errors.append(_feature_error('insufficient_world_headroom', ceiling, feature))
+            blocked.update(
+                _clearance(
+                    source,
+                    (((x, y + 1, z), (x, min(MAX_Y, y + headroom), z)) for x, y, z in walkable if y < MAX_Y),
+                )
+            )
             if blocked:
                 errors.append(_feature_error('blocked_stairway', blocked, feature, source))
             broken = {(x, y, z) for x, y, z in walkable
@@ -594,7 +603,7 @@ def _features(source, features, structural):
 
 
 def audit(source, bounds, *, site=None, terrain=None, support_y=None, intents=(), features=None,
-          connectivity=6, decorations=DECORATIONS, facade_span=24):
+          connectivity=6, decorations=DECORATIONS, facade_span=24, nodes=(), overlaps=(), walk_mask=(), headroom=4):
     """Audit built geometry and proposed bounds. The source is never opened for writing."""
     bounds = box_bounds(bounds)
     if connectivity not in (6, 26):
@@ -625,22 +634,32 @@ def audit(source, bounds, *, site=None, terrain=None, support_y=None, intents=()
     n_sections, n_structural, n_non_air = 0, 0, 0
     occupied_bounds = None
     occupied_chunks = set()
+    surfaces = {}
     for origin, ids, palette in source.sections(scan):
         n_sections += 1
         if len(palette) == 1 and _base(palette[0]) in _AIR:
             continue
         keep = np.ones((16, 16, 16), dtype=bool)
-        xx = np.ogrid[origin[0]:origin[0] + 16, origin[1]:origin[1] + 16, origin[2]:origin[2] + 16]
+        xx = np.ogrid[origin[0] : origin[0] + 16, origin[1] : origin[1] + 16, origin[2] : origin[2] + 16]
         for axis, coord in enumerate(xx):
             keep &= (coord >= scan[axis]) & (coord <= scan[axis + 3])
         present = _non_air_palette(tuple(palette))[ids] & keep
         if present.any():
             n_non_air += int(present.sum())
             occupied_chunks.add((origin[0] >> 4, origin[2] >> 4))
-            projections = [np.flatnonzero(present.any(axis=axes))
-                           for axes in ((1, 2), (0, 2), (0, 1))]
-            bbox = (tuple(start + int(p[0]) for start, p in zip(origin, projections))
-                    + tuple(start + int(p[-1]) for start, p in zip(origin, projections)))
+            tile = (origin[0], origin[2])
+            if tile not in surfaces:
+                surfaces[tile] = (np.full((16, 16), MIN_Y - 1, dtype=np.int16), np.zeros((16, 16), bool))
+            heights, bare = surfaces[tile]
+            local_top = 15 - present[:, ::-1, :].argmax(axis=1)
+            xs, zs = np.nonzero(present.any(axis=1) & (origin[1] + local_top > heights))
+            heights[xs, zs] = origin[1] + local_top[xs, zs]
+            terrain_material = np.array([_base(state) in _BARE_TERRAIN for state in palette])
+            bare[xs, zs] = terrain_material[ids[xs, local_top[xs, zs], zs]]
+            projections = [np.flatnonzero(present.any(axis=axes)) for axes in ((1, 2), (0, 2), (0, 1))]
+            bbox = tuple(start + int(p[0]) for start, p in zip(origin, projections)) + tuple(
+                start + int(p[-1]) for start, p in zip(origin, projections)
+            )
             occupied_bounds = bbox if occupied_bounds is None else _union_box(occupied_bounds, bbox)
         if outside_groups is not None:
             in_site = np.ones_like(keep) if declared is not None else np.zeros_like(keep)
@@ -670,18 +689,67 @@ def audit(source, bounds, *, site=None, terrain=None, support_y=None, intents=()
                                    gap_to_ground=source.gap(foot, scan[1], terrain, structural)))
     if features is None:
         features = source.patch.features if source.patch is not None else ()
+    features = list(features)
     errors.extend(_features(source, features, structural))
+    graph, route_errors = walk_graph(
+        source, nodes, features, structural, _finding, mask=walk_mask, headroom=headroom
+    )
+    errors.extend(route_errors)
+    for conflict in overlaps:
+        if conflict['kind'] != 'registered_carve':
+            errors.append(
+                _finding(
+                    conflict['kind'],
+                    conflict['bbox'],
+                    **{k: v for k, v in conflict.items() if k not in ('kind', 'bbox')},
+                )
+            )
+    floating = sorted(
+        (f for f in errors if f['kind'] == 'floating_component'), key=lambda f: -f['voxel_count']
+    )
+    for f in floating:
+        span = max(b - a for a, b in zip(f['bbox'][:3], f['bbox'][3:]))
+        f['visibility'] = (
+            'visible' if f['voxel_count'] >= 8 or span >= 2 else 'crumb' if f['voxel_count'] <= 3 else 'small'
+        )
+    use = land_use_summary(nodes,bounds,surfaces)
     errors.sort(key=lambda finding: (finding['kind'], finding['bbox']))
     warnings = facades.findings(facade_span) if facades is not None else []
     coverage, exposed = facades.coverage(facade_span) if facades is not None else ({}, [])
     warnings.extend(exposed)
-    return {'passed': not errors, 'errors': errors, 'warnings': warnings,
-            'closeup_cameras': [f['closeup_camera'] for f in (*errors, *warnings)],
-            'coverage': coverage,
-            'stats': {'sections': n_sections, 'structural_voxels': n_structural, 'components': n_components,
-                      'non_air_voxels': n_non_air, 'occupied_chunks': len(occupied_chunks),
-                      'occupied_bounds': occupied_bounds,
-                      'out_of_bounds': sum(f['voxel_count'] for f in errors if f['kind'] == 'out_of_bounds'),
-                      'floating_components': sum(f['kind'] == 'floating_component' for f in errors),
-                      'blocked_stairway': sum(f['kind'] == 'blocked_stairway' for f in errors),
-                      'blocked_arch': sum(f['kind'] == 'blocked_arch' for f in errors)}}
+    if use['roof_share'] > 0.65 and use['public_realm_share'] < 0.15:
+        warnings.append(_finding('overpacked_roofs',bounds))
+    return {
+        'passed': not errors,
+        'errors': errors,
+        'warnings': warnings,
+        'closeup_cameras': [f['closeup_camera'] for f in (*errors, *warnings)],
+        'coverage': coverage,
+        'land_use_summary': use,
+        'walk_graph': graph,
+        'floating_closeups': [f['closeup_camera'] for f in floating[:20]],
+        'stats': {
+            'sections': n_sections,
+            'structural_voxels': n_structural,
+            'components': n_components,
+            'non_air_voxels': n_non_air,
+            'occupied_chunks': len(occupied_chunks),
+            'occupied_bounds': occupied_bounds,
+            'out_of_bounds': sum(f['voxel_count'] for f in errors if f['kind'] == 'out_of_bounds'),
+            'floating_components': sum(f['kind'] == 'floating_component' for f in errors),
+            'walk_components': graph['components'],
+            'visible_floating': sum(f['visibility'] == 'visible' for f in floating),
+            'crumb_floating': sum(f['visibility'] == 'crumb' for f in floating),
+            **{
+                kind: sum(f['kind'] == kind for f in errors)
+                for kind in (
+                    'broken_stairway',
+                    'unauthorized_carve',
+                    'unauthorized_overwrite',
+                    'unregistered_barrier',
+                )
+            },
+            'blocked_stairway': sum(f['kind'] == 'blocked_stairway' for f in errors),
+            'blocked_arch': sum(f['kind'] == 'blocked_arch' for f in errors),
+        },
+    }
