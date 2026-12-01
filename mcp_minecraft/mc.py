@@ -803,7 +803,7 @@ def decode_section(states, cx, cz, sy):
         if ids.max() >= len(palette):
             raise ValueError('Palette index out of range')
         return ids.astype(np.int32).reshape(16, 16, 16), palette
-    except (KeyError, TypeError, ValueError, IndexError, OverflowError) as exc:
+    except (KeyError, TypeError, ValueError, IndexError, OverflowError, AttributeError) as exc:
         raise ValueError(f'Invalid block states ({cx}, {cz}, {sy}): {exc}') from exc
 
 
@@ -829,8 +829,11 @@ class WorldReader:
             try:
                 c = self._read_chunk(path, cx, cz)
                 if c is not None:
-                    secs = {int(s['Y']): decode_section(s['block_states'], cx, cz, s['Y'])
-                            for s in c.get('sections', ()) if 'block_states' in s}
+                    secs = {
+                        int(s['Y']): decode_section(s['block_states'], cx, cz, s['Y'])
+                        for s in c.get('sections', ())
+                        if 'block_states' in s
+                    }
                     res = (c.get('yPos', -4) * 16, secs)
             except FileNotFoundError:
                 pass

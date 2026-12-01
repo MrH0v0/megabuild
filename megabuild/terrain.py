@@ -9,6 +9,7 @@ import math
 import numpy as np
 
 from .anvil import MIN_Y, MAX_Y, SECTION_SHAPE, UNSET, Palette, SparseSection, block_y
+from .urban import contour_scale
 from .geometry import VoxelPatch, box_bounds
 
 
@@ -64,12 +65,31 @@ class Terrace:
     y: int
     radius_x: float
     radius_z: float
-    shoulder: float = 0.2
+    shoulder: float = 0.0
+    taper: float = 0.0
+    blend_width: float | None = None
+
+    @property
+    def blend(self):
+        # Before contour shaping, shoulder controlled only the slope transition.
+        if self.blend_width is not None:
+            return self.blend_width
+        return self.shoulder if not self.taper and self.shoulder > 0 else 0.2
+
+    def radius(self, x, z):
+        v = (z - self.z) / self.radius_z
+        shape = self.shoulder if self.taper or self.blend_width is not None else 0.0
+        return np.hypot((x-self.x)/(self.radius_x*contour_scale(v,self.taper,shape)),v)
 
     def __post_init__(self):
         block_y(self.y)
-        if min(self.radius_x, self.radius_z, self.shoulder) <= 0:
-            raise ValueError('Terrace radii and shoulder must be positive')
+        if self.taper or self.blend_width is not None:
+            if not -0.5 <= self.shoulder <= 0.5:
+                raise ValueError('Contour shoulder must be between -0.5 and 0.5')
+        elif not self.shoulder >= 0:
+            raise ValueError('Legacy terrace shoulder must be nonnegative')
+        if min(self.radius_x, self.radius_z, self.blend) <= 0 or not -.65 <= self.taper <= .65:
+            raise ValueError('Terrace needs positive radii and blend width, and taper between -0.65 and 0.65')
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,23 +133,27 @@ class ContourBench:
     depth: int = 12
     bay: int = 23
     stories: int = 2
+    taper: float = 0.0
+    shoulder: float = 0.
 
     def __post_init__(self):
         block_y(self.y)
-        if (not 1 <= self.stories <= 6 or self.height < 8 * self.stories
+        if (not -.65<=self.taper<=.65 or not -.5<=self.shoulder<=.5 or not 1 <= self.stories <= 6 or self.height < 8 * self.stories
                 or not 3 <= self.depth < min(self.radius_x, self.radius_z)
                 or self.bay < 9):
             raise ValueError('Invalid dimensions for a contour bench and retaining gallery')
 
     def inset(self, x, z):
-        return (1 - np.hypot((x - self.x) / self.radius_x, (z - self.z) / self.radius_z)
-                ) * min(self.radius_x, self.radius_z)
+        v = (z - self.z) / self.radius_z
+        u = (x - self.x) / (self.radius_x * contour_scale(v, self.taper, self.shoulder))
+        return (1-np.hypot(u,v))*min(self.radius_x,self.radius_z)
 
     def facing(self, x, y, z):
         inset = self.inset(x, z)
         length = 2 * math.pi * math.sqrt(self.radius_x * self.radius_z)
         bays = max(4, round(length / self.bay))
-        angle = np.arctan2((z - self.z) / self.radius_z, (x - self.x) / self.radius_x)
+        v = (z - self.z) / self.radius_z
+        angle = np.arctan2(v,(x-self.x)/(self.radius_x*contour_scale(v,self.taper,self.shoulder)))
         phase = np.mod(angle * (bays / (2 * math.pi)), 1.0)
         local = (y - self.y + self.height) * self.stories / self.height
         level = local % 1.0
@@ -183,8 +207,8 @@ class TerrainField:
                                            + 0.25 * ridge * rim - 0.19 * erosion * abrupt
                                            + self.talus * rubble)
         for terrace in self.terraces:
-            radius = np.hypot((x - terrace.x) / terrace.radius_x, (z - terrace.z) / terrace.radius_z)
-            shoulder = _smooth(np.clip((1.0 + terrace.shoulder - radius) / terrace.shoulder, 0, 1))
+            radius = terrace.radius(x, z)
+            shoulder = _smooth(np.clip((1.0 + terrace.blend - radius) / terrace.blend, 0, 1))
             height = height * (1 - shoulder) + terrace.y * shoulder
         inside = (x >= x0) & (x <= x1) & (z >= z0) & (z <= z1) & (dist < 1.04)
         for bench in self.benches:
@@ -202,7 +226,7 @@ class TerrainField:
                                            seed=self.seed + 710, octaves=3)
         # Keep plateau floors walkable while leaving the transition weathered.
         for terrace in self.terraces:
-            r = np.hypot((x - terrace.x) / terrace.radius_x, (z - terrace.z) / terrace.radius_z)
+            r = terrace.radius(x, z)
             roughness = roughness * _smooth(np.clip((r - 0.75) / 0.35, 0, 1))
         for bench in self.benches:
             roughness = np.where(bench.inset(x, z) >= 0, 0, roughness)
@@ -311,7 +335,7 @@ class TerrainField:
 
 
 def cut_stair_clearance(patch, terrain, feature, *, headroom=4, shoulder=2,
-                        retaining='polished_andesite'):
+                        retaining='polished_andesite', ceiling_clamp=None, existing=None):
     """Cut the full stair section to grade and face both retained banks."""
     if headroom < 4 or shoulder < 1:
         raise ValueError('Road cuts need four blocks of headroom and room for their shoulders')
@@ -328,13 +352,43 @@ def cut_stair_clearance(patch, terrain, feature, *, headroom=4, shoulder=2,
     for (_, y, _), _ in steps:
         block_y(y)
         block_y(y + headroom)
+    capped = set()
+    overhead = existing if existing is not None else patch
+    strata = (*getattr(terrain, 'benches', ()), *getattr(terrain, 'terraces', ()))
+
+    def cut_top(xx, y, zz, grade):
+        top = min(MAX_Y, max(y + headroom, grade if grade is not None else y))
+        limit = ceiling_clamp(xx, y, zz) if callable(ceiling_clamp) else ceiling_clamp
+        if limit is not None:
+            top_limit = min(top, limit)
+        else:
+            top_limit = top if len(strata) == 1 else min(top, y + headroom)
+        floors = [
+            s.y
+            for s in strata
+            if (s.inset(xx, zz) >= 0 if isinstance(s, ContourBench) else s.radius(xx, zz) <= 1)
+        ]
+        higher = [h for h in floors if h > y + 1]
+        if len(strata) > 1 and higher:
+            top_limit = min(top_limit, y + headroom, min(higher) - 2)
+        in_gap = overhead.state(xx, y + 1, zz) in (None, 'minecraft:air')
+        for level in range(y + 2, top_limit + 3):
+            solid = overhead.state(xx, level, zz) not in (None, 'minecraft:air')
+            if solid and in_gap:
+                top_limit = min(top_limit, level - 2)
+                break
+            in_gap = not solid
+        if top_limit < top:
+            capped.add((xx, zz))
+        return min(top, top_limit)
+
     for (x, y, z), (left, right) in steps:
         first, last = sorted((left[cross], right[cross]))
         first, last = first - 1, last + 1
         for i in range(first - shoulder, last + shoulder + 1):
             xx, zz = (i, z) if dz else (x, i)
             grade = terrain.ground_at(xx, zz)
-            top = min(MAX_Y, max(y + headroom, grade if grade is not None else y))
+            top = cut_top(xx,y,zz,grade)
             rail = i in (first, last)
             low = y + (2 if rail else 1)
             if low <= top:
@@ -344,14 +398,28 @@ def cut_stair_clearance(patch, terrain, feature, *, headroom=4, shoulder=2,
             xx, zz = (i, z) if dz else (x, i)
             grade = terrain.ground_at(xx, zz)
             if grade is not None and grade > y:
-                patch.paint((xx, y, zz, xx, grade, zz), retaining)
+                top = cut_top(xx, y, zz, grade)
+                if top >= y:
+                    patch.paint((xx, y, zz, xx, top, zz), retaining)
+    feature['capped_columns'] = len(capped)
     feature['headroom'] = headroom
     feature['clearance_spans'] = spans
     return patch
 
 
-def ground_skirt(patch, terrain, base_materials=('stone_bricks', 'andesite', 'cobblestone'), *,
-                 embed=2, batter_step=5, batter_limit=12, contacts=None):
+def ground_skirt(
+    patch,
+    terrain,
+    base_materials=('stone_bricks', 'andesite', 'cobblestone'),
+    *,
+    embed=2,
+    batter_step=5,
+    batter_limit=12,
+    contacts=None,
+    strict=False,
+    support_all=False,
+    single_column_limit=3,
+):
     """Seat bearing feet on rock, widening exposed foundations in steps below the foot."""
     if not base_materials or embed < 1 or batter_step < 1 or batter_limit < 0:
         raise ValueError('A foundation needs materials, positive embed/step, and a nonnegative batter limit')
@@ -363,10 +431,12 @@ def ground_skirt(patch, terrain, base_materials=('stone_bricks', 'andesite', 'co
     core = {(x + dx, z + dz) for x, z in contacts
             if all((x + i, z + j) in contacts for i, j in square) for dx, dz in square}
     columns = {}
+    skipped = 0
     for (x, z), foot in contacts.items():
         ground = terrain.ground_at(x, z)
-        bearing = (x, z) in core or explicit
-        if not bearing and (ground is None or foot - ground > 3):
+        bearing = (x, z) in core or explicit or strict or support_all
+        if not bearing and (ground is None or foot - ground > single_column_limit):
+            skipped += 1
             continue
         if ground is None:
             raise ValueError(f'Foundation column has no terrain contact at {(x, foot, z)}')
@@ -409,4 +479,5 @@ def ground_skirt(patch, terrain, base_materials=('stone_bricks', 'andesite', 'co
             paint(x, z, bottom, top, rock=True)
         visited.update(next_edge)
         edge = next_edge
+    result.skirt_report = dict(skipped_columns=skipped, seated_columns=len(columns))
     return result

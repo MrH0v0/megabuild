@@ -32,21 +32,36 @@ MIN_Y, MAX_Y = -64, 2031
 
 MCB_SOURCE = Path(os.environ.get('LAB_MCB_SOURCE', ROOT)).resolve()
 sys.path.insert(0, str(MCB_SOURCE / 'mcp_minecraft'))
-import mc
 
 def configure():
-    os.environ.update(MC_DIR=str(GAME), MC_SERVER_DIR=str(SERVER), MC_VERSION=VERSION,
-                      MC_FLUSH_BEFORE_UNLOAD='1')
+    if 'mc' in globals():
+        return globals()['mc']
+    import mc
+
+    os.environ.update(
+        MC_DIR=str(GAME), MC_SERVER_DIR=str(SERVER), MC_VERSION=VERSION, MC_FLUSH_BEFORE_UNLOAD='1'
+    )
     mc.MC, mc.SAVES, mc.SERVER_DIR, mc.VERSION = str(GAME), str(GAME / 'saves'), str(SERVER), VERSION
     mc.GAME_PORT, mc.RCON_PORT = GAME_PORT, RCON_PORT
     if INSTANCE == 'audit':
         props = mc.read_props()
         if (props.get('server-port', str(GAME_PORT)), props.get('rcon.port', str(RCON_PORT))) != (
-                str(GAME_PORT), str(RCON_PORT)):
+            str(GAME_PORT),
+            str(RCON_PORT),
+        ):
             raise SystemExit('Audit instance must use game port 25566 and RCON port 25576')
+    globals()['mc'] = mc
+    return mc
+
+
+def __getattr__(name):
+    if name == 'mc':
+        return configure()
+    raise AttributeError(name)
 
 
 def java():
+    mc = configure()
     exe = next(iter(sorted((INSTALL / 'java25').glob('*/bin/java.exe'))), None)
     if exe is None:
         exe = mc.find_java()
@@ -74,6 +89,7 @@ def install_height_pack(world):
 
 
 def enable_height_pack(world):
+    mc = configure()
     install_height_pack(world)
     path = world / 'level.dat'
     name, root = mc.nbt.load_file(path)
@@ -121,6 +137,7 @@ def offline_world(world):
 
 
 def start():
+    mc = configure()
     if mc.is_running():
         mc.cmd('list')  # RCON authentication can still work while the tick thread is unresponsive.
         return 'Dedicated server already running'
@@ -165,6 +182,7 @@ def start():
 
 
 def prepare_spawn():
+    mc = configure()
     with mc.loaded_area((-12, -12, 12, 12)):
         floor = mc.cmd('fill -12 96 -12 12 96 12 minecraft:smooth_stone')
         spawn = mc.cmd('setworldspawn 0 97 0')
@@ -173,6 +191,7 @@ def prepare_spawn():
 
 
 def stop():
+    mc = configure()
     result = mc.stop()
     if mc.is_running():
         raise RuntimeError(result)
@@ -186,6 +205,7 @@ def stop():
 
 
 def copy_world(src, dst, prepare=None):
+    mc = configure()
     src, dst = src.resolve(), dst.resolve()
     if src == dst or src in dst.parents or dst in src.parents:
         raise ValueError('Source and destination must be separate world folders')
@@ -214,6 +234,7 @@ def copy_world(src, dst, prepare=None):
 
 
 def export_world(name):
+    mc = configure()
     if not name or name in ('.', '..') or Path(name).name != name or ':' in name:
         raise ValueError('Export name must be a single folder name')
     if mc.is_running():
@@ -224,6 +245,7 @@ def export_world(name):
 
 
 def import_world(source):
+    mc = configure()
     if mc.is_running():
         raise RuntimeError('Stop the lab server before importing')
     stage = SERVER / f'world-import-{uuid.uuid4().hex}'
@@ -254,6 +276,7 @@ def import_world(source):
 
 
 def status():
+    mc = configure()
     running = mc.is_running()
     port = mc.read_props().get('server-port', GAME_PORT)
     return {'running': running, 'version': VERSION, 'world': str(WORLD), 'address': f'127.0.0.1:{port}',

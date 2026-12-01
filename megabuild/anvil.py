@@ -48,13 +48,19 @@ _BOOL = {'true', 'false'}
 _CARDINAL = {'north', 'east', 'south', 'west'}
 _CONNECTIONS = dict.fromkeys(_CARDINAL, _BOOL)
 _STATES = {
-    '_stairs': dict(facing=_CARDINAL, half={'top', 'bottom'}, waterlogged=_BOOL,
-                    shape={'straight', 'inner_left', 'inner_right', 'outer_left', 'outer_right'}),
+    '_stairs': dict(
+        facing=_CARDINAL,
+        half={'top', 'bottom'},
+        waterlogged=_BOOL,
+        shape={'straight', 'inner_left', 'inner_right', 'outer_left', 'outer_right'},
+    ),
     '_slab': dict(type={'top', 'bottom', 'double'}, waterlogged=_BOOL),
     '_wall': dict(dict.fromkeys(_CARDINAL, {'none', 'low', 'tall'}), up=_BOOL, waterlogged=_BOOL),
     '_leaves': dict(distance=set('1234567'), persistent=_BOOL, waterlogged=_BOOL),
-    '_log': dict(axis=set('xyz')), '_pillar': dict(axis=set('xyz')),
-    'water': dict(level=set(map(str, range(16)))), 'lava': dict(level=set(map(str, range(16)))),
+    '_log': dict(axis=set('xyz')),
+    '_pillar': dict(axis=set('xyz')),
+    'water': dict(level=set(map(str, range(16)))),
+    'lava': dict(level=set(map(str, range(16)))),
     'jack_o_lantern': dict(facing=_CARDINAL),
     'lantern': dict(hanging=_BOOL, waterlogged=_BOOL),
 }
@@ -66,8 +72,11 @@ def _validate_properties(name, props):
     if not props:
         return
     for family, schema in _STATES.items():
-        if name == family or (family.startswith('_') and name.endswith(family)) or (
-                family == 'lantern' and (name in ('soul_lantern', 'copper_lantern') or name.endswith('_copper_lantern'))):
+        if (
+            name == family
+            or (family.startswith('_') and name.endswith(family))
+            or (family == 'lantern' and (name in ('soul_lantern', 'copper_lantern') or name.endswith('_copper_lantern')))
+        ):
             for key, value in props.items():
                 if value not in schema.get(key, ()):
                     raise ValueError(f'Invalid block property {name}[{key}={value}]')

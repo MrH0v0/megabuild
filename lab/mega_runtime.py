@@ -127,22 +127,48 @@ class IsolatedServer:
         lab.install_height_pack(self.world)
 
     def check_ports(self):
-        from megabuild.anvil import worldfiles
         try:
             with socket.socket() as game, socket.socket() as rcon:
                 game.bind(('127.0.0.1', self.game_port))
                 rcon.bind(('127.0.0.1', self.rcon_port))
         except OSError:
-            ports = _ports()
-            path = self.server / 'server.properties'
-            data = path.read_text(encoding='utf-8')
-            for key, port in zip(('server-port', 'rcon.port'), ports):
-                data = re.sub(rf'(?m)^{re.escape(key)}=.*$', f'{key}={port}', data)
-            worldfiles.atomic_write(path, data.encode('utf-8'))
-            self.game_port, self.rcon_port = ports
+            self._rebind_ports()
+
+    def _rebind_ports(self):
+        from megabuild.anvil import worldfiles
+
+        ports = _ports()
+        path = self.server / 'server.properties'
+        data = path.read_text(encoding='utf-8')
+        for key, port in zip(('server-port', 'rcon.port'), ports):
+            data = re.sub(rf'(?m)^{re.escape(key)}=.*$', f'{key}={port}', data)
+        worldfiles.atomic_write(path, data.encode('utf-8'))
+        self.game_port, self.rcon_port = ports
 
     @contextmanager
     def running(self, wait=150):
+        from contextlib import ExitStack
+
+        self.check_ports()
+        self.start_offset = None
+        with ExitStack() as stack:
+            try:
+                connection = stack.enter_context(self._boot(wait))
+            except (RuntimeError, TimeoutError):
+                if self.start_offset is None:
+                    raise
+                with self.console.open('rb') as log:
+                    log.seek(self.start_offset)
+                    if not re.search(
+                        rb'failed to bind|address already in use|failed to start.*listener', log.read(), re.I
+                    ):
+                        raise
+                self._rebind_ports()
+                connection = stack.enter_context(self._boot(wait))
+            yield connection
+
+    @contextmanager
+    def _boot(self, wait):
         lab = lab_config()
         command = [lab.java(), f'-Djava.io.tmpdir={self.temp}', f'-Djna.tmpdir={self.temp}',
                    '-Doshi.os.windows.hkeyperfdata=false',
@@ -151,7 +177,6 @@ class IsolatedServer:
         options = {}
         if os.name == 'nt':
             options['creationflags'] = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
-        self.check_ports()
         with self.console.open('ab') as log:
             self.start_offset = log.tell()
             process = subprocess.Popen(command, cwd=self.server, stdin=subprocess.DEVNULL,
