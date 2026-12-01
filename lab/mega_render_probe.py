@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 import time
 
-from mega_runtime import AUDIT, new_run, peak_mib
+from mega_runtime import is_audit_path, new_run, peak_mib
 import lab
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -43,7 +43,7 @@ def main():
     parser.add_argument('--scale-only', action='store_true')
     args = parser.parse_args()
     prior = args.scale_run.resolve()
-    if not prior.is_relative_to(AUDIT.resolve()):
+    if not is_audit_path(prior):
         raise ValueError('The scale fixture must be under the megabuild audit root')
     scale = prior / 'server' / 'world'
     v7 = lab.INSTALL / 'server' / 'world'

@@ -19,7 +19,7 @@ from .prefab import Assembler, Prefab, patch_from_voxels
 from .renderer import Light, Renderer, asset_turntable, camera_suite
 from .terrain import Channel, ContourBench, TerrainField, Terrace
 from .world_store import LayerStore
-from lab.mega_runtime import AUDIT, IsolatedServer, lab_config, new_run, peak_mib
+from lab.mega_runtime import AUDIT, IsolatedServer, is_audit_path, lab_config, new_run, peak_mib
 
 PRIMITIVES = {name: getattr(grammar, name) for name in (
     'arch_vault', 'recessed_window', 'arcade_colonnade', 'spire_tower', 'rotunda_dome',
@@ -55,9 +55,8 @@ def _read(path):
 
 
 def _folder(world_id):
-    root = AUDIT.resolve()
-    path = (root / _name(world_id)).resolve()
-    if path.parent != root or not (path / 'site.json').is_file():
+    path = (AUDIT / _name(world_id)).resolve()
+    if not is_audit_path(path, root=AUDIT, direct=True) or not (path / 'site.json').is_file():
         raise ValueError(f'Unknown megabuild world {world_id!r}')
     return path
 
