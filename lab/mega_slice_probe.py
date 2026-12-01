@@ -28,7 +28,7 @@ SITE = (512, 0, 512, 895, 479, 895)
 X0 = Z0 = 704
 ASSETS = ('gate', 'spire', 'rotunda', 'arcade', 'house')
 TOOLS = {'mega_world_init', 'mega_prefab_save', 'mega_prefab_inspect', 'mega_prefab_list',
-         'mega_layer_commit', 'mega_audit', 'mega_render', 'mega_world_finalize', 'mega_probe'}
+         'mega_layer_commit', 'mega_audit', 'mega_render', 'mega_world_finalize', 'mega_probe', 'mega_scene'}
 LIGHT = {'azimuth': 223, 'elevation': 42, 'fog_distance': 2400}
 STAIR_ROUTE = ((0, 20, 185), (0, 54, 150), (0, 54, 144), (0, 90, 108), (0, 90, 102), (0, 124, 67))
 

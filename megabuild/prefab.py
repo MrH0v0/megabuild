@@ -255,7 +255,9 @@ class Prefab:
 class Assembler:
     """Attach sparse prefabs to named anchors and assemble their foundations."""
 
-    def __init__(self, terrain=None, palette=None):
+    def __init__(self, terrain=None, palette=None, protect_mask=None):
+        self.protect_mask = protect_mask
+        self.avoided_voxels = 0
         self.terrain = terrain
         self.patch = VoxelPatch(palette)
         self.foundations = VoxelPatch(self.patch.palette)
@@ -263,6 +265,19 @@ class Assembler:
     @staticmethod
     def _offset(part, delta):
         return part.cx * 16 + delta[0], part.sy * 16 + delta[1], part.cz * 16 + delta[2]
+
+    def _write(self, destination, origin, values, strategy):
+        if self.protect_mask is not None:
+            axes = tuple(slice(start,start+size) for start,size in zip(origin, values.shape))
+            mask = (values != UNSET) & self.protect_mask(*np.ogrid[axes])
+            self.avoided_voxels += int(mask.sum())
+            values = np.where(mask,UNSET,values).astype(np.uint16,copy=False)
+        destination.write(origin, values, strategy)
+
+    def place_with_report(self, prefab, at, **options):
+        before = self.avoided_voxels
+        ports = self.place(prefab,at,**options)
+        return dict(ports=ports, avoided_voxels=self.avoided_voxels-before)
 
     def cut_stairway(self, start, end, width, *, headroom=4, shoulder=2, materials=None):
         from .grammar import WHITE, grounded_stairway
@@ -313,7 +328,7 @@ class Assembler:
             else:
                 layer = ground_skirt(supports, self.terrain, base_materials, contacts=contacts)
             for part in layer:
-                self.foundations.write(self._offset(part, (0, 0, 0)), part.ids, 'keep_solid')
+                self._write(self.foundations, self._offset(part,(0,0,0)), part.ids, 'keep_solid')
 
         replacements = {canonical_state(key): canonical_state(value) for key, value in (palette_swap or {}).items()}
         mapping = np.full(UNSET + 1, UNSET, np.uint16)
@@ -327,14 +342,18 @@ class Assembler:
             levels = np.flatnonzero(active.any(axis=(0, 2)))
             lx, ly, lz = self._offset(part, delta)
             first, last = int(levels[0]), int(levels[-1])
-            self.patch.write((lx, ly + first, lz), mapping[part.ids[:, first:last + 1, :]], strategy)
+            values = mapping[part.ids[:, first:last + 1, :]]
+            self._write(self.patch, (lx,ly+first,lz), values, strategy)
         features = list(_move_features(prefab.patch.features, move))
         if cut is not None:
             from .terrain import cut_stair_clearance
 
             for feature in features:
                 if feature['kind'] == 'stairs':
-                    cut_stair_clearance(self.patch, self.terrain, feature, **cut)
+                    excavation = VoxelPatch(self.patch.palette)
+                    cut_stair_clearance(excavation, self.terrain, feature, **cut)
+                    for part in excavation:
+                        self._write(self.patch, self._offset(part,(0,0,0)), part.ids, 'carve_air')
         self.patch.features.extend(features)
         return {name: move(point) for name, point in prefab.ports.items()}
 
