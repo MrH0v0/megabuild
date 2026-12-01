@@ -16,7 +16,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from lab import lab
-from lab.mega_runtime import AUDIT, new_run, peak_mib
+from lab.mega_runtime import AUDIT, is_audit_path, new_run, peak_mib
 from megabuild import grammar as g
 from megabuild.anvil import AIR, AnvilWorld, Palette
 from megabuild.geometry import VoxelPatch
@@ -326,7 +326,7 @@ def _stage(run, layout):
 
 def slice_stage(world_id, *, accept=False, stage_only=False, render_only=False, finish_only=False):
     run = (AUDIT / world_id).resolve()
-    if run.parent != AUDIT.resolve() or not (run / 'assets-report.json').is_file():
+    if not is_audit_path(run, direct=True) or not (run / 'assets-report.json').is_file():
         raise ValueError('Use an isolated world ID from the assets stage')
     driver = new_run('slice-driver')
     layout_path = run / 'slice-report.json'

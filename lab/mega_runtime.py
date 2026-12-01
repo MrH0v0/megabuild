@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import secrets
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -23,9 +24,57 @@ def lab_config():
     return lab
 
 
+def audit_storage():
+    config = AUDIT.parent / 'megabuild-audit-root.txt'
+    try:
+        storage = Path(config.read_text(encoding='utf-8').strip())
+    except FileNotFoundError:
+        return AUDIT
+    if os.name != 'nt' or not storage.is_absolute():
+        raise ValueError('The local audit root must be an absolute Windows directory')
+    return storage
+
+
+def is_audit_path(path, *, root=None, direct=False):
+    legacy = AUDIT if root is None else root
+    roots = (legacy, audit_storage()) if legacy == AUDIT else (legacy,)
+    path = Path(path).resolve()
+    for candidate in roots:
+        base = candidate.resolve()
+        if direct and path.parent == base:
+            return True
+        if not direct and path != base and path.is_relative_to(base):
+            return True
+    return False
+
+
 def new_run(prefix):
+    if not re.fullmatch(r'[A-Za-z0-9_-]+', prefix):
+        raise ValueError('Invalid megabuild run prefix')
     run = AUDIT / f'{prefix}-{time.strftime("%Y%m%d-%H%M%S")}-{uuid4().hex[:8]}'
-    run.mkdir(parents=True)
+    storage = audit_storage()
+    if storage == AUDIT:
+        run.mkdir(parents=True)
+        return run
+    target = storage.resolve(strict=True) / run.name
+    run.parent.mkdir(parents=True, exist_ok=True)
+    if os.path.lexists(run):
+        raise FileExistsError(run)
+    target.mkdir()
+    try:
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(run))
+        if run.resolve(strict=True) != target:
+            raise RuntimeError(f'Megabuild run alias does not point to {target}')
+    except OSError:
+        if os.path.lexists(run):
+            attributes = run.lstat().st_file_attributes
+            if not attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                run.rmdir()
+        if not os.path.lexists(run):
+            target.rmdir()
+        raise
     return run
 
 
@@ -61,7 +110,7 @@ class IsolatedServer:
 
     def __init__(self, run, *, existing=False):
         self.run = Path(run).resolve()
-        if not self.run.is_relative_to(AUDIT.resolve()) or self.run == AUDIT.resolve():
+        if not is_audit_path(self.run):
             raise ValueError('Probe server requires an isolated megabuild audit run directory')
         self.server = self.run / 'server'
         self.world = self.server / 'world'

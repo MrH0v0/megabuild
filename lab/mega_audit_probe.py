@@ -6,7 +6,7 @@ import re
 import sys
 import time
 
-from mega_runtime import AUDIT, new_run, peak_mib
+from mega_runtime import is_audit_path, new_run, peak_mib
 import lab
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -59,7 +59,7 @@ def main():
             geometry = None
         else:
             saved = args.reuse_geometry.resolve()
-            if not saved.is_relative_to(AUDIT.resolve()):
+            if not is_audit_path(saved):
                 raise ValueError('The saved geometry scan must be under the megabuild audit root')
             result = json.loads(saved.read_text(encoding='utf-8'))
             geometry = result['calibration']
