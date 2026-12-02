@@ -194,7 +194,12 @@ class MegaBuild:
                 for manifest in sorted(directory.glob('*.json')) for record in (_read(manifest),)
                 if (directory / f"{record['name']}.mbprefab.npz").is_file()]
 
-    def scene(self, world_id, op, *, node=None, id=None, kind=None, layer=None, bbox=None, voxels=None):
+    def scene(self, world_id, op, *, node=None, id=None, kind=None, layer=None, bbox=None, voxels=None,
+              road_surfaces=None):
+        if op == 'roadway_airspace':
+            return self.probe(world_id, op, road_surfaces=road_surfaces, node=node, voxels=voxels)
+        if op == 'endpoint_reachability':
+            return self.probe(world_id, op, bounds=bbox, road_surfaces=road_surfaces)
         folder = _folder(world_id)
         store = _store(folder)
         if op in ('list', 'check_overlaps'):
@@ -309,16 +314,20 @@ class MegaBuild:
                                    terrain=terrain, features=features, rollback=rollback, drop=drop, nodes=nodes)
         return {**result, 'commit_seconds': round(time.perf_counter() - started, 3)}
 
-    def audit(self, world_id, *, intents=(), facade_span=28, support_y=None, layer_pairs=(), walk_mask=(), headroom=4):
+    def audit(self, world_id, *, intents=(), facade_span=28, support_y=None, layer_pairs=(), walk_mask=(), headroom=4,
+              road_surfaces=None, search_bounds=None, land_use_masks=None, visibility_targets=()):
         folder = _folder(world_id)
         started = time.perf_counter()
         store = _store(folder)
         with store.reading() as db:
             revision = store.check_published()
             site = _read(folder / 'site.json')
+            probe = inspect.Probe(_world(folder), db, site['bounds'])
             result = audit(
                 _world(folder),
                 site['bounds'],
+                visibility_reports=[probe.inspect_view_target(**target) for target in visibility_targets],
+                road_surfaces=road_surfaces, search_bounds=search_bounds, land_use_masks=land_use_masks,
                 site=site['bounds'],
                 terrain=_site_terrain(site),
                 support_y=support_y,
@@ -362,6 +371,8 @@ class MegaBuild:
         elevation=24,
         margin=0.12,
         validate_camera=True,
+        camera_mode=None,
+        candidates=None,
     ):
         folder = _folder(world_id)
         name = _name(name)
@@ -389,7 +400,15 @@ class MegaBuild:
             published = store.check_published()
             key = (world_id, box, light, published)
             nodes = scene.nodes(db)
-            if frame_target is not None or auto_frame:
+            ranked = None
+            if candidates is not None:
+                probe = inspect.Probe(world, db, declared)
+                ranked = probe.rank_camera_candidates(frame_target or box, candidates, viewport=(width, height),
+                                                      camera_mode=camera_mode or 'free_camera')
+                if not ranked or not ranked[0]['valid']:
+                    raise ValueError('No valid camera candidate')
+                camera = ranked[0]['camera']
+            elif frame_target is not None or auto_frame:
                 if isinstance(frame_target, str):
                     target = next((n['bbox'] for n in nodes if n['id'] == frame_target), None)
                     if target is None:
@@ -402,8 +421,13 @@ class MegaBuild:
                     raise ValueError('Frame target outside render bounds')
                 camera = views.auto_frame(target,width,height,azimuth,elevation,margin,(camera or {}).get('fov',50))
             camera = camera or camera_suite(box)['southeast']
+            if camera_mode is not None and ranked is None:
+                camera = dict(camera, camera_mode=camera_mode)
             if view == 'perspective' and validate_camera:
                 views.validate_camera(inspect.Probe(world,db,declared), camera,width,height)
+            locked = None
+            if published and view == 'perspective':
+                locked = views.lock_camera(camera, (width, height), published)
             ssaa = 2 if quality == 'final' else 1
             info = {'engine': 'megabuild', 'ssaa': ssaa, 'chunky': None}
             chunky = None
@@ -467,6 +491,10 @@ class MegaBuild:
                   'peak_mib': round(peak_mib(), 2)}
         if view == 'perspective':
             report['camera'] = camera
+            if locked:
+                report['locked_camera'] = locked
+            if ranked is not None:
+                report['candidates'] = ranked
         if info['engine'] == 'chunky':
             report['exposure'] = exposure
         _json(path.with_suffix('.json'), report)
@@ -623,7 +651,7 @@ def main():
     )
     register(
         'mega_scene',
-        'List, upsert, remove or preview overlaps of named scene nodes.',
+        'List or edit scene nodes, check overlaps, preview roadway_airspace or query endpoint_reachability.',
         app.scene,
         {
             **world,
@@ -634,12 +662,14 @@ def main():
             'layer': string,
             'bbox': bounds,
             'voxels': obj,
+            'road_surfaces': obj,
         },
         ('world_id', 'op'),
     )
     register(
         'mega_probe',
-        'Inspect a column, box, ray, surface map or layer ownership.',
+        'Inspect geometry and layer writes. Operations include roadway_airspace, endpoint_reachability, '
+        'validate_camera, rank_camera_candidates, inspect_view_target and inspect_pixel.',
         app.probe,
         {
             **world,
@@ -651,7 +681,20 @@ def main():
             'xyz': array,
             'bounds': bounds,
             'eye': array,
-            'target': array,
+            'target': {'oneOf': [string, array]},
+            'camera': obj,
+            'camera_mode': string,
+            'viewport': array,
+            'candidates': array,
+            'world_revision': string,
+            'fov': {'type': 'number'},
+            'pixel': array,
+            'road_direction': {'oneOf': [string, array]},
+            'include_instance_map': boolean,
+            'component_ratios': obj,
+            'voxels': obj,
+            'node': obj,
+            'road_surfaces': obj,
             'stride': integer,
             'max_distance': {'type': 'number'},
             'stop_at_target': boolean,
@@ -670,6 +713,13 @@ def main():
             'layer_pairs': array,
             'walk_mask': array,
             'headroom': integer,
+            'road_surfaces': obj,
+            'search_bounds': bounds,
+            'land_use_masks': {**obj, 'description': 'Optional site, walled and named wards masks. Each mask '
+                              'accepts inclusive [x0,z0,x1,z1] or an object with cells of [x,z]. '
+                              'Pass {} to measure the entire site.'},
+            'visibility_targets': {**array, 'description': 'Targets to measure, each with a locked camera '
+                                   'and target (node ID or XYZ bounds).'},
         },
         ('world_id',),
     )
@@ -697,6 +747,8 @@ def main():
             'margin': {'type': 'number'},
             'auto_frame': boolean,
             'validate_camera': boolean,
+            'camera_mode': string,
+            'candidates': array,
             'spp': integer,
             'sun': obj,
             'exposure': {'type': 'number', 'exclusiveMinimum': 0},

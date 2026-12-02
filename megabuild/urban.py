@@ -209,3 +209,103 @@ class PolarPlan:
                     raise ValueError('Zone band or sector outside plan')
                 zones[(band == ring_index) & (sector == sector_index)] = use
         return PlanRaster(radius,angle,band,parcel,depth,frontage,ring,radial,lane,plaza,zones)
+
+
+_COVER_TYPES = ('bare_or_empty', 'roof', 'road', 'water')
+_REGISTERED_TYPES = (*_COVER_TYPES, 'unregistered')
+_REGISTERED_COVER = {
+    **dict.fromkeys(('roof', 'building', 'residential', 'market', 'academy', 'civic'), 1),
+    **dict.fromkeys(('road', 'promenade', 'plaza', 'bridge', 'street', 'stair'), 2),
+    'water': 3, 'water_court': 3,
+}
+
+
+def _region_tiles(mask):
+    """An inclusive XZ rectangle or exact XZ cells; index irregular masks by chunk."""
+    if mask is None:
+        return None, None
+    if isinstance(mask, dict):
+        mask = mask['cells'] if 'cells' in mask else mask['bounds']
+    if len(mask) == 4 and all(type(v) is int for v in mask):
+        return mask, None
+    tiles = {}
+    for x, z in mask:
+        tiles.setdefault((x & ~15, z & ~15), []).append((x & 15, z & 15))
+    return None, tiles
+
+
+def _count_cover(report, selection, observed, registered, x, z):
+    report['area'] += int(selection.sum())
+    for field, raster in [('counts', observed), ('registered_counts', registered)]:
+        counts = np.bincount(raster[selection], minlength=4)
+        for label, count in zip(_REGISTERED_TYPES, counts):
+            report[field][label] += int(count)
+    mismatch = selection & (observed != registered) & ((registered != 4) | (observed != 0))
+    report['mismatch_cells'] += int(mismatch.sum())
+    examples = report['mismatch_samples']
+    for i, j in np.argwhere(mismatch)[:8 - len(examples)]:
+        examples.append(dict(xz=[x + int(i), z + int(j)], actual=_COVER_TYPES[observed[i, j]],
+                             registered=_REGISTERED_TYPES[registered[i, j]]))
+
+
+def masked_land_use(bounds, nodes, surfaces, top_types, masks, road_surfaces=None):
+    """Compare the single exposed surface with the last registered footprint at each XZ."""
+    regions = [('site', masks.get('site'))]
+    if 'walled' in masks:
+        regions.append(('walled', masks['walled']))
+    regions.extend((('wards', name), mask) for name, mask in masks.get('wards', {}).items())
+    regions = [(name, *_region_tiles(mask)) for name, mask in regions]
+    reports = {name: dict(area=0, counts=dict.fromkeys(_COVER_TYPES, 0),
+                          registered_counts=dict.fromkeys(_REGISTERED_TYPES, 0),
+                          mismatch_cells=0, mismatch_samples=[]) for name, _, _ in regions}
+    decks = {}
+    for name, points in (road_surfaces or {}).items():
+        by_tile = decks[name] = {}
+        for x, y, z in points:
+            by_tile.setdefault((x & ~15, z & ~15), []).append((x & 15, y, z & 15))
+    if bounds is not None:
+        x0, _, z0, x1, _, z1 = bounds
+        for x in range(x0 & ~15, x1 + 1, 16):
+            for z in range(z0 & ~15, z1 + 1, 16):
+                tile = x, z
+                xx, zz = np.ogrid[x:x + 16, z:z + 16]
+                inside = (xx >= x0) & (xx <= x1) & (zz >= z0) & (zz <= z1)
+                observed = top_types[tile].copy() if tile in top_types else np.zeros((16, 16), np.uint8)
+                # Code 4 represents natural stone or gravel, usable as a deck at its measured elevation.
+                pavement = np.isin(observed, (1, 2, 4))
+                observed[observed == 4] = 0
+                registered = np.full_like(observed, 4)
+                heights = surfaces[tile][0] if tile in surfaces else None
+                for n in nodes:
+                    a, low, b, c, high, d = n['bbox']
+                    if c < x or a >= x + 16 or d < z or b >= z + 16:
+                        continue
+                    footprint = (xx >= a) & (xx <= c) & (zz >= b) & (zz <= d)
+                    if use := n.get('land_use'):
+                        registered[footprint] = _REGISTERED_COVER.get(use, 0)
+                    if heights is None or n['kind'] not in ('bridge', 'road', 'street', 'plaza', 'promenade'):
+                        continue
+                    if n['id'] in decks:
+                        for i, y, j in decks[n['id']].get(tile, ()):
+                            if heights[i, j] == y and pavement[i, j]:
+                                observed[i, j] = 2
+                    else:
+                        observed[footprint & (heights >= low) & (heights <= high) & pavement] = 2
+                for name, rect, cells in regions:
+                    selection = inside
+                    if rect is not None:
+                        a, b, c, d = rect
+                        selection = inside & (xx >= a) & (xx <= c) & (zz >= b) & (zz <= d)
+                    elif cells is not None:
+                        selection = np.zeros_like(inside)
+                        for i, j in cells.get(tile, ()):
+                            selection[i, j] = inside[i, j]
+                    _count_cover(reports[name], selection, observed, registered, x, z)
+    result = {}
+    for name, report in reports.items():
+        report['shares'] = {k: v / report['area'] if report['area'] else 0 for k, v in report['counts'].items()}
+        if isinstance(name, tuple):
+            result.setdefault('wards', {})[name[1]] = report
+        else:
+            result[name] = report
+    return result
