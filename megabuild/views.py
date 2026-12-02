@@ -44,20 +44,97 @@ def auto_frame(bounds, width, height, azimuth=135, elevation=24, margin=0.12, fo
     return cam
 
 
-def validate_camera(probe, camera, width, height):
-    eye, forward, right, up, spread, _ = _camera(camera)
-    cell = np.floor(eye).astype(int)
-    for offset in np.ndindex(5, 5, 5):
-        p = cell + offset - 2
+def _camera_mode(camera, override=None):
+    mode = camera.get('camera_mode', 'free_camera') if override is None else override
+    if mode not in ('player_eye', 'free_camera'):
+        raise ValueError(f'Unknown camera mode {mode!r}')
+    return mode
+
+
+def _check_envelope(probe, eye, mode):
+    if mode == 'player_eye':
+        # Standing player: width .6, height 1.8, eyes 1.62 above the feet.
+        # Snap roundoff at integral walking surfaces before testing the open body volume.
+        low = np.floor(np.round(eye - (.3, 1.62, .3), 10)).astype(int)
+        high = np.ceil(np.round(eye + (.3, .18, .3), 10)).astype(int) - 1
+    else:
+        cell = np.floor(eye).astype(int)
+        low, high = cell - 2, cell + 2
+    for offset in np.ndindex(tuple(high - low + 1)):
+        p = low + offset
         if probe.state(*p) != 'minecraft:air':
-            raise ValueError(f'Camera envelope blocked at {p.tolist()}')
-    for u, v in ((0, 0), (-1, -1), (1, -1), (-1, 1), (1, 1)):
+            return f'Camera envelope blocked at {p.tolist()}'
+
+
+def _check_sight(probe, basis, width, height, mode):
+    eye, forward, right, up, spread, _ = basis
+    samples = ((0, 0),) if mode == 'player_eye' else ((0, 0), (-1, -1), (1, -1), (-1, 1), (1, 1))
+    for u, v in samples:
         ray = forward + spread * (u * right + v * up * height / width)
         ray /= np.linalg.norm(ray)
         # Exact DDA tests the full first four metres, including all three checkpoints.
         hit = probe.raycast(eye, eye + 4 * ray)
         if hit['hit']:
-            raise ValueError(f'Camera sight line blocked at {hit["hit_xyz"]}')
+            return f'Camera sight line blocked at {hit["hit_xyz"]}'
+
+
+def validate_camera(probe, camera, width, height, camera_mode=None):
+    mode = _camera_mode(camera, camera_mode)
+    basis = _camera(camera)
+    error = _check_envelope(probe, basis[0], mode) or _check_sight(probe, basis, width, height, mode)
+    if error:
+        raise ValueError(error)
+
+
+def lock_camera(camera, viewport, world_revision, camera_mode=None):
+    eye, *_, limit = _camera(camera)
+    if len(viewport) != 2 or any(type(n) != int or n < 1 for n in viewport):
+        raise ValueError('Expected positive integer viewport width and height')
+    if not isinstance(world_revision, str) or not world_revision.strip():
+        raise ValueError('A locked camera requires a world_revision')
+    if camera.get('world_revision', world_revision) != world_revision:
+        raise ValueError('Camera world_revision differs from the published world')
+    locked = dict(eye=eye.tolist(), target=list(map(float, camera['target'])), fov=float(camera.get('fov', 50)),
+                  viewport=list(viewport), camera_mode=_camera_mode(camera, camera_mode), world_revision=world_revision)
+    if np.isfinite(limit):
+        locked['max_distance'] = limit
+    return locked
+
+
+def _candidate_views(probe, box, width, height, mode, fov):
+    for azimuth in range(0, 360, 45):
+        camera = auto_frame(box, width, height, azimuth, 0 if mode == 'player_eye' else 24, fov=fov)
+        if mode == 'player_eye':
+            # Look for a walkable approach at the base of the subject.
+            x, _, z = camera['eye']
+            ground = probe.raycast([x, box[1] + 1, z], [x, min(box[1], probe.bounds[1]) - 1, z])
+            surface = ground['hit_xyz'][1] + 1 if ground['hit'] else box[1]
+            camera['eye'][1] = surface + 1.62
+        yield camera
+
+
+def rank_camera_candidates(probe, target, candidates=None, *, viewport=(96, 54), camera_mode='free_camera',
+                           world_revision=None, fov=50):
+    """Rank supplied or generated viewpoints by safety, clear sight and visible target pixels."""
+    from .visibility import ViewGeometry
+
+    geometry = ViewGeometry(probe, world_revision)
+    box = geometry.target_bounds(target)
+    width, height = viewport
+    if candidates is None:
+        candidates = _candidate_views(probe, box, width, height, _camera_mode({}, camera_mode), fov)
+    results = []
+    for candidate in candidates:
+        camera = lock_camera(candidate, viewport, geometry.world_revision, candidate.get('camera_mode', camera_mode))
+        basis = _camera(camera)
+        mode = camera['camera_mode']
+        collision = _check_envelope(probe, basis[0], mode)
+        obstruction = _check_sight(probe, basis, width, height, mode)
+        measure = geometry.measure(camera, box)
+        results.append(dict(camera=camera, valid=not (collision or obstruction), near_clear=obstruction is None,
+                            errors=[error for error in (collision, obstruction) if error],
+                            visible_pixels=measure['visible_pixels']))
+    return sorted(results, key=lambda row: (row['valid'], row['near_clear'], row['visible_pixels']), reverse=True)
 
 
 USES = dict(
