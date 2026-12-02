@@ -34,6 +34,9 @@ class Probe:
 
     def query(self, op, options):
         methods = {
+            'roadway_airspace': self.roadway_airspace,
+            'endpoint_reachability': self.endpoint_reachability,
+            'validate_camera': self.validate_camera,
             'column': self.column,
             'probe_column': self.column,
             'box': self.box,
@@ -48,6 +51,39 @@ class Probe:
         if op not in methods:
             raise ValueError(f'Unknown probe operation {op!r}')
         return methods[op](**options)
+
+    def roadway_airspace(self, road_surfaces=None, node=None, voxels=None):
+        from .access import check_roadway_airspace
+        from .scene import nodes
+
+        records = nodes(self.db)
+        if node is not None:
+            records = [n for n in records if n['id'] != node['id']] + [node]
+        source = self
+        if voxels is not None:
+            from .prefab import patch_from_voxels
+
+            patch = patch_from_voxels(voxels)
+
+            class Preview:
+                def state(_, x, y, z):
+                    return patch.state(x, y, z) or self.state(x, y, z)
+
+            source = Preview()
+        return check_roadway_airspace(source, records, road_surfaces=road_surfaces)
+
+    def endpoint_reachability(self, bounds=None, road_surfaces=None):
+        from .access import check_endpoint_access
+        from .scene import nodes
+
+        return check_endpoint_access(self, nodes(self.db), bounds or self.bounds, road_surfaces=road_surfaces)
+
+    def validate_camera(self, camera, viewport=None, camera_mode=None):
+        from .views import validate_camera
+
+        viewport = viewport or camera.get('viewport', (96, 54))
+        validate_camera(self, camera, *viewport, camera_mode=camera_mode)
+        return dict(valid=True)
 
     def inspect_pixel(self, camera, pixel, **options):
         from .visibility import inspect_pixel
