@@ -280,43 +280,54 @@ def _boxes(name, props):
     return None
 
 
-class Materials:
-    def __init__(self, palette, jar=None):
-        textures = _Textures(jar)
+class OpticalGeometry:
+    """Palette-indexed collision shapes and optical properties, independent of textures."""
+
+    def __init__(self, palette):
         count = len(palette)
-        self.texture = np.zeros((count, 2, 16, 16, 4), dtype=np.float32)
         self.boxes = np.full((count, 8, 6), np.nan, dtype=np.float32)
         self.partial = np.zeros(count, dtype=bool)
         self.opacity = np.ones(count, dtype=np.float32)
-        self.opaque = np.ones(count, dtype=bool)
         self.opacity[0] = 0
-        self.opaque[0] = False
+        for i, state in enumerate(palette[1:], 1):
+            name, props = native.parse(state)
+            if name == 'water':
+                self.opacity[i] = .35
+            elif name == 'lava':
+                self.opacity[i] = .92
+            elif name.endswith('_leaves'):
+                self.opacity[i] = .89
+            elif 'glass' in name or name in ('ice', 'packed_ice'):
+                self.opacity[i] = .36 if 'stained' in name else .25
+            boxes = _boxes(name, props)
+            if boxes is not None:
+                self.partial[i] = True
+                self.boxes[i, :len(boxes)] = boxes
+        self.translucent = (self.opacity > 0) & (self.opacity < 1)
+        self.opaque = self.opacity >= .84  # Shadow casting threshold used by the textured renderer.
+
+
+class Materials(OpticalGeometry):
+    def __init__(self, palette, jar=None):
+        super().__init__(palette)
+        textures = _Textures(jar)
+        self.texture = np.zeros((len(palette), 2, 16, 16, 4), dtype=np.float32)
         try:
             for i, state in enumerate(palette[1:], 1):
                 name, props = native.parse(state)
                 if name == 'water':
                     top = textures.get('water_still', (65, 130, 230))
                     side = textures.get('water_flow', (65, 130, 230))
-                    self.opacity[i] = .35
                 elif name == 'lava':
                     top = textures.get('lava_still')
                     side = textures.get('lava_flow')
-                    self.opacity[i] = .92
                 elif name.endswith('_leaves'):
                     top = side = textures.get(name, native.FOLIAGE.get(name[:-7], (103, 162, 83)))
-                    self.opacity[i] = .89
                 else:
                     top, side = native.cube_textures(textures, name, props)
-                    if 'glass' in name or name in ('ice', 'packed_ice'):
-                        self.opacity[i] = .36 if 'stained' in name else .25
                 top = native.solid_color_tex(native.flat_color(name)) if top is None else top
                 side = top if side is None else side
                 self.texture[i] = top, side
-                self.opaque[i] = self.opacity[i] >= .84
-                boxes = _boxes(name, props)
-                if boxes is not None:
-                    self.partial[i] = True
-                    self.boxes[i, :len(boxes)] = boxes
         finally:
             if textures.z is not None:
                 textures.z.close()
@@ -348,7 +359,8 @@ def _partial_hits(materials, states, x, y, z, origin, inverse, parallel, t, face
     return tt, hit_face
 
 
-def _trace(scene, materials, origins, directions, maximum, *, start=0.0, shadows=False):
+def _trace(scene, materials, origins, directions, maximum, *, start=0.0, shadows=False,
+           hit_cells=None, start_cells=None, bounds=None):
     """Packet DDA. Large empty cells then sections then voxels, with sub-block intersections."""
     count = len(directions)
     hits = np.zeros(count, np.int32)
@@ -356,10 +368,16 @@ def _trace(scene, materials, origins, directions, maximum, *, start=0.0, shadows
     hit_face = np.zeros(count, np.uint8)
     if not scene.populated:
         return hits, hit_time, hit_face
+    low, high = scene.minimum, scene.maximum
+    if bounds is not None:
+        low = np.maximum(low, bounds[:3])
+        high = np.minimum(high, np.add(bounds[3:], 1))
+        if (low >= high).any():
+            return hits, hit_time, hit_face
     origins = np.broadcast_to(origins, directions.shape)
     parallel = np.abs(directions) < 1e-12
     inverse = np.divide(1.0, directions, out=np.zeros_like(directions), where=~parallel)
-    near, far, valid = _interval(origins, inverse, parallel, scene.minimum, scene.maximum)
+    near, far, valid = _interval(origins, inverse, parallel, low, high)
     entry = np.maximum(near.max(axis=1), start)
     exit_at = np.minimum(far.min(axis=1), maximum)
     active = np.flatnonzero(valid & (entry < exit_at))
@@ -367,7 +385,9 @@ def _trace(scene, materials, origins, directions, maximum, *, start=0.0, shadows
     origin, ray, inv, par = origins[active], directions[active], inverse[active], parallel[active]
     positive = ray > 0
     cell = np.floor(origin + (t[:, None] + _EPS) * ray).astype(np.int32)
-    cell = cell.clip(scene.minimum, scene.maximum - 1).astype(np.int32, copy=False)
+    if start_cells is not None:
+        cell = start_cells[active]
+    cell = cell.clip(low, high - 1).astype(np.int32, copy=False)
     while len(active):
         x, y, z = cell.T
         code = scene.section_codes(x, y, z, bounded=True)
@@ -384,6 +404,8 @@ def _trace(scene, materials, origins, directions, maximum, *, start=0.0, shadows
         if visible.any():
             take = active[visible]
             hits[take], hit_time[take] = states[visible], t[visible]
+            if hit_cells is not None:
+                hit_cells[take] = cell[visible]
             normal_axis = face[visible]
             hit_face[take] = normal_axis * 2 + ~positive[visible, normal_axis]
             remaining = ~visible
@@ -405,12 +427,67 @@ def _trace(scene, materials, origins, directions, maximum, *, start=0.0, shadows
             keep = slice(None)
         crossed = following[keep] == following_t[keep, None]
         at = np.floor(origin[keep] + following_t[keep, None] * ray[keep]).astype(np.int32)
-        low = (cell[keep] // size[keep, None]) * size[keep, None]
-        cell = np.where(crossed, boundary[keep] - ~positive[keep], at.clip(low, low + size[keep, None] - 1))
-        cell = cell.clip(scene.minimum, scene.maximum - 1)
+        bin_low = (cell[keep] // size[keep, None]) * size[keep, None]
+        cell = np.where(crossed, boundary[keep] - ~positive[keep], at.clip(bin_low, bin_low + size[keep, None] - 1))
+        cell = cell.clip(low, high - 1)
         t, face = following_t[keep], axis[keep]
         active, origin, ray, inv, par, positive = (a[keep] for a in (active, origin, ray, inv, par, positive))
     return hits, hit_time, hit_face
+
+
+def _next_voxel(cells, origins, rays):
+    positive = rays > 0
+    boundary = cells + positive
+    exits = np.divide(boundary - origins, rays, out=np.full_like(rays, np.inf), where=np.abs(rays) >= 1e-12)
+    time = exits.min(axis=1)
+    adjacent = cells + (exits == time[:, None]) * np.sign(rays).astype(np.int32)
+    return time, adjacent
+
+
+def _optical_packets(scene, optics, origins, directions, maximum):
+    """Yield ray indices, state IDs, exact visited cells and depths through the first opaque hit."""
+    origins = np.broadcast_to(origins, directions.shape)
+    limits = np.broadcast_to(maximum, (len(directions),))
+    active = np.arange(len(directions))
+    start, adjacent = 0.0, None
+    while len(active):
+        cells = np.empty((len(active), 3), np.int32)
+        ids, depths, _ = _trace(scene, optics, origins[active], directions[active], limits[active],
+                                start=start, start_cells=adjacent, hit_cells=cells)
+        hit = ids != 0
+        if not hit.any():
+            return
+        yield active[hit], ids[hit], cells[hit], depths[hit]
+        through = hit & optics.translucent[ids]
+        active = active[through]
+        start, adjacent = _next_voxel(cells[through], origins[active], directions[active])
+        # The outer exit can round just below the scene's slab distance. Never clamp
+        # an already-exited ray back into the same translucent boundary voxel.
+        inside = ((adjacent >= scene.minimum) & (adjacent < scene.maximum)).all(axis=1)
+        active, start, adjacent = active[inside], start[inside], adjacent[inside]
+
+
+def trace_rays(scene, optics, origins, directions, max_distance=np.inf):
+    """Return ordered optical hits per ray. Depth is distance from its origin in blocks."""
+    rays = np.atleast_2d(np.asarray(directions, dtype=float))
+    lengths = np.linalg.norm(rays, axis=1, keepdims=True)
+    if rays.shape[1] != 3 or not np.isfinite(lengths).all() or (lengths == 0).any():
+        raise ValueError('Expected finite nonzero XYZ directions')
+    origins = np.asarray(origins, dtype=float)
+    if origins.shape not in ((3,), (1, 3), rays.shape) or not np.isfinite(origins).all() or not max_distance > 0:
+        raise ValueError('Expected finite origins and positive max_distance')
+    results = [dict(first_hit=None, translucent_hits=[], solid_hit=None) for _ in rays]
+    for indices, ids, cells, depths in _optical_packets(scene, optics, origins, rays / lengths, max_distance):
+        for i, state, xyz, depth in zip(indices, ids, cells, depths):
+            hit = dict(world_xyz=xyz.tolist(), state=scene.palette[state], depth=float(depth))
+            result = results[i]
+            if result['first_hit'] is None:
+                result['first_hit'] = hit
+            if optics.translucent[state]:
+                result['translucent_hits'].append(hit)
+            else:
+                result['solid_hit'] = hit
+    return results
 
 
 @dataclass(frozen=True)
@@ -519,9 +596,8 @@ def _paint(scene, materials, origins, rays, background, distance, light, detail_
             break
         # Resume at the first adjacent voxel, avoiding duplicate faces of one transparent block.
         voxel = np.floor(points + shot * (2 * _EPS))
-        bound = voxel + (shot > 0)
-        to_exit = np.divide(bound - eye, shot, out=np.full_like(shot, np.inf), where=np.abs(shot) > 1e-12)
-        t_start[active] = to_exit.min(axis=1) + 4 * _EPS
+        exit_time, _ = _next_voxel(voxel, eye, shot)
+        t_start[active] = exit_time + 4 * _EPS
         active = active[keep]
     return np.clip(colors + background * transmission[:, None], 0, 255).astype(np.uint8)
 
@@ -547,6 +623,29 @@ def _background(first, last, width, height):
     fraction = np.arange(first, last, dtype=np.float32) / max(1, height - 1)
     sky = np.array((89, 142, 205)) * (1 - fraction[:, None]) + np.array((219, 231, 240)) * fraction[:, None]
     return np.repeat(sky, width, axis=0)
+
+
+def perspective_rays(camera, width, height, pixels=None, *, first=0, last=None):
+    """Pixel-center rays in top-left image coordinates, for selected pixels or a row band."""
+    if any(type(n) != int or n < 1 for n in (width, height)):
+        raise ValueError('Expected positive integer viewport dimensions')
+    eye, forward, right, up, spread, _ = _camera(camera)
+    if pixels is None:
+        last = height if last is None else last
+        if not 0 <= first <= last <= height:
+            raise ValueError('Row band outside viewport')
+        x = np.arange(width)[None, :]
+        y = np.arange(first, last)[:, None]
+    else:
+        xy = np.atleast_2d(np.asarray(pixels))
+        if (xy.ndim != 2 or xy.shape[1] != 2 or xy.dtype.kind not in 'iu' or
+                (xy < 0).any() or (xy >= [width, height]).any()):
+            raise ValueError('Expected integer pixels inside viewport')
+        x, y = xy.T
+    u = ((x + .5) / width * 2 - 1) * spread
+    v = (1 - (y + .5) / height * 2) * spread * height / width
+    rays = (forward + u[..., None] * right + v[..., None] * up).reshape(-1, 3)
+    return eye, rays / np.linalg.norm(rays, axis=1, keepdims=True)
 
 
 class Renderer:
@@ -597,13 +696,10 @@ class Renderer:
     def perspective(self, camera, *, width=1600, height=900, ssaa=1):
         if width > 1920:
             raise ValueError('Perspective width cannot exceed 1920 pixels before supersampling')
-        eye, forward, right, up, spread, limit = _camera(camera)
+        *_, spread, limit = _camera(camera)
 
         def rays(first, last, w, h):
-            u = ((np.arange(w) + .5) / w * 2 - 1) * spread
-            v = (1 - (np.arange(first, last) + .5) / h * 2) * spread * h / w
-            direction = (forward + u[None, :, None] * right + v[:, None, None] * up).reshape(-1, 3)
-            return eye, direction / np.linalg.norm(direction, axis=1, keepdims=True)
+            return perspective_rays(camera, w, h, first=first, last=last)
 
         return self._render(width, height, ssaa, rays, width / (2 * spread), limit, False)
 
