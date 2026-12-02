@@ -30,6 +30,9 @@ class SceneNode:
     airspace: dict | AirspaceSpec | None = None
     purpose: str | None = None
     expected_endpoints: list | tuple | None = None
+    parent_id: str | None = None
+    shared_columns: list | tuple | None = None
+    column_owner: str | None = None
 
     def record(self, bounds):
         if not all(isinstance(v, str) and v.strip() for v in (self.id, self.kind, self.layer)):
@@ -52,15 +55,71 @@ class SceneNode:
         for volume in self.clearances:
             box_bounds(volume)
         record = asdict(self)
-        for key in ('airspace', 'purpose', 'expected_endpoints'):
+        for key in ('airspace', 'purpose', 'expected_endpoints', 'parent_id', 'shared_columns', 'column_owner'):
             if record[key] is None:
                 del record[key]
+        for key in ('parent_id', 'column_owner'):
+            if key in record and not (isinstance(record[key], str) and record[key].strip()):
+                raise ValueError(f'{key} must be a nonempty node id')
+        if self.parent_id == self.id:
+            raise ValueError('parent_id cannot refer to the node itself')
+        if self.shared_columns is not None:
+            list(_column_ranges(self.shared_columns, box))
         if 'airspace' in record:
             record['airspace'] = node_airspace_spec(record).to_dict()
         if 'purpose' in record or 'expected_endpoints' in record:
             declared = node_endpoint_spec(record).to_dict()
             record.update({key: value for key, value in declared.items() if key in record})
         return record
+
+
+def _column_ranges(declarations, box):
+    """Validate inclusive XZ pairs/rectangles or XYZ boxes in the node envelope."""
+    if not isinstance(declarations, (list, tuple)):
+        raise ValueError('shared_columns must be a sequence')
+    for entry in declarations:
+        if not isinstance(entry, (list, tuple)) or not all(type(n) is int for n in entry):
+            raise ValueError('shared_columns requires integer coordinates')
+        if len(entry) == 2:
+            x0, z0 = x1, z1 = entry
+        elif len(entry) == 4:
+            x0, z0, x1, z1 = entry
+        elif len(entry) == 6:
+            x0, y0, z0, x1, y1, z1 = entry
+            if not box[1] <= y0 <= y1 <= box[4]:
+                raise ValueError('shared_columns Y range outside node')
+        else:
+            raise ValueError('shared_columns entries require 2, 4 or 6 coordinates')
+        if not (box[0] <= x0 <= x1 <= box[3] and box[2] <= z0 <= z1 <= box[5]):
+            raise ValueError('shared_columns XZ range outside node')
+        yield x0, z0, x1, z1
+
+
+class ColumnOwners(dict):
+    """Map shared (x, z) columns to their single writer."""
+
+    def is_read_only(self, node_id, x, z):
+        return self.get((x, z), node_id) != node_id
+
+
+def resolve_column_owners(nodes):
+    """A declaration claims its columns for column_owner (defaulting to its own id)."""
+    owners = ColumnOwners()
+    for node in nodes:
+        if isinstance(node, SceneNode):
+            node = node.record(node.bbox)
+        if 'shared_columns' not in node:
+            continue
+        writer = node.get('column_owner', node['id'])
+        if not isinstance(writer, str) or not writer.strip():
+            raise ValueError('column_owner must be a nonempty node id')
+        for x0, z0, x1, z1 in _column_ranges(node['shared_columns'], node['bbox']):
+            for x in range(x0, x1 + 1):
+                for z in range(z0, z1 + 1):
+                    previous = owners.setdefault((x, z), writer)
+                    if previous != writer:
+                        raise ValueError(f'Conflicting column_owner at {(x, z)}: {previous} and {writer}')
+    return owners
 
 
 def resolve_instance_candidates(nodes, xyz, writing_layers=()):
@@ -197,6 +256,7 @@ def conflicts(db, *, candidate=None, layer_pairs=()):
 
 
 def enforce(db, changed):
+    resolve_column_owners(nodes(db))
     hits = [
         f
         for f in conflicts(db)['events']

@@ -4,8 +4,9 @@ import numpy as np
 from PIL import Image
 import pytest
 
-from megabuild import mcp_server
+from megabuild import blockout, mcp_server
 from megabuild.geometry import VoxelPatch
+from megabuild.scene import SceneNode, resolve_column_owners
 
 
 def stage(site, layer, patch, nodes=()):
@@ -20,6 +21,57 @@ def stage(site, layer, patch, nodes=()):
         rollback=None,
         nodes=nodes,
     )
+
+
+def test_split_node_record_preserves_legacy_keys_and_json_round_trip():
+    bounds = [0, 0, 0, 4, 6, 5]
+    legacy = dict(id='west', layer='walls', kind='wall', bbox=bounds, parent='old-group')
+    assert SceneNode(**legacy).record(bounds) == dict(
+        legacy, protection='writable', land_use='', ports={}, meta={}, allowed_carvers=[], clearances=[])
+    split = dict(legacy, parent_id='hall', column_owner='west',
+                 shared_columns=[[2, 3], [2, 0, 2, 1], [4, 0, 4, 4, 3, 5]])
+    recorded = SceneNode(**split).record(bounds)
+    assert all(recorded[k] == value for k, value in split.items())
+    assert SceneNode(**recorded).record(bounds) == recorded
+
+
+@pytest.mark.parametrize('params', [
+    dict(parent_id='part'), dict(parent_id=' '), dict(parent_id=5), dict(column_owner=False),
+    dict(shared_columns='1,2'), dict(shared_columns=[[True, 2]]), dict(shared_columns=[[2, 0, 1]]),
+    dict(shared_columns=[[2, 2, 1, 3]]), dict(shared_columns=[[0, 0, 4, 5]]),
+    dict(shared_columns=[[1, 1, 2, 1, 0, 3]]), dict(shared_columns=[[0, -1, 0, 2, 3, 3]]),
+])
+def test_invalid_split_declarations(params):
+    bounds = [0, 0, 0, 4, 4, 4]
+    with pytest.raises(ValueError):
+        SceneNode('part', 'wall', 'test', bounds, **params).record(bounds)
+
+
+def test_shared_column_resolution_and_writes_ignore_part_order():
+    bounds = [0, 0, 0, 4, 4, 3]
+    west = dict(id='west', kind='park', bbox=[0, 0, 0, 2, 4, 3], shared_columns=[[2, 0, 2, 2]])
+    east = dict(id='east', kind='building', bbox=[2, 0, 0, 4, 4, 3],
+                shared_columns=[[2, 0], [2, 1, 1, 2, 3, 2]], column_owner='west')
+    owners = resolve_column_owners([west, SceneNode(**east, layer='test')])
+    assert owners == {(2, z): 'west' for z in range(3)}
+    assert owners.is_read_only('east', 2, 1) and not owners.is_read_only('west', 2, 1)
+    assert not owners.is_read_only('east', 2, 3)
+    for parts in ([west, east], [east, west]):
+        patch, _ = blockout.build(parts, bounds)
+        assert patch.state(2, 3, 1) == 'minecraft:lime_concrete'
+        assert patch.state(3, 3, 1) == 'minecraft:white_concrete'
+    with pytest.raises(ValueError, match='Conflicting column_owner'):
+        resolve_column_owners([west, dict(east, column_owner='east')])
+
+
+def test_column_claims_checked_across_active_layers(worksite):
+    patch = VoxelPatch()
+    patch.put(0, 0, 0, 'stone')
+    record = dict(id='pier', kind='wall', bbox=[0, 0, 0, 0, 2, 0], shared_columns=[[0, 0]])
+    stage(worksite, 'west', patch, [record])
+    with pytest.raises(ValueError, match='Conflicting column_owner'):
+        stage(worksite, 'east', patch, [dict(record, id='other')])
+    assert [n['id'] for n in mcp_server.MegaBuild().scene(worksite.name, 'list')['nodes']] == ['pier']
 
 
 def test_protected_carve_and_overwrite_survive_rejection(worksite):
