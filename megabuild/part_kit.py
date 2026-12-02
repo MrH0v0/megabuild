@@ -14,7 +14,7 @@ from .anvil import AIR, MAX_Y, MIN_Y, SECTION_SHAPE, UNSET, GeometryReader, cano
 from .evidence import node_airspace_spec, node_endpoint_spec
 from .geometry import VoxelPatch, section_boxes
 from .inspect import layer_sections
-from .prefab import _coordinates
+from .prefab import _coordinates, patch_from_voxels, voxel_recipe
 from .walk import solid_block
 from .world_store import LayerStore
 
@@ -52,6 +52,23 @@ class PartKit:
         """Return a separately editable VoxelPatch including the read-only halo."""
         return deepcopy(self._snapshot)
 
+    def to_dict(self):
+        """Portable kit description, including a local-coordinate voxel recipe."""
+        return json.loads(json.dumps(dict(
+            world=str(self.world), base_revision=self.base_revision, node=self.node,
+            core_bbox=self.core_bbox, halo_bbox=self.halo_bbox, origin_xyz=self.origin_xyz,
+            nodes=self.nodes, read_only_columns=[[*xz, owner] for xz, owner in self.read_only_columns.items()],
+            road_surfaces=self.road_surfaces, **voxel_recipe(self._snapshot),
+        )))
+
+    @classmethod
+    def from_dict(cls, data):
+        return cls(Path(data['world']), data['base_revision'], deepcopy(data['node']),
+                   tuple(data['core_bbox']), tuple(data['halo_bbox']), tuple(data['origin_xyz']),
+                   tuple(deepcopy(data['nodes'])), {(x, z): owner for x, z, owner in data['read_only_columns']},
+                   {k: tuple(map(tuple, points)) for k, points in data['road_surfaces'].items()},
+                   patch_from_voxels(data['voxels']))
+
     @property
     def ports(self):
         return {n['id']: n['ports'] for n in self.nodes if n['ports']}
@@ -69,41 +86,45 @@ class PartKit:
 
 def extract_part(store, node_id, *, halo=5, road_surfaces=None):
     """Capture a node and its surroundings in one published-world read session."""
-    if type(halo) is not int or halo < 0:
-        raise ValueError('halo must be a nonnegative integer')
     with store.reading() as db:
         revision = store.check_published()
         if revision is None:
             raise ValueError('A published world revision is required')
-        records = scene.nodes(db)
-        node = next((n for n in records if n['id'] == node_id), None)
-        if node is None:
-            raise ValueError(f'Unknown scene node {node_id!r}')
-        core = tuple(node['bbox'])
-        x, y, z, xx, yy, zz = core
-        box = (x - halo, max(MIN_Y, y - halo), z - halo,
-               xx + halo, min(MAX_Y, yy + halo), zz + halo)
-        # Keep even a full-height sandbox representable in VoxelPatch.
-        origin = (x, max(box[4] - MAX_Y, min(y, box[1] - MIN_Y)), z)
-        local_box = tuple(n - origin[i % 3] for i, n in enumerate(box))
-        ids, states = GeometryReader(str(store.world.world)).box(*box)
-        snapshot = VoxelPatch()
-        table = np.array([snapshot.palette.intern(s) for s in states], dtype=np.uint16)
-        for key, local, clipped in section_boxes(local_box):
-            source = tuple(slice(clipped[i] - local_box[i], clipped[i + 3] - local_box[i] + 1)
-                           for i in range(3))
-            snapshot._section(key)[local] = table[ids[source]]
+        return _capture(store, db, revision, node_id, halo, road_surfaces)
 
-        # Column ownership and road airspace can reach beyond the vertical halo.
-        footprint = (box[0], MIN_Y, box[2], box[3], MAX_Y, box[5])
-        nearby = tuple(n for n in records if scene.intersects(n['bbox'], footprint))
-        owners = scene.resolve_column_owners(nearby)
-        locked = {p: owner for p, owner in owners.items()
-                  if owners.is_read_only(node_id, *p) and _inside((p[0], y, p[1]), box)}
-        masks = {r['id']: tuple(tuple(p) for p in road_surfaces[r['id']] if _inside(p, footprint))
-                 for r in _roads(nearby) if road_surfaces is not None and r['id'] in road_surfaces}
-        return PartKit(store.world.world.resolve(), revision, node, core, box, origin, nearby,
-                       locked, masks, snapshot)
+
+def _capture(store, db, revision, node_id, halo, road_surfaces):
+    if type(halo) is not int or halo < 0:
+        raise ValueError('halo must be a nonnegative integer')
+    records = scene.nodes(db)
+    node = next((n for n in records if n['id'] == node_id), None)
+    if node is None:
+        raise ValueError(f'Unknown scene node {node_id!r}')
+    core = tuple(node['bbox'])
+    x, y, z, xx, yy, zz = core
+    box = (x - halo, max(MIN_Y, y - halo), z - halo,
+           xx + halo, min(MAX_Y, yy + halo), zz + halo)
+    # Keep even a full-height sandbox representable in VoxelPatch.
+    origin = (x, max(box[4] - MAX_Y, min(y, box[1] - MIN_Y)), z)
+    local_box = tuple(n - origin[i % 3] for i, n in enumerate(box))
+    ids, states = GeometryReader(str(store.world.world)).box(*box)
+    snapshot = VoxelPatch()
+    table = np.array([snapshot.palette.intern(s) for s in states], dtype=np.uint16)
+    for key, local, clipped in section_boxes(local_box):
+        source = tuple(slice(clipped[i] - local_box[i], clipped[i + 3] - local_box[i] + 1)
+                       for i in range(3))
+        snapshot._section(key)[local] = table[ids[source]]
+
+    # Column ownership and road airspace can reach beyond the vertical halo.
+    footprint = (box[0], MIN_Y, box[2], box[3], MAX_Y, box[5])
+    nearby = tuple(n for n in records if scene.intersects(n['bbox'], footprint))
+    owners = scene.resolve_column_owners(nearby)
+    locked = {p: owner for p, owner in owners.items()
+              if owners.is_read_only(node_id, *p) and _inside((p[0], y, p[1]), box)}
+    masks = {r['id']: tuple(tuple(p) for p in road_surfaces[r['id']] if _inside(p, footprint))
+             for r in _roads(nearby) if road_surfaces is not None and r['id'] in road_surfaces}
+    return PartKit(store.world.world.resolve(), revision, node, core, box, origin, nearby,
+                   locked, masks, snapshot)
 
 
 def _changes(kit, edited):
@@ -332,3 +353,24 @@ def assemble_part(store, kit, edited, *, foundation=None, site_path=None):
     except RevisionChanged as changed:
         return _revision_failure(kit, changed.args[0], next(iter(changes)))
     return dict(result, world_revision=commit['world_revision'], layer_version=commit['layer_version'])
+
+
+def fit_from_dict(store, data, voxels=None, *, foundation=None, dry_run=True):
+    """Fit local edits against the published baseline and its authoritative ownership."""
+    if type(dry_run) is not bool:
+        raise ValueError('dry_run must be a boolean')
+    kit = PartKit.from_dict(data)
+    edited = kit.export_patch() if voxels is None else patch_from_voxels(voxels)
+    with store.reading() as db:
+        revision = store.check_published()
+        if kit.world != store.world.world.resolve() or revision != kit.base_revision:
+            reason = 'different_world' if kit.world != store.world.world.resolve() else 'stale_revision'
+            xyz = next(iter(_changes(kit, edited)), kit.core_bbox[:3])
+            return _revision_failure(kit, revision, xyz, reason)
+        halo = kit.core_bbox[0] - kit.halo_bbox[0]
+        baseline = _capture(store, db, revision, kit.node['id'], halo, kit.road_surfaces)
+    operation = trial_fit_part if dry_run else assemble_part
+    result = operation(store, baseline, edited, foundation=foundation)
+    if 'delta' in result:
+        result['delta'] = [[*xyz, state] for xyz, state in result['delta'].items()]
+    return result
