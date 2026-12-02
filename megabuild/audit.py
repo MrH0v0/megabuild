@@ -10,6 +10,8 @@ import math
 import numpy as np
 
 from .anvil import AIR, MIN_Y, MAX_Y, UNSET, mc
+from .urban import masked_land_use
+from .verify import delivery_evidence
 from .walk import land_use_summary, walk_graph
 from .geometry import VoxelPatch, box_bounds
 
@@ -603,7 +605,8 @@ def _features(source, features, structural):
 
 
 def audit(source, bounds, *, site=None, terrain=None, support_y=None, intents=(), features=None,
-          connectivity=6, decorations=DECORATIONS, facade_span=24, nodes=(), overlaps=(), walk_mask=(), headroom=4):
+          connectivity=6, decorations=DECORATIONS, facade_span=24, nodes=(), overlaps=(), walk_mask=(), headroom=4,
+          road_surfaces=None, search_bounds=None, land_use_masks=None, visibility_reports=()):
     """Audit built geometry and proposed bounds. The source is never opened for writing."""
     bounds = box_bounds(bounds)
     if connectivity not in (6, 26):
@@ -634,7 +637,9 @@ def audit(source, bounds, *, site=None, terrain=None, support_y=None, intents=()
     n_sections, n_structural, n_non_air = 0, 0, 0
     occupied_bounds = None
     occupied_chunks = set()
+    nodes = list(nodes)
     surfaces = {}
+    top_types = {}
     for origin, ids, palette in source.sections(scan):
         n_sections += 1
         if len(palette) == 1 and _base(palette[0]) in _AIR:
@@ -656,6 +661,16 @@ def audit(source, bounds, *, site=None, terrain=None, support_y=None, intents=()
             heights[xs, zs] = origin[1] + local_top[xs, zs]
             terrain_material = np.array([_base(state) in _BARE_TERRAIN for state in palette])
             bare[xs, zs] = terrain_material[ids[xs, local_top[xs, zs], zs]]
+            if land_use_masks is not None:
+                if tile not in top_types:
+                    top_types[tile] = np.zeros((16, 16), dtype=np.uint8)
+                # Material-only first pass. Road decks sharing roof materials are
+                # resolved at their observed elevation during the 2-D comparison.
+                codes = [4 if _base(s) in {'stone', 'gravel', 'cobblestone', 'andesite', 'diorite'} else
+                         2 if _base(s) in ('dirt_path', 'yellow_concrete') else
+                         3 if _base(s) == 'water' else 1 if _Facades._cover(_base(s)) == 1 else 0
+                         for s in palette]
+                top_types[tile][xs, zs] = np.asarray(codes)[ids[xs, local_top[xs, zs], zs]]
             projections = [np.flatnonzero(present.any(axis=axes)) for axes in ((1, 2), (0, 2), (0, 1))]
             bbox = tuple(start + int(p[0]) for start, p in zip(origin, projections)) + tuple(
                 start + int(p[-1]) for start, p in zip(origin, projections)
@@ -713,6 +728,14 @@ def audit(source, bounds, *, site=None, terrain=None, support_y=None, intents=()
             'visible' if f['voxel_count'] >= 8 or span >= 2 else 'crumb' if f['voxel_count'] <= 3 else 'small'
         )
     use = land_use_summary(nodes,bounds,surfaces)
+    delivery, defects = delivery_evidence(source, nodes, search_bounds if search_bounds is not None else scan,
+                                          road_surfaces, visibility_reports)
+    delivery['decomposed_metrics']['world_cells'] = dict(non_air=n_non_air, structural=n_structural)
+    errors.extend(_finding(kind, box, **details) for kind, box, details in defects)
+    if land_use_masks is not None:
+        domain = _intersection(scan, declared) if declared is not None else None
+        use['masks'] = masked_land_use(domain, nodes, surfaces,
+                                       top_types, land_use_masks, road_surfaces)
     errors.sort(key=lambda finding: (finding['kind'], finding['bbox']))
     warnings = facades.findings(facade_span) if facades is not None else []
     coverage, exposed = facades.coverage(facade_span) if facades is not None else ({}, [])
@@ -724,6 +747,7 @@ def audit(source, bounds, *, site=None, terrain=None, support_y=None, intents=()
         'errors': errors,
         'warnings': warnings,
         'closeup_cameras': [f['closeup_camera'] for f in (*errors, *warnings)],
+        **delivery,
         'coverage': coverage,
         'land_use_summary': use,
         'walk_graph': graph,
