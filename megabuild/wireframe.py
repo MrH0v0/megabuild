@@ -265,7 +265,7 @@ def evaluate_anchor_errors(spec, projected_anchors):
     world = {k: p['world_xyz'] for k, p in points.items()}
     rows, errors = [], []
     for number, (key, expected) in enumerate(spec.anchors.items(), 1):
-        px = points[key]['projected_px']
+        px = points.get(key, {}).get('projected_px')
         dx = dy = error = None
         if px is not None:
             dx, dy = _coords(px, 2) - expected
@@ -276,7 +276,11 @@ def evaluate_anchor_errors(spec, projected_anchors):
 
     scales = {}
     for name, span in spec.known_spans.items():
-        a, b = (points[k] for k in span['anchors'])
+        a, b = (points.get(k) for k in span['anchors'])
+        if a is None or b is None:
+            scales[name] = dict(world_blocks=span['world_blocks'], measured_blocks=None, world_locked=None,
+                                reference_px=span['reference_px'], projected_px=None, ratio=None, ok=None)
+            continue
         blocks = math.dist(a['world_xyz'], b['world_xyz'])
         pixels = None
         if a['projected_px'] is not None and b['projected_px'] is not None:
@@ -291,6 +295,9 @@ def evaluate_anchor_errors(spec, projected_anchors):
     projector = _Projector(spec)
     depths = {}
     for key, interval in spec.depth_intervals.items():
+        if key not in world:
+            depths[key] = dict(value=None, within=None)
+            continue
         xyz = _coords(world[key], 3)
         axis = interval['axis']
         value = projector.depth(xyz) if axis == 'camera_depth' else float(xyz['xyz'.index(axis)])
@@ -316,7 +323,8 @@ def evaluate_views(main, holdouts, world_anchors):
     primary = evaluate(main)
     others = {name: evaluate(spec) for name, spec in holdouts.items()}
     checks = [check['within'] for report in [primary, *others.values()] for check in report['depth_checks'].values()]
-    return dict(main=primary, holdouts=others, within_depth_intervals=all(checks) if checks else None)
+    within = False if False in checks else (True if checks and None not in checks else None)
+    return dict(main=primary, holdouts=others, within_depth_intervals=within)
 
 
 _COLORS = dict(bbox=(220, 227, 240), polyline=(85, 230, 156), circle=(220, 140, 255), arch=(255, 178, 62))
