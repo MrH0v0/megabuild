@@ -41,10 +41,28 @@ class Probe:
             'layer_of': self.layer_of,
             'raycast': self.raycast,
             'surface_map': self.surface_map,
+            'inspect_pixel': self.inspect_pixel,
+            'inspect_view_target': self.inspect_view_target,
+            'rank_camera_candidates': self.rank_camera_candidates,
         }
         if op not in methods:
             raise ValueError(f'Unknown probe operation {op!r}')
         return methods[op](**options)
+
+    def inspect_pixel(self, camera, pixel, **options):
+        from .visibility import inspect_pixel
+
+        return inspect_pixel(self, camera, pixel, **options)
+
+    def inspect_view_target(self, camera, target, **options):
+        from .visibility import inspect_view_target
+
+        return inspect_view_target(self, camera, target, **options)
+
+    def rank_camera_candidates(self, target, candidates=None, **options):
+        from .views import rank_camera_candidates
+
+        return rank_camera_candidates(self, target, candidates, **options)
 
     def column(self, x, z, y0=None, y1=None):
         y0 = self.bounds[1] if y0 is None else y0
@@ -244,3 +262,11 @@ def raycast(world_id, eye, target, max_distance=None, stop_at_target=True):
 
 def surface_map(world_id, bounds=None, stride=4):
     return _query_site(world_id, 'surface_map', bounds=bounds, stride=stride)
+
+
+def inspect_pixel(world_id, camera, pixel, **options):
+    return _query_site(world_id, 'inspect_pixel', camera=camera, pixel=pixel, **options)
+
+
+def inspect_view_target(world_id, camera, target, **options):
+    return _query_site(world_id, 'inspect_view_target', camera=camera, target=target, **options)
