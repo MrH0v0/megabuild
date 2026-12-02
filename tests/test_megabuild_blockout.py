@@ -1,10 +1,11 @@
+from copy import deepcopy
 import math
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
-from megabuild import mcp_server
+from megabuild import blockout, mcp_server
 from megabuild.audit import audit
 from megabuild.geometry import VoxelPatch
 from megabuild.prefab import Assembler
@@ -24,6 +25,97 @@ def test_blockout_drop_removes_nodes_and_preview(worksite):
     api.layer_commit(worksite.name, layer='05_blockout', drop=True)
     assert api.scene(worksite.name, 'list')['nodes'] == []
     assert api.probe(worksite.name, 'column', x=6, z=0)['top_y'] is None
+
+
+SITE = [-8, 0, -8, 16, 20, 16]
+
+
+@pytest.mark.parametrize('kind', ['wall_band', 'polyline_wall'])
+def test_bent_wall_changes_direction_and_elevation(kind):
+    shape = dict(type=kind, points=[[0, 1], [5, 1], [5, 6]], thickness=2,
+                 segment_elevations=[[1, 3], [2, 5]])
+    record = dict(id='wall', kind='building', bbox=[-1, 0, 0, 7, 7, 7], shape=shape)
+    patch, _ = blockout.build([record], SITE)
+    for x in range(6):
+        assert patch.state(x, 2, 1) == 'minecraft:white_concrete'
+    for z in range(1, 7):
+        assert patch.state(5, 2, z) == 'minecraft:white_concrete'
+    assert sum(patch.state(2, 1, z) is not None for z in range(8)) == 2
+    assert patch.state(2, 4, 1) is None and patch.state(5, 1, 4) is None
+    assert patch.state(5, 5, 4) and patch.state(2, 2, 4) is None
+
+
+@pytest.mark.parametrize('end', [(-5, 5), (6, 6), (1, -7)])
+def test_single_block_oblique_wall_is_face_connected(end):
+    box = [-8, 0, -8, 8, 3, 8]
+    shape = dict(type='polyline_wall', control_points=[[0, 0], end], bottom_y=1, top_y=2)
+    patch, _ = blockout.build([dict(id='wall', kind='wall', bbox=box, shape=shape)], SITE)
+    remaining = [(0, 0)]
+    visited = set()
+    while remaining:
+        x, z = remaining.pop()
+        if (x, z) not in visited and patch.state(x, 1, z):
+            visited.add((x, z))
+            remaining.extend([(x - 1, z), (x + 1, z), (x, z - 1), (x, z + 1)])
+    assert end in visited
+    assert patch.state(0, 0, 0) is None and patch.state(0, 2, 0)
+
+
+@pytest.mark.parametrize('kind,dome', [('dome', 3), ('cylinder', 0)])
+def test_round_white_mass(kind, dome):
+    shape = dict(type=kind, center=[1, -1], radius=3, base_y=2, cylinder_height=4, dome_height=dome)
+    record = dict(id='tower', kind='building', bbox=[-2, 2, -4, 4, 10, 2], meta={'blockout_shape': shape})
+    patch, _ = blockout.build([record], SITE)
+    assert patch.state(4, 2, -1) and patch.state(4, 5, -1)
+    assert patch.state(4, 5, 2) is None and patch.state(1, 1, -1) is None
+    assert patch.state(1, 5 + dome, -1) and patch.state(1, 6 + dome, -1) is None
+    assert patch.state(4, 6, -1) is None
+
+
+@pytest.mark.parametrize('kind,axis', [('arch_void', 'z'), ('negative_space', 'x')])
+def test_arch_carves_air_through_solid_mass(kind, axis):
+    wall = dict(id='hall', kind='building', bbox=[-3, 0, -3, 3, 6, 3])
+    door = dict(wall, id='door', shape=dict(type=kind, axis=axis, span=5, spring_y=2, crown_y=5))
+    patch, _ = blockout.build([wall, door], SITE)
+    def state(across, y, depth):
+        return patch.state(across, y, depth) if axis == 'z' else patch.state(depth, y, across)
+    for depth in range(-3, 4):
+        assert state(0, 5, depth) == state(2, 2, depth) == 'minecraft:air'
+        assert state(2, 5, depth) == state(3, 1, depth) == state(0, 6, depth) == 'minecraft:white_concrete'
+
+
+def test_parametric_shapes_persist_and_project_the_same_edges(worksite):
+    records = [
+        dict(id='hall', kind='building', bbox=[-3, 0, -1, 3, 6, 1]),
+        dict(id='door', kind='building', bbox=[-2, 0, -1, 2, 4, 1], meta={'label': 'entry'},
+             shape=dict(type='arch_void', axis='z', span=5, spring_y=1, crown_y=4)),
+        dict(id='turret', kind='roof', bbox=[5, 1, 1, 11, 6, 7],
+             meta={'blockout_shape': dict(type='dome', center=[8, 4], radius=3, cylinder_height=3, dome_height=3)}),
+        dict(id='wall', kind='building', bbox=[-5, 0, 7, 3, 3, 12],
+             shape=dict(type='wall_band', points=[[-4, 8], [1, 9], [2, 11]], thickness=1)),
+    ]
+    original = deepcopy(records)
+    api = mcp_server.MegaBuild()
+    api.layer_commit(worksite.name, blockout=records)
+    saved = api.scene(worksite.name, 'list')['nodes']
+    assert records == original
+    assert all('shape' not in n for n in saved)
+    door = next(n for n in saved if n['id'] == 'door')
+    assert door['meta'] == {'label': 'entry', 'blockout_shape': records[1]['shape']}
+    def column(x, z):
+        return api.probe(worksite.name, 'column', x=x, z=z)
+    assert column(0, 0)['runs'][:2] == [[0, 4, 'minecraft:air'], [5, 6, 'minecraft:white_concrete']]
+    assert column(8, 4)['top_y'] == 6 and column(11, 7)['top_y'] is None
+    assert column(1, 9)['top_y'] == 3 and column(-4, 11)['top_y'] is None
+    edges = blockout.extract_blockout_wireframe(records)
+    assert edges == blockout.extract_blockout_wireframe(saved + saved)
+    assert len(edges) == len(set(edges)) and all(a < b for a, b in edges)
+    box, arch, dome, wall = (blockout.extract_blockout_wireframe([r]) for r in records)
+    assert len(box) == 12 and ((-3, 0, -1), (-3, 7, -1)) in box
+    assert ((0.5, 5, -1), (0.5, 5, 2)) in arch
+    assert (8.5, 7, 4.5) in {p for edge in dome for p in edge}
+    assert any(a[0] != b[0] and a[2] != b[2] for a, b in wall)
+    assert all(len(outline) < 80 for outline in (arch, dome, wall))
 
 
 def test_shared_contour_and_public_zones():
