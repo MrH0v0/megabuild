@@ -7,6 +7,7 @@ import json
 import numpy as np
 
 from .anvil import UNSET
+from .evidence import AirspaceSpec, attribute_instance, node_airspace_spec, node_endpoint_spec
 from .geometry import box_bounds
 from .inspect import layer_sections
 
@@ -26,6 +27,9 @@ class SceneNode:
     allowed_carvers: list = field(default_factory=list)
     clearances: list = field(default_factory=list)
     parent: str | None = None
+    airspace: dict | AirspaceSpec | None = None
+    purpose: str | None = None
+    expected_endpoints: list | tuple | None = None
 
     def record(self, bounds):
         if not all(isinstance(v, str) and v.strip() for v in (self.id, self.kind, self.layer)):
@@ -47,7 +51,20 @@ class SceneNode:
                 raise ValueError('Invalid scene port')
         for volume in self.clearances:
             box_bounds(volume)
-        return asdict(self)
+        record = asdict(self)
+        for key in ('airspace', 'purpose', 'expected_endpoints'):
+            if record[key] is None:
+                del record[key]
+        if 'airspace' in record:
+            record['airspace'] = node_airspace_spec(record).to_dict()
+        if 'purpose' in record or 'expected_endpoints' in record:
+            declared = node_endpoint_spec(record).to_dict()
+            record.update({key: value for key, value in declared.items() if key in record})
+        return record
+
+
+def resolve_instance_candidates(nodes, xyz, writing_layers=()):
+    return attribute_instance(xyz, nodes, writing_layers)
 
 
 def intersects(a, b):
