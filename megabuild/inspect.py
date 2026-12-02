@@ -34,6 +34,9 @@ class Probe:
 
     def query(self, op, options):
         methods = {
+            'roadway_airspace': self.roadway_airspace,
+            'endpoint_reachability': self.endpoint_reachability,
+            'validate_camera': self.validate_camera,
             'column': self.column,
             'probe_column': self.column,
             'box': self.box,
@@ -41,10 +44,61 @@ class Probe:
             'layer_of': self.layer_of,
             'raycast': self.raycast,
             'surface_map': self.surface_map,
+            'inspect_pixel': self.inspect_pixel,
+            'inspect_view_target': self.inspect_view_target,
+            'rank_camera_candidates': self.rank_camera_candidates,
         }
         if op not in methods:
             raise ValueError(f'Unknown probe operation {op!r}')
         return methods[op](**options)
+
+    def roadway_airspace(self, road_surfaces=None, node=None, voxels=None):
+        from .access import check_roadway_airspace
+        from .scene import nodes
+
+        records = nodes(self.db)
+        if node is not None:
+            records = [n for n in records if n['id'] != node['id']] + [node]
+        source = self
+        if voxels is not None:
+            from .prefab import patch_from_voxels
+
+            patch = patch_from_voxels(voxels)
+
+            class Preview:
+                def state(_, x, y, z):
+                    return patch.state(x, y, z) or self.state(x, y, z)
+
+            source = Preview()
+        return check_roadway_airspace(source, records, road_surfaces=road_surfaces)
+
+    def endpoint_reachability(self, bounds=None, road_surfaces=None):
+        from .access import check_endpoint_access
+        from .scene import nodes
+
+        return check_endpoint_access(self, nodes(self.db), bounds or self.bounds, road_surfaces=road_surfaces)
+
+    def validate_camera(self, camera, viewport=None, camera_mode=None):
+        from .views import validate_camera
+
+        viewport = viewport or camera.get('viewport', (96, 54))
+        validate_camera(self, camera, *viewport, camera_mode=camera_mode)
+        return dict(valid=True)
+
+    def inspect_pixel(self, camera, pixel, **options):
+        from .visibility import inspect_pixel
+
+        return inspect_pixel(self, camera, pixel, **options)
+
+    def inspect_view_target(self, camera, target, **options):
+        from .visibility import inspect_view_target
+
+        return inspect_view_target(self, camera, target, **options)
+
+    def rank_camera_candidates(self, target, candidates=None, **options):
+        from .views import rank_camera_candidates
+
+        return rank_camera_candidates(self, target, candidates, **options)
 
     def column(self, x, z, y0=None, y1=None):
         y0 = self.bounds[1] if y0 is None else y0
@@ -244,3 +298,11 @@ def raycast(world_id, eye, target, max_distance=None, stop_at_target=True):
 
 def surface_map(world_id, bounds=None, stride=4):
     return _query_site(world_id, 'surface_map', bounds=bounds, stride=stride)
+
+
+def inspect_pixel(world_id, camera, pixel, **options):
+    return _query_site(world_id, 'inspect_pixel', camera=camera, pixel=pixel, **options)
+
+
+def inspect_view_target(world_id, camera, target, **options):
+    return _query_site(world_id, 'inspect_view_target', camera=camera, target=target, **options)

@@ -1,9 +1,122 @@
 """Route and land-use checks on published blocks and registered scene footprints."""
 
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
+from functools import lru_cache
 import numpy as np
 
+from .evidence import EndpointSpec, ReachabilityStatus
+from .geometry import box_bounds
 from .scene import DIRECTIONS
+
+
+@lru_cache(maxsize=2048)
+def _walk_material(state):
+    name, _, props = (state or 'air').removeprefix('minecraft:').partition('[')
+    if name in ('ladder', 'vine', 'scaffolding'):
+        return 'climb'
+    if name.endswith('_trapdoor') and 'open=true' in props:
+        return 'clear'
+    if name in ('water', 'lava'):
+        return 'fluid'
+    if name in ('air', 'cave_air', 'void_air', 'structure_void', 'light', 'torch',
+                'wall_torch', 'short_grass', 'tall_grass', 'glow_lichen'):
+        return 'clear'
+    return 'solid'
+
+
+def solid_block(state):
+    return _walk_material(state) == 'solid'
+
+
+def find_endpoint_path(source, starts, endpoint, bounds):
+    """Four-neighbor search on floor coordinates, including ladder rungs.
+
+    Bounds limit candidate stance coordinates (body clearance is read from the
+    source). An endpoint is an inclusive floor box or a single floor point.
+    """
+    bounds = box_bounds(bounds)
+    target, = EndpointSpec(expected_endpoints=[endpoint]).expected_endpoints
+    if len(target) == 3:
+        target = target * 2
+
+    @lru_cache(maxsize=32768)
+    def material(x, y, z):
+        return _walk_material(source.state(x, y, z))
+
+    def obstruction(point):
+        x, y, z = point
+        feet = material(x, y + 1, z)
+        for h in (y + 1, y + 2):
+            if material(x, h, z) not in ('clear', 'climb'):
+                return (x, h, z), 'body_blocked'
+        if feet != 'climb' and material(x, y, z) not in ('solid', 'climb'):
+            return point, 'missing_footing'
+        return None
+
+    def inside(p):
+        return all(bounds[i] <= p[i] <= bounds[i + 3] for i in range(3))
+
+    def nearest_target(p):
+        return tuple(max(target[i], min(v, target[i + 3])) for i, v in enumerate(p))
+
+    def passage(p, q):
+        x, y, z = p
+        a, h, c = q
+        blocked = obstruction(q)
+        if blocked:
+            return blocked
+        if (x, z) == (a, c):
+            if 'climb' not in (material(x, y + 1, z), material(a, h + 1, c)):
+                return (a, min(y, h) + 1, c), 'missing_climb'
+        elif y != h:
+            # The head passes one block higher on the lower side of a step.
+            low = p if y < h else q
+            head = (low[0], low[1] + 3, low[2])
+            if material(*head) not in ('clear', 'climb'):
+                return head, 'body_blocked'
+        return None
+
+    queue = deque(sorted({tuple(p) for p in starts if inside(p) and not obstruction(p)}))
+    if not queue:
+        return dict(status='undetermined', reason='no_walkable_road')
+    parents = dict.fromkeys(queue)
+    best_distance = float('inf')
+    touched_boundary = False
+    while queue:
+        p = queue.popleft()
+        goal = nearest_target(p)
+        distance = sum(abs(v - w) for v, w in zip(p, goal))
+        if distance == 0:
+            path = []
+            while p is not None:
+                path.append(p)
+                p = parents[p]
+            return dict(status='reachable', path=path[::-1])
+        if distance < best_distance:
+            best_distance, last, closest = distance, p, goal
+        x, y, z = p
+        neighbors = [(x + dx, y + dy, z + dz) for dx, dz in DIRECTIONS.values() for dy in (0, 1, -1)]
+        neighbors.extend(((x, y + 1, z), (x, y - 1, z)))
+        for q in neighbors:
+            if q in parents or passage(p, q):
+                continue
+            if not inside(q):
+                touched_boundary = True
+                continue
+            parents[q] = p
+            queue.append(q)
+
+    status = ReachabilityStatus.from_search(reached=False, touched_boundary=touched_boundary)
+    result = dict(status=status.value, last_reachable=last, nearest_target=closest)
+    if touched_boundary:
+        return dict(result, reason='search_boundary')
+    # A direct step toward the nearest goal was rejected; replay it to locate
+    # the obstructing body cell, absent support or missing vertical access.
+    axis = next(i for i in (0, 2, 1) if closest[i] != last[i])
+    step = list(last)
+    step[axis] += 1 if closest[axis] > last[axis] else -1
+    blocked, reason = passage(last, tuple(step))
+    return dict(result, blocking_xyz=blocked, reason=reason)
 
 
 def land_use_summary(nodes, bounds, surfaces):
