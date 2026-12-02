@@ -11,7 +11,7 @@ import re
 import time
 
 from . import blockout as massing
-from . import grammar, inspect, mesh_export, scene, views
+from . import grammar, inspect, mesh_export, part_kit, scene, views, wireframe
 from .anvil import DATA_VERSION, MAX_Y, MIN_Y, AnvilWorld, Palette, canonical_state, nbt, worldfiles
 from .audit import audit, effective_terrain
 from .chunky import DEFAULT_EXPOSURE, final_render, render_chunky, validate_exposure
@@ -194,8 +194,55 @@ class MegaBuild:
                 for manifest in sorted(directory.glob('*.json')) for record in (_read(manifest),)
                 if (directory / f"{record['name']}.mbprefab.npz").is_file()]
 
+    def calibrate_wireframe(self, world_id, spec, *, world_anchors=None, holdouts=None, name='wireframe'):
+        folder = _folder(world_id)
+        path = folder / 'renders' / f'{_name(name)}.png'
+        store = _store(folder)
+        with store.reading() as db:
+            revision = store.check_published()
+            nodes = scene.nodes(db)
+
+        def view(options):
+            if not isinstance(options, dict):
+                raise ValueError('Expected a calibration spec with projection, camera and viewport')
+            if options.get('world_revision') not in (None, revision):
+                raise ValueError('Calibration world_revision differs from published scene')
+            return wireframe.CalibrationSpec(**dict(options, world_revision=revision))
+
+        main = view(spec)
+        sides = {key: view(options) for key, options in (holdouts or {}).items()}
+        report = wireframe.evaluate_views(main, sides, world_anchors or {})
+        segments = [wireframe.Segment(n['land_use'] or n['kind'], a, b)
+                    for n in nodes for a, b in massing.extract_blockout_wireframe([n])]
+        path.parent.mkdir(exist_ok=True)
+        wireframe.render_wireframe_overlay(main, segments, world_anchors, output_path=path)
+        return dict(report, image=str(path))
+
+    def extract_part(self, world_id, node_id, *, halo=5, road_surfaces=None):
+        return part_kit.extract_part(_store(_folder(world_id)), node_id, halo=halo,
+                                     road_surfaces=road_surfaces).to_dict()
+
+    def trial_fit_part(self, world_id, kit, *, voxels=None, foundation=None):
+        return self.assemble_part(world_id, kit, voxels=voxels, foundation=foundation, dry_run=True)
+
+    def assemble_part(self, world_id, kit, *, voxels=None, foundation=None, dry_run=True):
+        result = part_kit.fit_from_dict(_store(_folder(world_id)), kit, voxels,
+                                        foundation=foundation, dry_run=dry_run)
+        if 'layer_version' in result:
+            self.cached = None
+        return result
+
     def scene(self, world_id, op, *, node=None, id=None, kind=None, layer=None, bbox=None, voxels=None,
-              road_surfaces=None):
+              road_surfaces=None, spec=None, world_anchors=None, holdouts=None, name='wireframe', halo=5,
+              kit=None, foundation=None, dry_run=True):
+        if op == 'calibrate_wireframe':
+            return self.calibrate_wireframe(world_id, spec, world_anchors=world_anchors, holdouts=holdouts, name=name)
+        if op == 'extract_part':
+            return self.extract_part(world_id, id, halo=halo, road_surfaces=road_surfaces)
+        if op == 'trial_fit_part':
+            return self.trial_fit_part(world_id, kit, voxels=voxels, foundation=foundation)
+        if op == 'assemble_part':
+            return self.assemble_part(world_id, kit, voxels=voxels, foundation=foundation, dry_run=dry_run)
         if op == 'roadway_airspace':
             return self.probe(world_id, op, road_surfaces=road_surfaces, node=node, voxels=voxels)
         if op == 'endpoint_reachability':
@@ -607,6 +654,16 @@ def main():
     array = {'type': 'array'}
     bounds = {'type': 'array', 'items': integer, 'minItems': 6, 'maxItems': 6}
     world = {'world_id': string}
+    calibration = {
+        'type': 'object', 'required': ['projection', 'camera', 'viewport'],
+        'properties': {
+            'projection': {'enum': ['perspective', 'ortho']}, 'camera': obj,
+            'viewport': {**array, 'items': integer, 'minItems': 2, 'maxItems': 2},
+            'ortho_width': {'type': ['number', 'null']}, 'anchors': obj, 'known_spans': obj,
+            'depth_intervals': obj, 'reference_image_path': {'type': ['string', 'null']},
+            'world_revision': {'type': ['string', 'null']},
+        },
+    }
 
     def register(name, label, fn, fields, required, image=False):
         def call(**kwargs):
@@ -651,7 +708,9 @@ def main():
     )
     register(
         'mega_scene',
-        'List or edit scene nodes, check overlaps, preview roadway_airspace or query endpoint_reachability.',
+        'List or edit scene nodes, check overlaps, preview roadway_airspace or query endpoint_reachability. '
+        'Use calibrate_wireframe with a view spec, extract_part with a node id, then trial_fit_part or '
+        'assemble_part with the returned kit and optional local voxels. Assembly defaults to dry_run.',
         app.scene,
         {
             **world,
@@ -663,6 +722,14 @@ def main():
             'bbox': bounds,
             'voxels': obj,
             'road_surfaces': obj,
+            'spec': calibration,
+            'world_anchors': {'type': ['object', 'null'], 'description': 'Landmark ID to world XYZ.'},
+            'holdouts': {**obj, 'additionalProperties': calibration},
+            'name': {**string, 'description': 'Base name for the overlay PNG.'},
+            'halo': {**integer, 'minimum': 0, 'default': 5},
+            'kit': {**obj, 'description': 'PartKit returned by extract_part.'},
+            'foundation': string,
+            'dry_run': {**boolean, 'default': True},
         },
         ('world_id', 'op'),
     )
