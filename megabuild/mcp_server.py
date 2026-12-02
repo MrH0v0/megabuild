@@ -646,8 +646,13 @@ def main():
 
     rpc.TOOLS.clear()
     rpc.SERVER_INFO = {'name': 'megabuild', 'version': '1.0.0'}
-    rpc.INSTRUCTIONS = ('Minecraft 26.3 offline construction. Verify prefabs first, stage terrain and foundations, '
-                        'compose layers, audit geometry, then render and cold-export an isolated world.')
+    rpc.INSTRUCTIONS = (
+        'Minecraft 26.3 offline V3.0 construction workbench. Read docs/MEGABUILD-HANDOFF.md first: '
+        'stage parametric blockouts and calibrate perspective/ortho wireframes, register road airspace, '
+        'functional endpoints and shared column owners, extract integer-translated part kits with read-only halos, '
+        'dry-run trial_fit_part before single-part delta assembly, inspect with player_eye cameras and pixel rays, '
+        'audit geometry/airspace/reachability/multi-mask land use, then render and cold-export an isolated world.'
+    )
     app = MegaBuild()
     obj, string, integer = {'type': 'object'}, {'type': 'string'}, {'type': 'integer'}
     boolean = {'type': 'boolean'}

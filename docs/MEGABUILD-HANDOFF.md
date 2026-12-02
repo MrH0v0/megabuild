@@ -12,15 +12,72 @@ Megabuild 在 Minecraft Java 26.3 高世界中用稀疏 section 生成地形、�
 
 服务名为 `megabuild`。用 `mega_world_init` 声明包含两端的 `[x0,y0,z0,x1,y1,z1]` 场地盒。它会在 `mcserver/megabuild-audit/<world_id>/` 新建工作世界和 `layers.sqlite3`。原生冷启需要已安装的 26.3 服务端 JAR 与 Java 25。软件渲染有客户端纹理时使用纹理，缺少纹理时按方块颜色出图。服务器冷启只用于隔离工作世界的初始化和验服。
 
-## v2 场景工作流
+## v3.0 推荐工作流（参考定标 -> 参数化白模 -> 零件拆装 -> 交付审计）
 
-1. **灰模推演。** 给 `mega_layer_commit` 传 `blockout` 数组。每项填唯一的 `id`、`kind` 和包含两端的世界坐标 `bbox`，可附 `land_use`、`ports` 和 `parent`。默认生成 `05_blockout` 图层及其场景节点。白色代表建筑体量，黄、绿、浅蓝分别标示道路、园林和水院。先看体量、路网与用地面积。
-2. **登记构件和保护范围。** `mega_scene(op="list")` 可按 `kind`、`layer` 或 `bbox` 过滤。随图层提交 `nodes`，或在已有层上用 `upsert`、`remove` 修改登记。节点的 `ports` 字典按名字记录可站立踏面方块的世界坐标 `xyz`、`facing`、`width` 和 `kind="walk"`。需互通的端口用 `connects_to="节点名.端口名"` 指向另一端。随预制件放置传 `node` 时，资产连接点随旋转、镜像和平移转成世界坐标。
-3. **核实空间关系。** 调 `mega_probe`，其中 `op` 可以是 `column`、`box`、`surface_map`、`layer_of`、`raycast`。先看列游程、净空和最终写入层。用 `mega_render(quality="preview", view="plan", mode="semantic")` 查看分区，用 `view="section_x"`、`section_y` 或 `section_z` 加整数 `slice_at` 和 `slab_thickness` 核对内部。语义图会叠加当前修订已审出的浮空、破坏和断路位置。透视草图默认输出 480×270，先以 240×135 采样，再放大成图。返回的 `sample_pixels` 记录实际采样尺寸。
-4. **提交精模、审计路线。** 记录灰模的 `layer_version` 后以 `drop=true` 移出活动层，可用 `rollback` 恢复。每次提交记录 `world_revision` 和 `diff` 的增、删、替换计数。固定相机和边界比较前后两版。俯视或剖切图的 `mode="diff"` 以绿、红、黄表示新增、删除和修改，默认比较上次发布，传 `revision` 可选择有记录的旧修订。用 `mega_audit` 复查楼梯接缝、桥端落地、四格净空和端口连通。优先按 `floating_closeups` 检查较大的悬空组件，补齐基座后复审。用 `land_use_summary` 对比同一场地的屋面与公共空间面积。
-5. **终审与交付。** 给 `mega_render` 传节点名或包围盒 `frame_target`，用 `azimuth`、`elevation` 和 `margin` 调整构图。相机碰墙时按返回坐标调整。用 `mega_export_mesh` 传 `name` 和 `node` 或 `bounds`，从返回的 `obj`、`mtl` 路径取得同目录模型与材质。导出的四边面以整格外表面表示体量，实际方块属性保存在世界内。完成原生冷启、日志及抽样属性检查后，由 `mega_world_finalize` 发布可游玩的世界副本。
+这套工作流专为复杂大场景与弱多模态模型设计：把“全局盲写千格大城”拆成**定标对齐、负空间预留、局部沙盒逐件施工、零落层试装并回、实景射线诊断**五道确定性关卡，避免反复整城重来。
 
-`writable` 层可正常叠放。`locked` 保护节点范围内由本层写入的实心格。`carve_only_registered` 配合 `allowed_carvers` 图层名单或 `clearances` 盒列表登记合法开洞。提交前可用 `mega_scene(op="check_overlaps", layer=层名, voxels=体素配方)` 预演。旧地块可向 `mega_audit` 提供 `layer_pairs` 和 `walk_mask`，分别指定需检查的层对和踏面坐标。
+### 1. 参数化白模推演与场景契约登记
+- 给 `mega_layer_commit` 传 `blockout` 数组，默认生成 `05_blockout` 图层及其场景节点（白色建筑、黄道路、绿园林、浅蓝水院）。
+- 除纯方盒 `bbox` 外，每条记录可通过 `shape`（或 `meta.blockout_shape`）声明 3 类超薄参数化体素原语，并自动供后续线框叠图提取真实 3D 稀疏轮廓：
+  - **弧墙 / 折线墙带**（`type: "wall_band"` 或 `"polyline_wall"`）：传整数 XZ 控制点 `points`、`thickness`，以及 `base_y`/`top_y` 或逐段 `segment_elevations`。
+  - **圆柱 / 穹顶**（`type: "cylinder"` 或 `"dome"`）：传 XZ 圆心 `center`、`radius`、`base_y`、`cylinder_height`、`dome_height`。
+  - **拱洞 / 负空间凿空**（`type: "arch_void"` 或 `"negative_space"`）：按通车/通行方向 `axis`、净跨 `span`、`base_y`、`spring_y`、`crown_y` 直接凿出门洞负空间，不再退化成实心方盒挡视线。
+- 在场景节点（`nodes` 或 `mega_scene(op="upsert")`）中尽早登记四类契约：
+  1. **保护与端口**：`protection`（`writable` / `carve_only_registered` / `locked`）、`allowed_carvers`、`clearances`，以及 `ports`（记录踏面 `xyz`、`facing`、`width`、`kind="walk"` 与 `connects_to="节点名.端口名"`）。
+  2. **道路上空路权（`airspace`）**：声明 `sky_policy`（`"open_sky"` 露天 / `"portico"` 骑楼 / `"archway"` 有顶门洞）、`min_clearance_y`、`max_check_height`、`allowed_instances`（允许跨越或有盖的节点 ID 白名单），彻底拦截“路面以上前 5 格空气、第 6 格建筑伸进街面上空”的穿帮。
+  3. **构件用途与功能终点（`purpose` + `expected_endpoints`）**：凡是有登顶、站台、桥头、内室等真实到达目的的构件，显式声明用途与预期终点坐标或盒区（如 `[x,y,z]` 或 `[x0,y0,z0,x1,y1,z1]`）。施工期只报覆盖率诊断，不会锁死“先造塔、后接梯”的分层建造；交付审计时强制验收。
+  4. **父子拆件与共用立柱唯一写入方**：拆成多段相邻墙体/街坊时，用 `parent_id` 关联父构件，用 `shared_columns` + `column_owner` 明确指定交界立柱的唯一写入节点 ID，相邻段对该列只读，分开返修也能严丝合缝。
+
+### 2. 参考图像与稀疏线框定标（禁止拿正投影误差去拟合透视图）
+- 调用 `mega_scene(op="calibrate_wireframe", spec=..., world_anchors=..., holdouts=..., name=...)`：
+  - `spec` 必须显式区分 `projection: "perspective"`（配 `camera.fov`）或 `"ortho"`（配 `ortho_width`），绝不混用。
+  - 通过 `known_spans`（如主拱净跨、双塔脚距的 `anchors` + `world_blocks` + `reference_px`）锁定真实世界格数；对单张参考图里被遮挡或深度不确定的部位，登记 `depth_intervals`（`axis` 为 `x`/`y`/`z`/`camera_depth` 及闭区间 `min`/`max`），并放进 `holdouts` 留出侧视图复核。
+  - 工具会把当前场景/白模的 3D 稀疏线框前向投影半透明叠画到 `reference_image_path`（或纯底图），返回叠加 PNG 与逐锚点误差表（`dx`、`dy`、`px_error`、`in_frame`）。调 2 至 3 轮体量参数对齐后再开精细施工，不做单图自动 CV 重建。
+
+### 3. 宏观拆件、纯平移局部沙盒与零落层试装并回
+- 避免弱多模态模型在整城全局坐标里算错接缝，逐件按“取件 -> 局部施工 -> 试装 -> 差量并回”闭环作业：
+  1. **纯平移取件**：调 `mega_scene(op="extract_part", id=<节点ID>, halo=5, road_surfaces=...)`。
+     - 严格仅做**世界轴整数平移**（`local = world - origin_xyz`），**严禁对弧墙或楼梯做任意角度局部旋转**（Minecraft 方块仅支持 90 度无损旋转，强转必毁阶梯走势与朝向）。
+     - 返回绑定当前主世界 `world_revision` 的 `PartKit`，自动切出核心盒 `core_bbox` 与外扩只读环带 `halo_bbox`（带入真实坡脚地形、邻墙、共用立柱只读锁 `read_only_columns`、周边端口与 V2.1 道路路权）。
+  2. **零落层内存试装**：在局部坐标内完成修改后（`UNSET` 保留原格，显式 `air` 才凿空），先调 `mega_scene(op="trial_fit_part", kit=..., voxels=..., foundation=...)`。
+     - 在内存中叠回最新主世界做全项门禁，**绝不写入主世界任何图层**，也不像旧预制件那样静默丢弃碰撞方块。
+     - 遇到以下任一问题均直接硬拒绝并返回精确坐标：① `world_revision` 已过期（主世界被改过，须重调 `extract_part`）；② 篡改核心盒外的只读环带；③ 越权修改归属相邻节点的 `shared_columns`；④ 碰撞 `locked` / 受保护节点；⑤ 底面支撑列悬脚（允许在核心盒内部按 `foundation` 逐列向下实景接地，严禁裙边越出包络盒穿街）；⑥ 侵入周边登记道路上空路权（同时返回功能终点寻路诊断）。
+  3. **单件层差量并回**：试装 `passed=true` 后，调 `mega_scene(op="assemble_part", kit=..., voxels=..., foundation=..., dry_run=False)`。工具会先读回目标层现有快照、仅合并本零件核心差量再提交，不误删同层兄弟零件；若复验不通过仍保证主世界零写入。
+
+### 4. 空间探针、双安全体积眼位与像素射线一键联查
+- 调 `mega_probe` 支持以下精确 `op`：
+  - 基础几何：`column`、`box`、`surface_map`、`layer_of`、`raycast`。
+  - 路权与终点：`roadway_airspace`（可传候选 `voxels`/`node` 做提交前预演）、`endpoint_reachability`（返回 `expected_instances`、`tested_instances`、`missing_ports`、`reachable`、`unreachable`、`undetermined`；**触及搜索盒边界未抵达返回 `undetermined`，切勿误判为 `unreachable`**）。
+  - 双安全体积相机与选机位：`validate_camera` 与 `rank_camera_candidates`（以及 `mega_render` 的 `camera_mode` 与 `candidates` 参数）。
+    - **街面玩家视角务必传 `camera_mode="player_eye"`**：脚下实心踏面地砖视为合法站立支承，仅检查脚部/头部空气净空与前方近距视线；空中自由机位用 `camera_mode="free_camera"`。
+    - 给定目标与多个候选机位时，自动过滤不合法机位并按无遮挡目标可见面积排序，返回锁定镜头参数与 `world_revision`。
+  - 像素与目标一键联查：`inspect_pixel`（传 `camera`、`viewport`、`pixel` 及可选 `road_direction`、`include_instance_map`）与 `inspect_view_target`（传 `camera`、`viewport`、`target` 及可选 `component_ratios`）。
+    - 一键返回命中世界 `XYZ`、方块状态、写入层列表、深度、顺路/横路剖面摘要，以及**多候选实例归属**（`attribution`: `"unique"` / `"ambiguous"` / `"unknown"` + `candidates`，同层多构件重叠时诚实列候选，不瞎猜）。
+    - 透射感知可见度：自动区分**首层实体遮挡**与**透过玻璃等半透明块仍可见的目标面积**，分列返回绝对世界尺寸、构件比例、目标可见像素占比、最大连续可见块面积与画幅位置（不把形似、绝对尺度与可见面积揉成一个失真总分）。
+- 视觉草图与剖切：`mega_render(quality="preview", view="plan", mode="semantic")` 查看分区与审计叠加；`view="section_x"` / `section_y` / `section_z` 配 `slice_at`、`slab_thickness` 查剖面；`mode="diff"` 配 `revision` 查看增删改热力图。
+
+### 5. 交付审计、多掩膜用地统计与冷启导出
+- 记录灰模的 `layer_version` 后可用 `drop=true` 移出活动层（可随时 `rollback` 恢复）。
+- 调 `mega_audit` 统一过交付门禁：除越界、浮空、阶梯/拱洞净空、层间保护冲突与端口连通外，支持传：
+  - `road_surfaces` 与 `search_bounds`：启用全量道路上空路权检查与构件功能终点覆盖率门禁；
+  - `land_use_masks`：复用流式顶面扫描（不增加全城深扫开销），按 `site`（全场地）、`walled`（墙内实域）及命名 `wards`（各街坊）三种分母并列统计真实屋面/道路/水面/空地覆盖率并与登记用地对账；
+  - `visibility_targets`：把关键锁定机位的目标可见度报告一并写入 `audit.json`。
+- `mega_export_mesh` 传 `name` 与 `node` 或 `bounds`，导出 Greedy Meshing 的 `.obj`/`.mtl` 仅作为人类按需 3D 检视快照（不回写体素）。
+- 终审无阻断问题后，调 `mega_world_finalize` 执行 26.3 原生冷启、日志检查与抽样方块属性校验，在运行目录 `exports/` 输出可游玩存档。
+
+### 6. V2.1 / V3.0 核心 `op` 速查
+
+| MCP 工具 | 关键 `op` / 新增参数 | 用途 |
+| --- | --- | --- |
+| `mega_layer_commit` | `blockout`（含 `shape`: `wall_band`/`cylinder`/`dome`/`arch_void`） | 参数化白模与负空间凿空 |
+| `mega_scene` | `list`、`upsert`、`remove`、`check_overlaps` | 场景大纲、保护与共用立柱管理 |
+| `mega_scene` | `roadway_airspace`、`endpoint_reachability` | 路权预演与功能终点寻路诊断 |
+| `mega_scene` | `calibrate_wireframe` | 参考图透视/正交稀疏线框叠图与锚点误差 |
+| `mega_scene` | `extract_part`、`trial_fit_part`、`assemble_part` | 纯平移环带取件、零落层试装与差量并回 |
+| `mega_probe` | `validate_camera`、`rank_camera_candidates` | `player_eye` / `free_camera` 双体积校验与选机位 |
+| `mega_probe` | `inspect_pixel`、`inspect_view_target` | 像素到世界/图层/候选实例/剖面与透射可见面积 |
+| `mega_render` | `camera_mode`、`candidates`、`frame_target`、`mode="semantic"/"diff"` | 贴地眼位渲染、自动择优机位与诊断视图 |
+| `mega_audit` | `road_surfaces`、`search_bounds`、`land_use_masks`、`visibility_targets` | 交付全量门禁与多分母流式真实用地对账 |
 
 ## 资产与精模施工
 
