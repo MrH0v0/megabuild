@@ -273,7 +273,22 @@ class TerrainField:
         x0, y0, z0 = origin
         x, z, height = self._column_data(x0 >> 4, z0 >> 4)
         y = np.arange(y0, y0 + 16)[None, :, None]
-        return self._occupied(x, y, z, height) & (y >= self.bounds[1]) & (y <= self.bounds[4])
+        base = self._occupied(x, y, z, height) & (y >= self.bounds[1]) & (y <= self.bounds[4])
+        if not self.benches or not base.any():
+            return base
+
+        mask = base.copy()
+        for bench in self.benches:
+            if y0 > bench.y or y0 + 15 < bench.y - bench.height:
+                continue
+            inset = bench.inset(x, z)
+            if not ((inset >= 0) & (inset < bench.depth)).any():
+                continue
+            # A higher retaining wall can fill an earlier gallery inside the original rock.
+            edge, vault, _ = bench.facing(x, y, z)
+            mask[base & edge] = True
+            mask[base & vault] = False
+        return mask
 
     def sections(self, palette=None):
         """Yield the same terrain used by ground_at, retaining only one chunk at a time."""
