@@ -298,11 +298,25 @@ class LayerStore:
         with self.world.edit(), self._open() as db, db:
             self._drop(db, name)
 
+    def _rollback_version(self, db, name, version):
+        if db.execute('SELECT 1 FROM versions WHERE id = ? AND layer = ?', (version, name)).fetchone() is None:
+            raise ValueError(f'Unknown layer version {name!r}/{version}')
+        # Drive the lookup from active versions so inactive history is never scanned.
+        conflicts = db.execute(
+            'SELECT a.id, l.name FROM layers l CROSS JOIN scene_nodes a ON a.version=l.version '
+            'JOIN scene_nodes c ON c.version=? AND c.id=a.id WHERE l.name<>?', (version, name),
+        )
+        samples = conflicts.fetchmany(10)
+        if samples:
+            total = len(samples) + sum(1 for _ in conflicts)
+            detail = ', '.join(f'{key!r} in {layer!r}' for key, layer in samples)
+            raise ValueError(f'Cannot roll back {name!r}/{version}: {total} scene node ID conflicts: {detail}')
+        self._select_version(db, name, version)
+
     def rollback_layer(self, name, version):
         with self.world.edit(), self._open() as db, db:
-            if db.execute('SELECT 1 FROM versions WHERE id = ? AND layer = ?', (version, name)).fetchone() is None:
-                raise ValueError(f'Unknown layer version {name!r}/{version}')
-            self._select_version(db, name, version)
+            db.execute('BEGIN')
+            self._rollback_version(db, name, version)
             scene.enforce(db, name)
 
     def _lookup(self, query, args=()):
@@ -429,7 +443,7 @@ class LayerStore:
                     db.execute('INSERT INTO version_site VALUES (?, ?)', (version, json.dumps(record)))
                 else:
                     if rollback is not None:
-                        self._select_version(db, name, rollback)
+                        self._rollback_version(db, name, rollback)
                         db.execute('DELETE FROM feature_overrides WHERE layer = ?', (name,))
                     if features is not None:
                         db.execute('INSERT OR REPLACE INTO feature_overrides VALUES (?, ?)',
