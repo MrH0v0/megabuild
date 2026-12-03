@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict, OrderedDict
 from collections.abc import Sequence
 from functools import lru_cache
-from heapq import nsmallest
+from heapq import heappush, heapreplace, nsmallest
 from itertools import groupby, product
 import math
 
@@ -115,6 +115,42 @@ def _finding(kind, box, **details):
     return {'kind': kind, 'bbox': list(box), **details, 'closeup_camera': _camera(box)}
 
 
+class _AuditErrors:
+    """Count every finding and retain only the highest-impact examples of each kind."""
+
+    def __init__(self, limit):
+        self.limit = limit
+        self.counts = Counter()
+        self.out_of_bounds = 0
+        self.kept = defaultdict(list)
+
+    def add(self, kind, box, **details):
+        self.counts[kind] += 1
+        if kind == 'out_of_bounds':
+            self.out_of_bounds += details['voxel_count']
+        if not self.limit:
+            return
+        # Visible floating geometry first, then extent of damage, then discovery order.
+        size = details.get('voxel_count', details.get('cluster_size', details.get('affected_cells', 1)))
+        entry = (details.get('visibility') == 'visible', size, -self.counts[kind], box, details)
+        heap = self.kept[kind]
+        if len(heap) < self.limit:
+            heappush(heap, entry)
+        elif entry > heap[0]:
+            heapreplace(heap, entry)
+
+    def report(self, warnings):
+        errors = [_finding(kind, box, **details)
+                  for kind, heap in sorted(self.kept.items())
+                  for _, _, _, box, details in sorted(heap, key=lambda e: (tuple(e[3]), -e[2]))]
+        total = sum(self.counts.values())
+        omitted = total - len(errors)
+        return dict(passed=total == 0, errors=errors, warnings=warnings, omitted_count=omitted,
+                    closeup_cameras=[f['closeup_camera'] for f in (*errors, *warnings)],
+                    stats=dict(total_errors=total, error_counts=dict(self.counts), truncated_count=omitted,
+                               out_of_bounds=self.out_of_bounds))
+
+
 class _Groups:
     """Union–find over local components with geometry and ground contact on roots."""
 
@@ -148,7 +184,7 @@ class _Groups:
         self.items[b] = None
 
 
-def _intent_findings(intents, allowed):
+def _check_intents(intents, allowed, errors):
     if allowed is None:
         outside = [box_bounds(box) for box in intents]
     else:
@@ -165,13 +201,11 @@ def _intent_findings(intents, allowed):
             clusters.remove(cluster)
             parts.extend(cluster)
         clusters.append(parts)
-    result = []
     for cluster in clusters:
         box = cluster[0]
         for item in cluster[1:]:
             box = _union_box(box, item)
-        result.append(_finding('out_of_bounds', box, source='intent', voxel_count=_union_volume(cluster)))
-    return result
+        errors.add('out_of_bounds', box, source='intent', voxel_count=_union_volume(cluster))
 
 
 class _Source:
@@ -543,7 +577,7 @@ def _feature_error(kind, cells, feature, source=None):
                'first_cells': [list(cell) for cell in cells[:16]]}
     if source is not None:
         details['block_counts'] = dict(sorted(Counter(_base(source.state(*cell)) for cell in cells).items()))
-    return _finding(kind, bounds, **details)
+    return kind, bounds, details
 
 
 def _stair_walkable(cells, treads):
@@ -561,7 +595,6 @@ def _stair_walkable(cells, treads):
 
 
 def _features(source, features, structural):
-    errors = []
     for feature in features:
         kind = feature['kind']
         cells = [tuple(map(int, cell)) for cell in feature['cells']]
@@ -570,16 +603,16 @@ def _features(source, features, structural):
             if not spans:
                 if not cells:
                     raise ValueError('An arch needs at least one clearance column')
-                errors.append(_feature_error('incomplete_arch_clearance', cells, feature))
+                yield _feature_error('incomplete_arch_clearance', cells, feature)
             blocked = set(_clearance(source, spans))
             blocked.update(cell for cell in cells if _obstacle_palette((source.state(*cell),))[0])
             if blocked:
-                errors.append(_feature_error('blocked_arch', blocked, feature, source))
+                yield _feature_error('blocked_arch', blocked, feature, source)
         elif kind == 'stairs':
             if not cells:
                 raise ValueError('A stairway needs at least one step')
             if 'treads' not in feature:
-                errors.append(_feature_error('incomplete_stairway_clearance', cells, feature))
+                yield _feature_error('incomplete_stairway_clearance', cells, feature)
             walkable = list(_stair_walkable(cells, feature['treads'])) if 'treads' in feature else cells
             headroom = feature.get('headroom', 4)
             if type(headroom) is not int or headroom < 4:
@@ -587,7 +620,7 @@ def _features(source, features, structural):
             blocked = set(_clearance(source, spans))
             ceiling = [cell for cell in walkable if cell[1] + headroom > MAX_Y]
             if ceiling:
-                errors.append(_feature_error('insufficient_world_headroom', ceiling, feature))
+                yield _feature_error('insufficient_world_headroom', ceiling, feature)
             blocked.update(
                 _clearance(
                     source,
@@ -595,17 +628,16 @@ def _features(source, features, structural):
                 )
             )
             if blocked:
-                errors.append(_feature_error('blocked_stairway', blocked, feature, source))
+                yield _feature_error('blocked_stairway', blocked, feature, source)
             broken = {(x, y, z) for x, y, z in walkable
                       if not structural(source.state(x, y, z)) or not structural(source.state(x, y - 1, z))}
             broken.update(b for a, b in zip(cells, cells[1:]) if
                           abs(a[0] - b[0]) + abs(a[2] - b[2]) != 1 or abs(a[1] - b[1]) > 1)
             broken.update(tuple(point) for point in feature.get('landings', ()) if not structural(source.state(*point)))
             if broken:
-                errors.append(_feature_error('broken_stairway', broken, feature))
+                yield _feature_error('broken_stairway', broken, feature)
         else:
             raise ValueError(f'Unknown geometry feature {kind!r}')
-    return errors
 
 
 class _Overhangs:
@@ -692,12 +724,13 @@ class _Overhangs:
 def audit(source, bounds, *, site=None, terrain=None, support_y=None, intents=(), features=None,
           connectivity=6, decorations=DECORATIONS, facade_span=24, nodes=(), overlaps=(), walk_mask=(), headroom=4,
           road_surfaces=None, search_bounds=None, land_use_masks=None, visibility_reports=(),
-          min_cavity_depth=6, min_overhang_area=64, max_overhang_warnings=30):
+          min_cavity_depth=6, min_overhang_area=64, max_overhang_warnings=30, max_errors_per_kind=50):
     """Audit built geometry and proposed bounds. The source is never opened for writing."""
     bounds = box_bounds(bounds)
     _integer(min_cavity_depth, 'min_cavity_depth', 1)
     _integer(min_overhang_area, 'min_overhang_area', 1)
     _integer(max_overhang_warnings, 'max_overhang_warnings', 0)
+    _integer(max_errors_per_kind, 'max_errors_per_kind', 0)
     if connectivity not in (6, 26):
         raise ValueError('Connectivity must be 6 or 26')
     if facade_span is not None and facade_span < 4:
@@ -706,11 +739,11 @@ def audit(source, bounds, *, site=None, terrain=None, support_y=None, intents=()
     declared = (_intersection(box_bounds(site), (-30_000_000, MIN_Y, -30_000_000,
                                                   30_000_000, MAX_Y, 30_000_000))
                 if site is not None else (-30_000_000, MIN_Y, -30_000_000, 30_000_000, MAX_Y, 30_000_000))
-    errors = _intent_findings(intents, declared)
+    errors = _AuditErrors(max_errors_per_kind)
+    _check_intents(intents, declared, errors)
     scan = _intersection(bounds, world_limit)
     if scan is None:
-        return {'passed': not errors, 'errors': errors, 'warnings': [],
-                'closeup_cameras': [f['closeup_camera'] for f in errors]}
+        return errors.report([])
     source = _Source(source)
     @lru_cache(maxsize=8192)
     def structural(state):
@@ -786,49 +819,46 @@ def audit(source, bounds, *, site=None, terrain=None, support_y=None, intents=()
         if facades is not None:
             facades.add(ids, origin, palette)
     if outside_groups is not None:
-        errors.extend(_finding('out_of_bounds', item[1], source='stored', voxel_count=item[0])
-                      for item in outside_groups.groups.items[1:] if item is not None)
-    n_components = 0
-    for item in groups.groups.items[1:]:
+        for item in outside_groups.groups.items:
+            if item is not None:
+                errors.add('out_of_bounds', item[1], source='stored', voxel_count=item[0])
+    n_components = floating_voxels = 0
+    floating_visibility = Counter()
+    for item in groups.groups.items:
         if item is None:
             continue
         n_components += 1
         count, box, grounded, foot = item
         if not grounded:
-            errors.append(_finding('floating_component', box, voxel_count=count,
-                                   gap_to_ground=source.gap(foot, scan[1], terrain, structural)))
-    errors.extend(_features(source, features, structural))
+            span = max(b - a for a, b in zip(box[:3], box[3:]))
+            visibility = 'visible' if count >= 8 or span >= 2 else 'crumb' if count <= 3 else 'small'
+            floating_visibility[visibility] += 1
+            floating_voxels += count
+            errors.add('floating_component', box, voxel_count=count, visibility=visibility, foot=foot)
+    for kind, box, details in _features(source, features, structural):
+        errors.add(kind, box, **details)
     graph, route_errors = walk_graph(
-        source, nodes, features, structural, _finding, mask=walk_mask, headroom=headroom
+        source, nodes, features, structural, lambda kind, box, **details: (kind, box, details),
+        mask=walk_mask, headroom=headroom, max_errors_per_kind=max(1, max_errors_per_kind)
     )
-    errors.extend(route_errors)
+    for kind, box, details in route_errors:
+        errors.add(kind, box, **details)
+    # The walk graph already sampled its clusters. Include the ones it did not return.
+    errors.counts.update(Counter(graph['cluster_counts']) - Counter(kind for kind, _, _ in route_errors))
     for conflict in overlaps:
         if conflict['kind'] != 'registered_carve':
-            errors.append(
-                _finding(
-                    conflict['kind'],
-                    conflict['bbox'],
-                    **{k: v for k, v in conflict.items() if k not in ('kind', 'bbox')},
-                )
-            )
-    floating = sorted(
-        (f for f in errors if f['kind'] == 'floating_component'), key=lambda f: -f['voxel_count']
-    )
-    for f in floating:
-        span = max(b - a for a, b in zip(f['bbox'][:3], f['bbox'][3:]))
-        f['visibility'] = (
-            'visible' if f['voxel_count'] >= 8 or span >= 2 else 'crumb' if f['voxel_count'] <= 3 else 'small'
-        )
+            errors.add(conflict['kind'], conflict['bbox'],
+                       **{k: v for k, v in conflict.items() if k not in ('kind', 'bbox')})
     use = land_use_summary(nodes,bounds,surfaces)
     delivery, defects = delivery_evidence(source, nodes, search_bounds if search_bounds is not None else scan,
                                           road_surfaces, visibility_reports)
     delivery['decomposed_metrics']['world_cells'] = dict(non_air=n_non_air, structural=n_structural)
-    errors.extend(_finding(kind, box, **details) for kind, box, details in defects)
+    for kind, box, details in defects:
+        errors.add(kind, box, **details)
     if land_use_masks is not None:
         domain = _intersection(scan, declared) if declared is not None else None
         use['masks'] = masked_land_use(domain, nodes, surfaces,
                                        top_types, land_use_masks, road_surfaces)
-    errors.sort(key=lambda finding: (finding['kind'], finding['bbox']))
     warnings = facades.findings(facade_span) if facades is not None else []
     if overhangs is not None:
         largest = nsmallest(max_overhang_warnings, overhangs.clusters(min_overhang_area),
@@ -839,38 +869,42 @@ def audit(source, bounds, *, site=None, terrain=None, support_y=None, intents=()
     warnings.extend(exposed)
     if use['roof_share'] > 0.65 and use['public_realm_share'] < 0.15:
         warnings.append(_finding('overpacked_roofs',bounds))
+    report = errors.report(warnings)
+    floating = sorted((f for f in report['errors'] if f['kind'] == 'floating_component'),
+                      key=lambda f: -f['voxel_count'])
+    for f in floating:
+        f['gap_to_ground'] = source.gap(f.pop('foot'), scan[1], terrain, structural)
     return {
-        'passed': not errors,
-        'errors': errors,
-        'warnings': warnings,
-        'closeup_cameras': [f['closeup_camera'] for f in (*errors, *warnings)],
+        **report,
         **delivery,
         'coverage': coverage,
         'land_use_summary': use,
         'walk_graph': graph,
         'floating_closeups': [f['closeup_camera'] for f in floating[:20]],
         'stats': {
+            **report['stats'],
             'sections': n_sections,
             'structural_voxels': n_structural,
             'components': n_components,
             'non_air_voxels': n_non_air,
             'occupied_chunks': len(occupied_chunks),
             'occupied_bounds': occupied_bounds,
-            'out_of_bounds': sum(f['voxel_count'] for f in errors if f['kind'] == 'out_of_bounds'),
-            'floating_components': sum(f['kind'] == 'floating_component' for f in errors),
+            'floating_components': errors.counts['floating_component'],
+            'floating_voxels': floating_voxels,
             'walk_components': graph['components'],
-            'visible_floating': sum(f['visibility'] == 'visible' for f in floating),
-            'crumb_floating': sum(f['visibility'] == 'crumb' for f in floating),
+            'visible_floating': floating_visibility['visible'],
+            'crumb_floating': floating_visibility['crumb'],
+            'small_floating': floating_visibility['small'],
             **{
-                kind: sum(f['kind'] == kind for f in errors)
+                kind: errors.counts[kind]
                 for kind in (
                     'broken_stairway',
                     'unauthorized_carve',
                     'unauthorized_overwrite',
                     'unregistered_barrier',
+                    'blocked_stairway',
+                    'blocked_arch',
                 )
             },
-            'blocked_stairway': sum(f['kind'] == 'blocked_stairway' for f in errors),
-            'blocked_arch': sum(f['kind'] == 'blocked_arch' for f in errors),
         },
     }
