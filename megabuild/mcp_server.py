@@ -14,7 +14,7 @@ from . import blockout as massing
 from . import grammar, inspect, mesh_export, part_kit, scene, views, wireframe
 from .anvil import DATA_VERSION, MAX_Y, MIN_Y, AnvilWorld, Palette, canonical_state, nbt, worldfiles
 from .audit import audit, effective_terrain
-from .chunky import DEFAULT_EXPOSURE, final_render, render_chunky, validate_exposure
+from .chunky import DEFAULT_EXPOSURE, JAVA_DISCOVERY_ERRORS, ChunkyStatus, final_render, render_chunky, validate_exposure
 from .geometry import VoxelPatch, box_bounds
 from .prefab import Assembler, Prefab, patch_from_voxels
 from .renderer import Light, Renderer, asset_turntable, camera_suite
@@ -431,7 +431,7 @@ class MegaBuild:
         height = (270 if quality == 'preview' else 900) if height is None else height
         if quality not in ('draft', 'final', 'preview'):
             raise ValueError('Quality must be draft, preview or final')
-        if not isinstance(width, int) or not isinstance(height, int) or not 1 <= width <= 4096 or not 1 <= height <= 4096:
+        if any(type(n) is not int or not 1 <= n <= 4096 for n in (width, height)):
             raise ValueError('Requested render dimensions must be between 1 and 4096')
         if not isinstance(spp, int) or not 1 <= spp <= 128:
             raise ValueError('Chunky sample count must be an integer from 1 to 128')
@@ -487,9 +487,14 @@ class MegaBuild:
             if view == 'perspective' and quality == 'final' and use_chunky:
                 self.cached = None
                 out = folder / 'chunky' / f'{name}-{time.time_ns()}'
-                lab = lab_config()
-                chunky = render_chunky(world, box, camera, out, java=lab.java(), client_jar=lab.CLIENT_JAR,
-                                       width=width, height=height, spp=spp, light=light, exposure=exposure)
+                try:
+                    lab = lab_config()
+                    java, client_jar = lab.java, lab.CLIENT_JAR
+                except JAVA_DISCOVERY_ERRORS as exc:
+                    chunky = ChunkyStatus(False, f'Java unavailable: {exc}')
+                else:
+                    chunky = render_chunky(world, box, camera, out, java=java, client_jar=client_jar,
+                                           width=width, height=height, spp=spp, light=light, exposure=exposure)
             index_start = time.perf_counter()
             if view.startswith('section_') or view == 'plan' or mode != 'material':
                 index_seconds = 0
