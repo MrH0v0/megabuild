@@ -8,7 +8,19 @@ import numpy as np
 from . import renderer
 from .evidence import VisibilityReport, attribute_instance
 from .scene import DIRECTIONS, nodes
+from .verify import component_parent
 from .views import check_framing, lock_camera, target_bounds
+
+
+MAX_INSTANCE_MAP_PIXELS = 65536
+
+
+def _check_instance_map_budget(viewport):
+    width, height = viewport
+    pixels = width * height
+    if pixels > MAX_INSTANCE_MAP_PIXELS:
+        raise ValueError(f'Instance map requests {pixels} pixels, exceeding the budget of {MAX_INSTANCE_MAP_PIXELS}. '
+                         'Scale down both viewport dimensions proportionally or disable include_instance_map.')
 
 
 def _largest_component(mask):
@@ -149,6 +161,7 @@ class ViewGeometry:
 
     def instance_map(self, camera):
         """Indexed colors for the first surface of each pixel, including sky and ambiguous ownership."""
+        _check_instance_map_budget(camera['viewport'])
         width, height = camera['viewport']
         image = np.zeros((height, width), np.int32)
         palette = [dict(color=[0, 0, 0], attribution='sky', candidates=[])]
@@ -234,6 +247,8 @@ def inspect_pixel(probe, camera, pixel, *, road_direction=None, include_instance
     """Inspect the first surface, each translucent voxel, and the first opaque surface on one ray."""
     geometry = ViewGeometry(probe, camera['world_revision'])
     camera = lock_camera(camera, camera['viewport'], geometry.world_revision)
+    if include_instance_map:
+        _check_instance_map_budget(camera['viewport'])
     result = geometry.pixel(camera, pixel, road_direction)
     options = dict(camera=camera, pixel=result['pixel'], road_direction=road_direction,
                    include_instance_map=include_instance_map)
@@ -247,11 +262,13 @@ def inspect_view_target(probe, camera, target, *, road_direction=None, include_i
     """Measure a box or node and inspect a representative visible pixel, or its blocker if fully hidden."""
     geometry = ViewGeometry(probe, camera['world_revision'])
     camera = lock_camera(camera, camera['viewport'], geometry.world_revision)
+    if include_instance_map:
+        _check_instance_map_budget(camera['viewport'])
     bounds = geometry.target_bounds(target)
     ratios = dict(component_ratios or {})
     if isinstance(target, str):
         for node in geometry.nodes:
-            if node.get('parent') == target:
+            if component_parent(node) == target:
                 b = node['bbox']
                 ratio = (b[4] - b[1] + 1) / (bounds[4] - bounds[1] + 1)
                 ratios.setdefault(node['id'] + '.height_to_target_height', ratio)
