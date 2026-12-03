@@ -7,9 +7,8 @@ import numpy as np
 
 from . import renderer
 from .evidence import VisibilityReport, attribute_instance
-from .geometry import box_bounds
 from .scene import DIRECTIONS, nodes
-from .views import lock_camera
+from .views import check_framing, lock_camera, target_bounds
 
 
 def _largest_component(mask):
@@ -80,12 +79,7 @@ class ViewGeometry:
         self.optics = renderer.OpticalGeometry(self.scene.palette)
 
     def target_bounds(self, target):
-        if isinstance(target, str):
-            for node in self.nodes:
-                if node['id'] == target:
-                    return box_bounds(node['bbox'])
-            raise ValueError(f'Unknown view target {target!r}')
-        return box_bounds(target)
+        return target_bounds(target, self.nodes)
 
     def provenance(self, xyz):
         writes = self.probe.layer_of(xyz)['writes']
@@ -262,6 +256,8 @@ def inspect_view_target(probe, camera, target, *, road_direction=None, include_i
                 ratio = (b[4] - b[1] + 1) / (bounds[4] - bounds[1] + 1)
                 ratios.setdefault(node['id'] + '.height_to_target_height', ratio)
     result = geometry.measure(camera, bounds, ratios)
+    result['framing_warning'] = check_framing(camera, camera['viewport'], bounds if geometry.scene.populated else None,
+                                              target if isinstance(target, str) else None)
     pixel = result['sample_pixel']
     sample = geometry.pixel(camera, pixel, road_direction) if pixel is not None else None
     if sample:

@@ -362,7 +362,8 @@ class MegaBuild:
         return {**result, 'commit_seconds': round(time.perf_counter() - started, 3)}
 
     def audit(self, world_id, *, intents=(), facade_span=28, support_y=None, layer_pairs=(), walk_mask=(), headroom=4,
-              road_surfaces=None, search_bounds=None, land_use_masks=None, visibility_targets=()):
+              road_surfaces=None, search_bounds=None, land_use_masks=None, visibility_targets=(),
+              min_cavity_depth=6, min_overhang_area=64, max_overhang_warnings=30):
         folder = _folder(world_id)
         started = time.perf_counter()
         store = _store(folder)
@@ -384,6 +385,9 @@ class MegaBuild:
                 overlaps=scene.conflicts(db, layer_pairs=layer_pairs)['events'],
                 intents=intents,
                 facade_span=facade_span,
+                min_cavity_depth=min_cavity_depth,
+                min_overhang_area=min_overhang_area,
+                max_overhang_warnings=max_overhang_warnings,
                 features=[entry for group in site.get('features', {}).values() for entry in group],
             )
         result['site_digest'] = sha256(json.dumps(site, sort_keys=True).encode()).hexdigest()
@@ -448,6 +452,11 @@ class MegaBuild:
             key = (world_id, box, light, published)
             nodes = scene.nodes(db)
             ranked = None
+            target = None
+            if frame_target is not None:
+                target = views.target_bounds(frame_target, nodes)
+            elif view == 'perspective' or auto_frame:
+                target = views.occupied_bounds(world, box, fallback_to_box=False)
             if candidates is not None:
                 probe = inspect.Probe(world, db, declared)
                 ranked = probe.rank_camera_candidates(frame_target or box, candidates, viewport=(width, height),
@@ -456,22 +465,19 @@ class MegaBuild:
                     raise ValueError('No valid camera candidate')
                 camera = ranked[0]['camera']
             elif frame_target is not None or auto_frame:
-                if isinstance(frame_target, str):
-                    target = next((n['bbox'] for n in nodes if n['id'] == frame_target), None)
-                    if target is None:
-                        raise ValueError(f'Unknown camera target {frame_target!r}')
-                else:
-                    target = (
-                        views.occupied_bounds(world, box) if frame_target is None else _bounds(frame_target)
-                    )
-                if not _inside(target, box):
+                if target is not None and not _inside(target, box):
                     raise ValueError('Frame target outside render bounds')
-                camera = views.auto_frame(target,width,height,azimuth,elevation,margin,(camera or {}).get('fov',50))
+                camera = views.auto_frame(target or box,width,height,azimuth,elevation,margin,(camera or {}).get('fov',50))
             camera = camera or camera_suite(box)['southeast']
             if camera_mode is not None and ranked is None:
                 camera = dict(camera, camera_mode=camera_mode)
             if view == 'perspective' and validate_camera:
                 views.validate_camera(inspect.Probe(world,db,declared), camera,width,height)
+            if view == 'perspective':
+                warning = views.check_framing(camera, (width, height), target,
+                                              frame_target if isinstance(frame_target, str) else None)
+                if warning and frame_target is not None and views.occupied_bounds(world, box, fallback_to_box=False) is None:
+                    warning = None
             locked = None
             if published and view == 'perspective':
                 locked = views.lock_camera(camera, (width, height), published)
@@ -538,6 +544,7 @@ class MegaBuild:
                   'peak_mib': round(peak_mib(), 2)}
         if view == 'perspective':
             report['camera'] = camera
+            report['framing_warning'] = warning
             if locked:
                 report['locked_camera'] = locked
             if ranked is not None:
@@ -781,6 +788,9 @@ def main():
             **world,
             'intents': array,
             'facade_span': integer,
+            'min_cavity_depth': {**integer, 'minimum': 1},
+            'min_overhang_area': {**integer, 'minimum': 1},
+            'max_overhang_warnings': {**integer, 'minimum': 0},
             'support_y': integer,
             'layer_pairs': array,
             'walk_mask': array,
