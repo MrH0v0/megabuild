@@ -35,17 +35,34 @@ class ChunkyStatus:
     scene: str | None = None
 
 
+def _jar_version(path):
+    match = re.search(r'chunky-core-(\d+)\.(\d+)(?:\.(\d+))?', Path(path).name)
+    if not match:
+        return None
+    return tuple(int(part or 0) for part in match.groups())
+
+
 def discover(root=None):
     explicit = os.environ.get('CHUNKY_JAR')
     if explicit is not None:
         path = Path(explicit)
         return path.resolve() if path.is_file() else None
-    directory = Path(root or mc.ROOT) / 'tools' / 'chunky'
-    jars = sorted(directory.rglob('chunky-core-*.jar'), reverse=True)
-    return jars[0].resolve() if jars else None
+    base = Path(root or mc.ROOT)
+    candidates = []
+    tools_dir = base / 'tools' / 'chunky'
+    if tools_dir.is_dir():
+        candidates.extend(tools_dir.rglob('chunky-core-*.jar'))
+    audit_dir = base / 'mcserver' / 'megabuild-audit'
+    if audit_dir.is_dir():
+        candidates.extend(audit_dir.glob('chunky-setup-*/settings/lib/chunky-core-*.jar'))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda p: (_jar_version(p) or (0, 0, 0), p.name), reverse=True)
+    return candidates[0].resolve()
 
 
-def write_scene(world, bounds, camera, path, *, width, height, spp=32, light=None, exposure=DEFAULT_EXPOSURE):
+def write_scene(world, bounds, camera, path, *, width, height, spp=32, light=None, exposure=DEFAULT_EXPOSURE,
+                sdf_version=9):
     exposure = validate_exposure(exposure)
     world = Path(world).resolve()
     bounds = box_bounds(bounds)
@@ -54,7 +71,7 @@ def write_scene(world, bounds, camera, path, *, width, height, spp=32, light=Non
     reader = mc.WorldReader(str(world))
     chunks = sorted(reader._allocated_chunks(bounds[0], bounds[2], bounds[3], bounds[5]))
     scene = {
-        'name': 'scene', 'sdfVersion': 9, 'width': width, 'height': height,
+        'name': 'scene', 'sdfVersion': sdf_version, 'width': width, 'height': height,
         'yClipMin': bounds[1], 'yClipMax': bounds[4] + 1, 'yMin': bounds[1], 'yMax': bounds[4] + 1,
         'world': {'path': str(world), 'dimension': 'minecraft:overworld'}, 'chunkList': chunks,
         'camera': {
@@ -125,6 +142,10 @@ def render_chunky(world, bounds, camera, output_dir, *, java, client_jar, width=
     jar = discover() if jar is None else Path(jar).resolve()
     if jar is None:
         return ChunkyStatus(False, 'chunky-core not found in CHUNKY_JAR or tools/chunky')
+    jar_version = _jar_version(jar)
+    if jar_version is not None and jar_version < (2, 5) and (Path(world) / 'dimensions' / 'minecraft' / 'overworld' / 'region').is_dir():
+        return ChunkyStatus(False, f'Chunky {jar.name} does not support Minecraft 26.3 worlds; install Chunky 2.5+ or set CHUNKY_JAR')
+    sdf_version = 10 if jar_version is not None and jar_version >= (2, 5) else 9
     output_dir = Path(output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=False)
     settings = output_dir / 'settings'
@@ -153,7 +174,7 @@ def render_chunky(world, bounds, camera, output_dir, *, java, client_jar, width=
 
         with worldfiles.offline_world(Path(world)), log.open('wb') as output:
             chunks = write_scene(world, bounds, camera, scene, width=width, height=height, spp=spp, light=light,
-                                 exposure=exposure)
+                                 exposure=exposure, sdf_version=sdf_version)
             if not chunks:
                 return status(False, 'No saved chunks in the Chunky scene')
             common = ['-scene-dir', str(output_dir), '-texture', str(Path(client_jar).resolve())]

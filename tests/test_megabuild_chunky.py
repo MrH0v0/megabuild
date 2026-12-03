@@ -89,3 +89,22 @@ def test_invalid_fallback_is_rejected(render, kind, reason):
     status, calls = render(fallback=kind)
     assert calls == ['-render', '-snapshot']
     assert not status.enabled and status.image is None and reason in status.reason
+
+
+def test_discover_prefers_chunky_25_over_24_and_rejects_24_on_263_world(tmp_path, monkeypatch):
+    monkeypatch.delenv('CHUNKY_JAR', raising=False)
+    old_jar = tmp_path / 'tools' / 'chunky' / 'chunky-core-2.4.6.jar'
+    new_jar = tmp_path / 'mcserver' / 'megabuild-audit' / 'chunky-setup-abc' / 'settings' / 'lib' / 'chunky-core-2.5.0-SNAPSHOT.jar'
+    old_jar.parent.mkdir(parents=True)
+    new_jar.parent.mkdir(parents=True)
+    old_jar.write_bytes(b'old')
+    new_jar.write_bytes(b'new')
+    assert chunky.discover(tmp_path) == new_jar.resolve()
+
+    world = tmp_path / 'world263'
+    (world / 'dimensions' / 'minecraft' / 'overworld' / 'region').mkdir(parents=True)
+    status = chunky.render_chunky(
+        world, (0, 0, 0, 15, 15, 15), {'eye': [26, 12, 25], 'target': [6, 5, 4], 'fov': 45},
+        tmp_path / 'out24', java='fake-java', client_jar='unused', jar=old_jar, width=32, height=20, spp=4,
+    )
+    assert not status.enabled and '2.5+' in status.reason
