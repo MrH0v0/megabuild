@@ -108,6 +108,22 @@ class _WalkMaterials:
         return self.at(x, y, z) == _SOLID
 
 
+class _StartBudget:
+    """Limit candidate inspections, with one lookahead to distinguish exact exhaustion."""
+
+    def __init__(self, limit):
+        self.remaining = limit
+        self.truncated = False
+
+    def take(self, candidates):
+        for point in candidates:
+            if not self.remaining:
+                self.truncated = True
+                return
+            self.remaining -= 1
+            yield point
+
+
 def find_endpoint_path(source, starts, endpoint, bounds, max_visited=200000):
     """Budgeted multi-source A* on floor coordinates, including ladder rungs.
 
@@ -116,6 +132,11 @@ def find_endpoint_path(source, starts, endpoint, bounds, max_visited=200000):
     visited counts settled stances, including a goal reached on the final pop.
     """
     _integer(max_visited, 'max_visited', 1)
+    budget = _StartBudget(max_visited)
+    return _find_endpoint_path(source, budget.take(starts), endpoint, bounds, max_visited, budget)
+
+
+def _find_endpoint_path(source, starts, endpoint, bounds, max_visited, budget):
     bounds = box_bounds(bounds)
     target, = EndpointSpec(expected_endpoints=[endpoint]).expected_endpoints
     if len(target) == 3:
@@ -163,7 +184,7 @@ def find_endpoint_path(source, starts, endpoint, bounds, max_visited=200000):
 
     parents = {tuple(p): None for p in starts if inside(p) and not obstruction(p)}
     if not parents:
-        return dict(status='undetermined', reason='no_walkable_road')
+        return dict(status='undetermined', reason='start_budget' if budget.truncated else 'no_walkable_road')
     costs = dict.fromkeys(parents, 0)
     # Prefer smaller remaining distance, then XYZ, for reproducible equal-f ties.
     queue = []
@@ -209,6 +230,9 @@ def find_endpoint_path(source, starts, endpoint, bounds, max_visited=200000):
             h = distance_to_target(q)
             heappush(queue, (new_cost + h, h, q))
 
+    if budget.truncated:
+        return dict(status='undetermined', reason='start_budget', last_reachable=last,
+                    nearest_target=closest, visited=visited, max_visited=max_visited)
     status = ReachabilityStatus.from_search(reached=False, touched_boundary=touched_boundary)
     result = dict(status=status.value, last_reachable=last, nearest_target=closest)
     if touched_boundary:
