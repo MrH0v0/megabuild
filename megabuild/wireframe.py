@@ -22,6 +22,16 @@ from .renderer import _camera
 from .views import USES
 
 
+DEFAULT_MAX_OVERLAY_PIXELS = 3840 * 2160
+_RESCALE_HINT = 'Scale down the reference image and its annotations proportionally.'
+
+
+def _check_pixel_budget(size, max_pixels):
+    pixels = size[0] * size[1]
+    if pixels > max_pixels:
+        raise ValueError(f'{size[0]}x{size[1]} ({pixels} pixels) exceeds max_pixels={max_pixels}. {_RESCALE_HINT}')
+
+
 def _coords(value, size):
     point = np.asarray(value, dtype=float)
     if point.shape != (size,) or not np.isfinite(point).all():
@@ -53,6 +63,7 @@ class CalibrationSpec:
         self.viewport = tuple(self.viewport)
         if len(self.viewport) != 2 or any(type(v) is not int or v < 1 for v in self.viewport):
             raise ValueError('Expected a positive integer viewport')
+        _check_pixel_budget(self.viewport, DEFAULT_MAX_OVERLAY_PIXELS)
         cam = self.camera
         if self.projection not in ('perspective', 'ortho') or cam.get('projection', self.projection) != self.projection:
             raise ValueError('Expected matching explicit perspective or ortho projection')
@@ -330,12 +341,21 @@ def evaluate_views(main, holdouts, world_anchors):
 _COLORS = dict(bbox=(220, 227, 240), polyline=(85, 230, 156), circle=(220, 140, 255), arch=(255, 178, 62))
 
 
-def render_wireframe_overlay(spec, segments, world_anchors=None, *, output_path=None):
+def render_wireframe_overlay(spec, segments, world_anchors=None, *, output_path=None,
+                             max_pixels=DEFAULT_MAX_OVERLAY_PIXELS):
     """Return a Pillow RGBA image; optionally write it as PNG at reference resolution."""
+    if type(max_pixels) is not int or max_pixels < 1:
+        raise ValueError('max_pixels must be a positive integer')
+    _check_pixel_budget(spec.viewport, max_pixels)
     if spec.reference_image_path is None:
         base = Image.new('RGBA', spec.viewport, (25, 31, 40, 255))
     else:
-        with Image.open(spec.reference_image_path) as source:
+        try:
+            reference = Image.open(spec.reference_image_path)
+        except Image.DecompressionBombError as exc:
+            raise ValueError(f'Reference exceeds the image pixel safety limit. {_RESCALE_HINT}') from exc
+        with reference as source:
+            _check_pixel_budget(source.size, max_pixels)
             if source.size != spec.viewport:
                 raise ValueError('Reference image does not match calibration viewport')
             base = source.convert('RGBA')
