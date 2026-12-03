@@ -1,55 +1,137 @@
 """Route and land-use checks on published blocks and registered scene footprints."""
 
-from collections import Counter, defaultdict, deque
+from collections import Counter, defaultdict
 from functools import lru_cache
+from heapq import heapify, heappop, heappush
+from itertools import product
+from math import inf
+
 import numpy as np
 
-from .evidence import EndpointSpec, ReachabilityStatus
-from .geometry import box_bounds
+from .anvil import UNSET
+from .evidence import EndpointSpec, ReachabilityStatus, _integer
+from .geometry import VoxelPatch, box_bounds
 from .scene import DIRECTIONS
+
+
+_CLEAR, _CLIMB, _FLUID, _SOLID, _UNKNOWN = range(5)
+_UNIFORM = tuple(bytes([m]) * 4096 for m in range(5))
 
 
 @lru_cache(maxsize=2048)
 def _walk_material(state):
     name, _, props = (state or 'air').removeprefix('minecraft:').partition('[')
     if name in ('ladder', 'vine', 'scaffolding'):
-        return 'climb'
+        return _CLIMB
     if name.endswith('_trapdoor') and 'open=true' in props:
-        return 'clear'
+        return _CLEAR
     if name in ('water', 'lava'):
-        return 'fluid'
+        return _FLUID
     if name in ('air', 'cave_air', 'void_air', 'structure_void', 'light', 'torch',
                 'wall_torch', 'short_grass', 'tall_grass', 'glow_lichen'):
-        return 'clear'
-    return 'solid'
+        return _CLEAR
+    return _SOLID
 
 
 def solid_block(state):
-    return _walk_material(state) == 'solid'
+    return _walk_material(state) == _SOLID
 
 
-def find_endpoint_path(source, starts, endpoint, bounds):
-    """Four-neighbor search on floor coordinates, including ladder rungs.
+class _WalkMaterials:
+    """Per-check XYZ material sections, with sparse reads for state-only sources."""
+
+    def __init__(self, source):
+        self.source = source
+        self.sections = {}
+        self.loaded_columns = set()
+        patch = source if isinstance(source, VoxelPatch) else getattr(source, 'patch', None)
+        self.patch = patch if isinstance(patch, VoxelPatch) else None
+        self.reader = getattr(source, 'world', None) or getattr(source, 'reader', None)
+        self.changes = getattr(source, 'changes', None)
+        if self.patch is not None:
+            self.palette = np.full(UNSET + 1, _CLEAR, np.uint8)
+            self.palette[:len(self.patch.palette)] = [_walk_material(s) for s in self.patch.palette.states]
+
+    def _load_column(self, cx, cz):
+        # Anvil decompresses a whole chunk. Keep its compact materials for all
+        # heights so crossing the audit reader's 32-chunk window cannot reread it.
+        if hasattr(self.source, '_chunk'):
+            chunk = self.source._chunk(cx << 4, cz << 4)
+        else:
+            cache = getattr(self.reader, 'chunks', {})
+            resident = (cx, cz) in cache
+            chunk = self.reader.chunk(cx, cz)
+            if not resident:
+                cache.pop((cx, cz), None)
+        if chunk is not None:
+            for sy, (ids, states) in chunk[1].items():
+                palette = [_walk_material(s) for s in states]
+                if len(set(palette)) == 1:
+                    if palette[0] == _CLEAR:
+                        continue
+                    section = _UNIFORM[palette[0]]
+                else:
+                    section = np.asarray(palette, dtype=np.uint8)[ids.transpose(2, 0, 1)].tobytes()
+                self.sections[cx, sy, cz] = section
+        self.loaded_columns.add((cx, cz))
+
+    def _section(self, key):
+        if self.patch is not None:
+            ids = self.patch.sections.get(key)
+            section = _UNIFORM[_CLEAR] if ids is None else self.palette[ids].tobytes()
+        elif hasattr(self.reader, 'chunk'):
+            cx, _, cz = key
+            if (cx, cz) not in self.loaded_columns:
+                self._load_column(cx, cz)
+            section = self.sections.get(key, _UNIFORM[_CLEAR])
+        else:
+            section = bytearray(_UNIFORM[_UNKNOWN])
+        self.sections[key] = section
+        return section
+
+    def at(self, x, y, z):
+        if self.changes:
+            override = self.changes.get((x, y, z))
+            if override is not None:
+                return _walk_material(override)
+        key = (x >> 4, y >> 4, z >> 4)
+        section = self.sections.get(key)
+        if section is None:
+            section = self._section(key)
+        offset = ((x & 15) << 8) | ((y & 15) << 4) | (z & 15)
+        value = section[offset]
+        if value == _UNKNOWN:
+            section[offset] = value = _walk_material(self.source.state(x, y, z))
+        return value
+
+    def is_solid(self, x, y, z):
+        return self.at(x, y, z) == _SOLID
+
+
+def find_endpoint_path(source, starts, endpoint, bounds, max_visited=200000):
+    """Budgeted multi-source A* on floor coordinates, including ladder rungs.
 
     Bounds limit candidate stance coordinates (body clearance is read from the
     source). An endpoint is an inclusive floor box or a single floor point.
+    visited counts settled stances, including a goal reached on the final pop.
     """
+    _integer(max_visited, 'max_visited', 1)
     bounds = box_bounds(bounds)
     target, = EndpointSpec(expected_endpoints=[endpoint]).expected_endpoints
     if len(target) == 3:
         target = target * 2
 
-    @lru_cache(maxsize=32768)
-    def material(x, y, z):
-        return _walk_material(source.state(x, y, z))
+    materials = source if isinstance(source, _WalkMaterials) else _WalkMaterials(source)
+    material = materials.at
 
     def obstruction(point):
         x, y, z = point
         feet = material(x, y + 1, z)
-        for h in (y + 1, y + 2):
-            if material(x, h, z) not in ('clear', 'climb'):
-                return (x, h, z), 'body_blocked'
-        if feet != 'climb' and material(x, y, z) not in ('solid', 'climb'):
+        if feet not in (_CLEAR, _CLIMB):
+            return (x, y + 1, z), 'body_blocked'
+        if material(x, y + 2, z) not in (_CLEAR, _CLIMB):
+            return (x, y + 2, z), 'body_blocked'
+        if feet != _CLIMB and material(x, y, z) not in (_SOLID, _CLIMB):
             return point, 'missing_footing'
         return None
 
@@ -59,6 +141,9 @@ def find_endpoint_path(source, starts, endpoint, bounds):
     def nearest_target(p):
         return tuple(max(target[i], min(v, target[i + 3])) for i, v in enumerate(p))
 
+    def distance_to_target(p):
+        return sum(max(lo - v, 0, v - hi) for v, lo, hi in zip(p, target, target[3:]))
+
     def passage(p, q):
         x, y, z = p
         a, h, c = q
@@ -66,45 +151,63 @@ def find_endpoint_path(source, starts, endpoint, bounds):
         if blocked:
             return blocked
         if (x, z) == (a, c):
-            if 'climb' not in (material(x, y + 1, z), material(a, h + 1, c)):
+            if _CLIMB not in (material(x, y + 1, z), material(a, h + 1, c)):
                 return (a, min(y, h) + 1, c), 'missing_climb'
         elif y != h:
             # The head passes one block higher on the lower side of a step.
             low = p if y < h else q
             head = (low[0], low[1] + 3, low[2])
-            if material(*head) not in ('clear', 'climb'):
+            if material(*head) not in (_CLEAR, _CLIMB):
                 return head, 'body_blocked'
         return None
 
-    queue = deque(sorted({tuple(p) for p in starts if inside(p) and not obstruction(p)}))
-    if not queue:
+    parents = {tuple(p): None for p in starts if inside(p) and not obstruction(p)}
+    if not parents:
         return dict(status='undetermined', reason='no_walkable_road')
-    parents = dict.fromkeys(queue)
-    best_distance = float('inf')
+    costs = dict.fromkeys(parents, 0)
+    # Prefer smaller remaining distance, then XYZ, for reproducible equal-f ties.
+    queue = []
+    for p in parents:
+        h = distance_to_target(p)
+        queue.append((h, h, p))
+    heapify(queue)
+    # A stair moves along two axes. Charging both keeps Manhattan distance
+    # consistent for steps as well as flat and ladder moves.
+    moves = [(dx, dy, dz, 1 + abs(dy)) for dx, dz in DIRECTIONS.values() for dy in (0, 1, -1)]
+    moves.extend(((0, 1, 0, 1), (0, -1, 0, 1)))
+    visited = 0
+    best_distance = inf
     touched_boundary = False
     while queue:
-        p = queue.popleft()
-        goal = nearest_target(p)
-        distance = sum(abs(v - w) for v, w in zip(p, goal))
+        priority, distance, p = heappop(queue)
+        cost = costs[p]
+        if priority != cost + distance:
+            continue
+        visited += 1
         if distance == 0:
             path = []
             while p is not None:
                 path.append(p)
                 p = parents[p]
-            return dict(status='reachable', path=path[::-1])
+            return dict(status='reachable', path=path[::-1], visited=visited)
         if distance < best_distance:
-            best_distance, last, closest = distance, p, goal
+            best_distance, last, closest = distance, p, nearest_target(p)
+        if visited == max_visited:
+            return dict(status='undetermined', reason='search_budget', last_reachable=last,
+                        nearest_target=closest, visited=visited, max_visited=max_visited)
         x, y, z = p
-        neighbors = [(x + dx, y + dy, z + dz) for dx, dz in DIRECTIONS.values() for dy in (0, 1, -1)]
-        neighbors.extend(((x, y + 1, z), (x, y - 1, z)))
-        for q in neighbors:
-            if q in parents or passage(p, q):
+        for dx, dy, dz, step_cost in moves:
+            q = (x + dx, y + dy, z + dz)
+            new_cost = cost + step_cost
+            if new_cost >= costs.get(q, inf) or passage(p, q):
                 continue
             if not inside(q):
                 touched_boundary = True
                 continue
             parents[q] = p
-            queue.append(q)
+            costs[q] = new_cost
+            h = distance_to_target(q)
+            heappush(queue, (new_cost + h, h, q))
 
     status = ReachabilityStatus.from_search(reached=False, touched_boundary=touched_boundary)
     result = dict(status=status.value, last_reachable=last, nearest_target=closest)
@@ -152,18 +255,55 @@ def land_use_summary(nodes, bounds, surfaces):
     )
 
 
-def walk_graph(source, nodes, features, structural, finding, *, mask=(), headroom=4):
+_ADJACENT = tuple(product((-1, 0, 1), repeat=3))
+
+
+def _error_clusters(edges):
+    """Group same-kind reports whose endpoints touch in the 3D block grid."""
+    by_point = defaultdict(list)
+    for edge in edges:
+        a, b = edge
+        by_point[a].append(edge)
+        if a != b:
+            by_point[b].append(edge)
+
+    for seed in tuple(edges):
+        if seed not in edges:
+            continue
+        singleton = list(edges[seed])
+        low, high = [seed[0]] * 3, [seed[0]] * 3
+        size = 0
+        stack = [seed]
+        while stack:
+            edge = stack.pop()
+            if edges.pop(edge, None) is None:
+                continue
+            size += 1
+            for point in edge:
+                for axis in range(3):
+                    if point[axis] < low[axis][axis]:
+                        low[axis] = point
+                    if point[axis] > high[axis][axis]:
+                        high[axis] = point
+                x, y, z = point
+                # Consume each spatial bucket once, even where many edges meet.
+                for dx, dy, dz in _ADJACENT:
+                    stack.extend(by_point.pop((x + dx, y + dy, z + dz), ()))
+        box = tuple(p[i] for group in (low, high) for i, p in enumerate(group))
+        samples = singleton if size == 1 else list(dict.fromkeys(low + high))
+        yield size, box, samples
+
+
+def walk_graph(source, nodes, features, structural, finding, *, mask=(), headroom=4, max_errors_per_kind=50):
     if type(headroom) != int or headroom < 1:
         raise ValueError('Invalid walking headroom')
+    _integer(max_errors_per_kind, 'max_errors_per_kind', 1)
     columns = defaultdict(set)
-    errors = []
-    reported = set()
+    reports = defaultdict(dict)
 
     def flag(kind, a, b):
-        key = (kind, tuple(sorted((tuple(a), tuple(b)))))
-        if key not in reported:
-            reported.add(key)
-            errors.append(finding(kind, (*map(min, zip(a, b)), *map(max, zip(a, b))), samples=[a, b]))
+        key = tuple(sorted((tuple(a), tuple(b))))
+        reports[kind].setdefault(key, (a, b))
 
     def walkable(x, y, z):
         return structural(source.state(x, y, z)) and all(
@@ -298,4 +438,23 @@ def walk_graph(source, nodes, features, structural, finding, *, mask=(), headroo
                         best = int(distances[index])
                         p, q = point, near[index].tolist()
         flag('disconnected_ports', p, q)
-    return dict(components=len(sizes), component_sizes=sorted(sizes, reverse=True), ports=len(ports)), errors
+    error_counts = {kind: len(edges) for kind, edges in reports.items()}
+    cluster_counts = Counter()
+    errors = []
+    for kind, edges in reports.items():
+        # Bucket by integer size so even a very large limit needs no full sort.
+        by_size = defaultdict(list)
+        for size, box, samples in _error_clusters(edges):
+            cluster_counts[kind] += 1
+            if len(by_size[size]) < max_errors_per_kind:
+                by_size[size].append((box, samples))
+        remaining = max_errors_per_kind
+        for size in range(max(by_size), 0, -1):
+            for box, samples in by_size.get(size, ())[:remaining]:
+                errors.append(finding(kind, box, samples=samples, cluster_size=size))
+                remaining -= 1
+            if not remaining:
+                break
+    return dict(components=len(sizes), component_sizes=sorted(sizes, reverse=True), ports=len(ports),
+                error_counts=error_counts, total_barriers=error_counts.get('unregistered_barrier', 0),
+                cluster_counts=dict(cluster_counts), truncated_count=sum(cluster_counts.values()) - len(errors)), errors
