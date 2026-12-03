@@ -9,6 +9,9 @@ from .anvil import AIR, MAX_Y, MIN_Y, GeometryReader, UNSET
 from .geometry import box_bounds
 
 
+DEFAULT_MAX_SURFACE_SAMPLES = 16_384
+
+
 def layer_sections(db, cx, cz, sy=None):
     if db is None:
         return
@@ -234,10 +237,31 @@ class Probe:
             eye_clearance_radius=radius,
         )
 
-    def surface_map(self, bounds=None, stride=4):
+    def surface_map(self, bounds=None, stride=4, *, max_samples=DEFAULT_MAX_SURFACE_SAMPLES):
         x0, y0, z0, x1, y1, z1 = box_bounds(self.bounds if bounds is None else bounds)
         if type(stride) != int or stride < 1:
             raise ValueError('Stride must be a positive integer')
+        if type(max_samples) is not int or max_samples < 1:
+            raise ValueError('max_samples must be a positive integer')
+        dx, dz = x1 - x0, z1 - z0
+        cols, rows = dx // stride + 1, dz // stride + 1
+        if rows * cols > max_samples:
+            # Sample count decreases monotonically; the longest side fits at one sample.
+            lo, hi = stride + 1, max(dx, dz) + 1
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if (dx // mid + 1) * (dz // mid + 1) <= max_samples:
+                    hi = mid
+                else:
+                    lo = mid + 1
+            # A tile spans whole strides, so neighboring tiles preserve the sampling grid.
+            side = math.isqrt(max_samples) * stride
+            return dict(
+                status='sample_budget_exceeded', rows=rows, columns=cols,
+                samples=rows * cols, max_samples=max_samples, recommended_stride=lo,
+                tiling=dict(side_blocks=side, columns=dx // side + 1, rows=dz // side + 1,
+                            first_bounds=[x0, y0, z0, min(x1, x0 + side - 1), y1, min(z1, z0 + side - 1)]),
+            )
         heights, materials = [], []
         for z in range(z0, z1 + 1, stride):
             row, states = [], []
@@ -301,8 +325,8 @@ def raycast(world_id, eye, target, max_distance=None, stop_at_target=True):
     )
 
 
-def surface_map(world_id, bounds=None, stride=4):
-    return _query_site(world_id, 'surface_map', bounds=bounds, stride=stride)
+def surface_map(world_id, bounds=None, stride=4, *, max_samples=DEFAULT_MAX_SURFACE_SAMPLES):
+    return _query_site(world_id, 'surface_map', bounds=bounds, stride=stride, max_samples=max_samples)
 
 
 def inspect_pixel(world_id, camera, pixel, **options):

@@ -9,14 +9,18 @@ import zlib
 import numpy as np
 
 from . import scene
-from .access import _roads, _surface, check_endpoint_access, check_roadway_airspace
+from .access import _roads, _sections, _surface, check_endpoint_access
 from .anvil import AIR, MAX_Y, MIN_Y, SECTION_SHAPE, UNSET, GeometryReader, canonical_state, worldfiles
-from .evidence import node_airspace_spec, node_endpoint_spec
+from .evidence import SkyPolicy, node_airspace_spec, node_endpoint_spec
 from .geometry import VoxelPatch, _check_palette_indices, section_boxes
 from .inspect import layer_sections
 from .prefab import _coordinates, patch_from_voxels, voxel_recipe
 from .walk import solid_block
 from .world_store import LayerStore
+
+
+DEFAULT_MAX_CELLS = 1_048_576
+_SAMPLE_LIMIT = 16
 
 
 def _inside(point, box):
@@ -84,26 +88,41 @@ class PartKit:
         return tuple(_roads(self.nodes))
 
 
-def extract_part(store, node_id, *, halo=5, road_surfaces=None):
-    """Capture a node and its surroundings in one published-world read session."""
+def extract_part(store, node_id, *, halo=5, road_surfaces=None, max_cells=DEFAULT_MAX_CELLS):
+    """Capture a node and its halo if their height-clipped volume fits max_cells."""
     with store.reading() as db:
         revision = store.check_published()
         if revision is None:
             raise ValueError('A published world revision is required')
-        return _capture(store, db, revision, node_id, halo, road_surfaces)
+        return _capture(store, db, revision, node_id, halo, road_surfaces, max_cells=max_cells)
 
 
-def _capture(store, db, revision, node_id, halo, road_surfaces):
+def _capture_box(core, halo, max_cells):
     if type(halo) is not int or halo < 0:
         raise ValueError('halo must be a nonnegative integer')
+    if type(max_cells) is not int or max_cells <= 0:
+        raise ValueError('max_cells must be a positive integer')
+    x, y, z, xx, yy, zz = core
+    box = (x - halo, max(MIN_Y, y - halo), z - halo,
+           xx + halo, min(MAX_Y, yy + halo), zz + halo)
+    sx, sy, sz = (box[i + 3] - box[i] + 1 for i in range(3))
+    if min(sx, sy, sz) <= 0:
+        raise ValueError('Empty part capture box after clipping to world height')
+    cells = sx * sy * sz
+    if cells > max_cells:
+        raise ValueError(f'Part capture {sx}x{sy}x{sz} requires {cells} cells, exceeding '
+                         f'max_cells={max_cells}. Split the part or reduce the halo.')
+    return box
+
+
+def _capture(store, db, revision, node_id, halo, road_surfaces, *, max_cells=DEFAULT_MAX_CELLS):
     records = scene.nodes(db)
     node = next((n for n in records if n['id'] == node_id), None)
     if node is None:
         raise ValueError(f'Unknown scene node {node_id!r}')
     core = tuple(node['bbox'])
-    x, y, z, xx, yy, zz = core
-    box = (x - halo, max(MIN_Y, y - halo), z - halo,
-           xx + halo, min(MAX_Y, yy + halo), zz + halo)
+    box = _capture_box(core, halo, max_cells)
+    x, y, z = core[:3]
     # Keep even a full-height sandbox representable in VoxelPatch.
     origin = (x, max(box[4] - MAX_Y, min(y, box[1] - MIN_Y)), z)
     local_box = tuple(n - origin[i % 3] for i, n in enumerate(box))
@@ -149,10 +168,52 @@ def _changes(kit, edited):
     return changes
 
 
+@dataclass
+class _HitGroup:
+    hits: int = 0
+    sections: dict = field(default_factory=dict)
+
+
+class _FitDiagnostics:
+    """Keep bounded examples and one occupancy bit per cell for exact spatial unions."""
+
+    def __init__(self):
+        self.groups = {}
+        self.samples = []
+
+    def add(self, reason, xyz, *, details=None, **ownership):
+        key = (reason, tuple(ownership.items()))
+        group = self.groups.get(key)
+        if group is None:
+            group = self.groups[key] = _HitGroup()
+        group.hits += 1
+        x, y, z = xyz
+        section = x >> 4, y >> 4, z >> 4
+        offset = ((x & 15) << 8) | ((y & 15) << 4) | (z & 15)
+        group.sections[section] = group.sections.get(section, 0) | (1 << offset)
+        if group.hits <= _SAMPLE_LIMIT:
+            self.samples.append(dict(reason=reason, xyz=xyz, **ownership, **(details or {})))
+
+    def report(self):
+        union = {}
+        groups = []
+        total = 0
+        for (reason, ownership), group in self.groups.items():
+            for section, bits in group.sections.items():
+                union[section] = union.get(section, 0) | bits
+            total += group.hits
+            groups.append(dict(reason=reason, **dict(ownership), hits=group.hits,
+                               affected_cells=sum(bits.bit_count() for bits in group.sections.values()),
+                               omitted=max(0, group.hits - _SAMPLE_LIMIT)))
+        return dict(diagnostics=self.samples, diagnostic_summary=dict(
+            hits=total, affected_cells=sum(bits.bit_count() for bits in union.values()),
+            omitted=total - len(self.samples), groups=groups))
+
+
 def _revision_failure(kit, revision, xyz, reason='stale_revision'):
-    return dict(passed=False, world_revision=revision, delta_count=0,
-                diagnostics=[dict(reason=reason, xyz=xyz, base_revision=kit.base_revision,
-                                  world_revision=revision)])
+    problems = _FitDiagnostics()
+    problems.add(reason, xyz, details=dict(base_revision=kit.base_revision, world_revision=revision))
+    return dict(passed=False, world_revision=revision, delta_count=0, **problems.report())
 
 
 def _core_layers(db, core):
@@ -178,19 +239,18 @@ class _Preview:
         return state if state is not None else self.reader.block(x, y, z) or AIR
 
 
-def _preview_writes(kit, changes, layers, preview):
+def _preview_writes(kit, changes, layers, preview, problems):
     layer = kit.node['layer']
     protected = kit.protected_nodes
     upper = [(name, patch) for name, patch in layers.items() if name > layer]
-    problems = []
     for xyz, state in changes.items():
         x, _, z = xyz
         if not _inside(xyz, kit.core_bbox):
             reason = 'read_only_halo' if _inside(xyz, kit.halo_bbox) else 'outside_sandbox'
-            problems.append(dict(reason=reason, xyz=xyz))
+            problems.add(reason, xyz)
             continue
         if (x, z) in kit.read_only_columns:
-            problems.append(dict(reason='read_only_column', xyz=xyz, owner=kit.read_only_columns[x, z]))
+            problems.add('read_only_column', xyz, owner=kit.read_only_columns[x, z])
         for n in protected:
             if not _inside(xyz, n['bbox']) or n['layer'] not in layers:
                 continue
@@ -201,14 +261,13 @@ def _preview_writes(kit, changes, layers, preview):
                     and (layer in n['allowed_carvers'] or any(_inside(xyz, b) for b in n['clearances']))):
                 continue
             reason = 'unauthorized_carve' if state == AIR else 'unauthorized_overwrite'
-            problems.append(dict(reason=reason, xyz=xyz, node_id=n['id']))
+            problems.add(reason, xyz, node_id=n['id'])
         for name, patch in upper:
             if patch.get(*xyz) != UNSET:
-                problems.append(dict(reason='occluded_by_layer', xyz=xyz, layer=name))
+                problems.add('occluded_by_layer', xyz, layer=name)
                 break
         else:
             preview.changes[xyz] = state
-    return problems
 
 
 def _column_feet(kit, layers, changes):
@@ -242,18 +301,18 @@ def _column_feet(kit, layers, changes):
     return feet
 
 
-def _check_support(kit, preview, layers, foundation):
-    problems, additions = [], {}
+def _check_support(kit, preview, layers, foundation, problems):
+    additions = {}
     for (x, z), bottom in _column_feet(kit, layers, preview.changes).items():
         y = bottom - 1
         while y >= kit.core_bbox[1] and foundation and not solid_block(preview.state(x, y, z)):
             y -= 1
         if not solid_block(preview.state(x, y, z)):
-            problems.append(dict(reason='unsupported_foot', xyz=(x, bottom, z), gap_xyz=(x, bottom - 1, z)))
+            problems.add('unsupported_foot', (x, bottom, z), details=dict(gap_xyz=(x, bottom - 1, z)))
         else:
             for level in range(y + 1, bottom):
                 additions[x, level, z] = foundation
-    return problems, additions
+    return additions
 
 
 def _road_masks(kit, preview):
@@ -263,6 +322,53 @@ def _road_masks(kit, preview):
     return {r['id']: tuple(_surface(preview, r, kit.road_surfaces, solid_block,
                                      (x, y - node_airspace_spec(r).max_check_height, z, xx, yy, zz)))
             for r in kit.roads}
+
+
+def _fit_roadway_airspace(kit, preview, masks, problems):
+    """Feed every intrusion to the fit before limiting the separate roadway report's examples."""
+    checked = permitted = affected = 0
+    violations = []
+    for road in kit.roads:
+        road_id = road['id']
+        spec = node_airspace_spec(road)
+        columns, groups = {}, {}
+        # Match the canonical explicit-mask order for graded roads and tied lowest intrusions.
+        for foot in sorted(masks[road_id]):
+            x, floor, z = foot
+            checked += 1
+            ceiling = next((y for y in range(floor + 1, min(MAX_Y, floor + spec.max_check_height) + 1)
+                            if solid_block(preview.state(x, y, z))), None)
+            columns.setdefault((x, z), []).append((foot, ceiling))
+            if ceiling is None:
+                continue
+            xyz = (x, ceiling, z)
+            owner = scene.resolve_instance_candidates(kit.nodes, xyz)
+            if ceiling - floor <= spec.min_clearance_y:
+                reason = 'insufficient_clearance'
+            elif ((owner.candidates and all(n in spec.allowed_instances for n in owner.candidates))
+                  or (not spec.allowed_instances and spec.sky_policy in (SkyPolicy.PORTICO, SkyPolicy.ARCHWAY))):
+                permitted += 1
+                continue
+            else:
+                reason = 'open_sky_obstruction' if spec.sky_policy == SkyPolicy.OPEN_SKY else 'unpermitted_cover'
+
+            problems.add(reason, xyz, road_id=road_id, candidates=owner.candidates)
+            affected += 1
+            key = reason, owner.candidates
+            if key not in groups:
+                groups[key] = dict(road_id=road_id, reason=reason, **owner.to_dict(),
+                                   affected_cells=0, lowest_intrusion_y=ceiling, foot=foot, samples=[])
+            group = groups[key]
+            group['affected_cells'] += 1
+            if ceiling < group['lowest_intrusion_y']:
+                group.update(lowest_intrusion_y=ceiling, foot=foot)
+            if len(group['samples']) < 8:
+                group['samples'].append(xyz)
+        for group in groups.values():
+            group['sections'] = _sections(columns, road, group.pop('foot'), spec)
+            violations.append(group)
+    return dict(checked_cells=checked, permitted_cover_cells=permitted,
+                affected_cells=affected, violations=violations)
 
 
 def trial_fit_part(store, kit, edited, *, foundation=None):
@@ -285,22 +391,20 @@ def trial_fit_part(store, kit, edited, *, foundation=None):
             return _revision_failure(kit, revision, anchor)
         layers = _core_layers(db, kit.core_bbox)
         preview = _Preview(kit.world)
-        problems = _preview_writes(kit, changes, layers, preview)
-        result = dict(world_revision=revision, diagnostics=problems, passed=False, delta_count=0)
-        if not problems:
-            support, additions = _check_support(kit, preview, layers, foundation)
-            problems.extend(support)
-            problems.extend(_preview_writes(kit, additions, layers, preview))
+        problems = _FitDiagnostics()
+        _preview_writes(kit, changes, layers, preview, problems)
+        if not problems.groups:
+            additions = _check_support(kit, preview, layers, foundation, problems)
+            _preview_writes(kit, additions, layers, preview, problems)
         masks = _road_masks(kit, preview)
-        roads = check_roadway_airspace(preview, kit.nodes, road_surfaces=masks)
-        result['roadway_airspace'] = roads
-        for hit in roads['violations']:
-            problems.extend(dict(reason=hit['reason'], xyz=p, road_id=hit['road_id']) for p in hit['samples'])
+        roads = _fit_roadway_airspace(kit, preview, masks, problems)
+        result = dict(world_revision=revision, passed=False, delta_count=0,
+                      roadway_airspace=roads, **problems.report())
         spec = node_endpoint_spec(kit.node)
         if spec.purpose or spec.expected_endpoints:
             nodes = [r for r in kit.roads if r['id'] != kit.node['id']] + [kit.node]
             result['endpoint_access'] = check_endpoint_access(preview, nodes, kit.halo_bbox, road_surfaces=masks)
-        if not problems:
+        if not problems.groups:
             # A footing may restore an explicitly removed block to its original state.
             delta = {p: s for p, s in preview.changes.items() if kit._snapshot.state(*kit.to_local(p)) != s}
             result.update(passed=True, delta_count=len(delta), delta=delta)
@@ -359,20 +463,23 @@ def assemble_part(store, kit, edited, *, foundation=None, site_path=None):
     return dict(result, world_revision=commit['world_revision'], layer_version=commit['layer_version'])
 
 
-def fit_from_dict(store, data, voxels=None, *, foundation=None, dry_run=True):
+def fit_from_dict(store, data, voxels=None, *, foundation=None, dry_run=True, max_cells=DEFAULT_MAX_CELLS):
     """Fit local edits against the published baseline and its authoritative ownership."""
     if type(dry_run) is not bool:
         raise ValueError('dry_run must be a boolean')
-    kit = PartKit.from_dict(data)
-    edited = kit.export_patch() if voxels is None else patch_from_voxels(voxels)
+    halo = data['core_bbox'][0] - data['halo_bbox'][0]
     with store.reading() as db:
         revision = store.check_published()
-        if kit.world != store.world.world.resolve() or revision != kit.base_revision:
-            reason = 'different_world' if kit.world != store.world.world.resolve() else 'stale_revision'
+        different_world = Path(data['world']) != store.world.world.resolve()
+        if different_world or revision != data['base_revision']:
+            _capture_box(data['core_bbox'], halo, max_cells)
+            kit = PartKit.from_dict(data)
+            edited = kit._snapshot if voxels is None else patch_from_voxels(voxels)
             xyz = next(iter(_changes(kit, edited)), kit.core_bbox[:3])
-            return _revision_failure(kit, revision, xyz, reason)
-        halo = kit.core_bbox[0] - kit.halo_bbox[0]
-        baseline = _capture(store, db, revision, kit.node['id'], halo, kit.road_surfaces)
+            return _revision_failure(kit, revision, xyz, 'different_world' if different_world else 'stale_revision')
+        baseline = _capture(store, db, revision, data['node']['id'], halo, data['road_surfaces'],
+                            max_cells=max_cells)
+    edited = patch_from_voxels(data['voxels'] if voxels is None else voxels)
     operation = trial_fit_part if dry_run else assemble_part
     result = operation(store, baseline, edited, foundation=foundation)
     if 'delta' in result:

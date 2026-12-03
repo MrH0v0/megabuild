@@ -14,6 +14,7 @@ from .geometry import VoxelPatch, box_bounds
 import isorender as native
 
 _EPS = 1e-7
+_MAX_PAINT_RAYS = 24_576
 _NORMALS = np.array([[-1, 0, 0], [1, 0, 0], [0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1]])
 _VIEWS = {'south': (2, 1), 'north': (2, -1), 'east': (0, 1), 'west': (0, -1), 'top': (1, 1)}
 _SAMPLES = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1))
@@ -655,13 +656,13 @@ class Renderer:
         self.light = light if light is not None else Light()
 
     def _render(self, width, height, ssaa, rays, scale, distance, orthographic):
-        if (not isinstance(width, int) or not isinstance(height, int) or min(width, height) < 1
+        if (type(width) is not int or type(height) is not int or min(width, height) < 1
                 or ssaa not in (1, 2)):
             raise ValueError('Render dimensions must be positive integers and ssaa must be 1 or 2')
         full = Image.new('RGB', (width, height))
         pixels = width * ssaa
         rows = height * ssaa
-        band = max(4, 24_576 // pixels // ssaa)
+        band = max(4, _MAX_PAINT_RAYS // pixels // ssaa)
         for y0 in range(0, height, band):
             y1 = min(y0 + band, height)
             halo = 3 if ssaa == 2 else 0
@@ -669,8 +670,13 @@ class Renderer:
             first, last = start * ssaa, end * ssaa
             origins, direction = rays(first, last, pixels, rows)
             background = _background(first, last, pixels, rows)
-            result = _paint(self.scene, self.materials, origins, direction, background, distance,
-                            self.light, scale * ssaa, orthographic=orthographic)
+            # Keep the Lanczos halo intact in the RGB tile, but bound the heavier tracing arrays.
+            result = np.empty((len(direction), 3), dtype=np.uint8)
+            for offset in range(0, len(direction), _MAX_PAINT_RAYS):
+                batch = slice(offset, offset + _MAX_PAINT_RAYS)
+                eye = origins if origins.ndim == 1 else origins[batch]
+                result[batch] = _paint(self.scene, self.materials, eye, direction[batch], background[batch],
+                                       distance, self.light, scale * ssaa, orthographic=orthographic)
             tile = Image.fromarray(result.reshape(last - first, pixels, 3))
             if ssaa == 2:
                 tile = tile.resize((width, end - start), Image.Resampling.LANCZOS)
@@ -694,8 +700,8 @@ class Renderer:
         return img.resize((width,height),Image.Resampling.BILINEAR),(w,h)
 
     def perspective(self, camera, *, width=1600, height=900, ssaa=1):
-        if width > 1920:
-            raise ValueError('Perspective width cannot exceed 1920 pixels before supersampling')
+        if type(width) is not int or not 1 <= width <= 4096:
+            raise ValueError('Perspective width must be an integer between 1 and 4096')
         *_, spread, limit = _camera(camera)
 
         def rays(first, last, w, h):

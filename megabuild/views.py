@@ -198,15 +198,16 @@ USES = dict(
 
 
 def semantic(state):
-    if 'water' in state:
+    name = state.partition('[')[0].rsplit(':', 1)[-1]
+    if 'water' in name:
         return USES['water']
-    if any(k in state for k in ('leaves', 'grass', 'moss', 'lime_concrete')):
+    if any(k in name for k in ('leaves', 'grass', 'moss', 'lime_concrete')):
         return USES['garden']
-    if 'stairs' in state:
+    if 'stairs' in name:
         return USES['stair']
-    if 'yellow_concrete' in state or 'path' in state:
+    if 'yellow_concrete' in name or 'path' in name:
         return USES['road']
-    if any(k in state for k in ('quartz', 'calcite', 'white_concrete', 'slab')):
+    if any(k in name for k in ('quartz', 'calcite', 'white_concrete', 'slab')):
         return USES['roof']
     return (129, 137, 148)
 

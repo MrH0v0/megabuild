@@ -157,98 +157,118 @@ def save_nodes(db, version, layer, records, bounds):
         db.execute('INSERT INTO scene_nodes VALUES (?,?,?)', (version, node.id, json.dumps(record)))
 
 
+def _section_slice(box, start):
+    lo = [max(0, box[i] - start[i]) for i in range(3)]
+    hi = [min(16, box[i + 3] - start[i] + 1) for i in range(3)]
+    if all(a < b for a, b in zip(lo, hi)):
+        return tuple(slice(a, b) for a, b in zip(lo, hi))
+
+
+def _protection_masks(rules, start, culprit):
+    covered = np.zeros((16, 16, 16), bool)
+    forbidden = np.zeros_like(covered)
+    for node, local in rules:
+        if node.get('only', culprit) != culprit:
+            continue
+        covered[local] = True
+        if node['protection'] == 'locked':
+            forbidden[local] = True
+        elif culprit not in node.get('allowed_carvers', ()):
+            # A clearance exempts only this rule, never another overlapping lock.
+            denied = np.ones_like(covered)
+            for box in node.get('clearances', ()):
+                clearance = _section_slice(box, start)
+                if clearance is not None:
+                    denied[clearance] = False
+            forbidden[local] |= denied[local]
+    return covered, forbidden
+
+
+def _accumulate_conflict(groups, kind, origin, culprit, start, mask):
+    count = int(np.count_nonzero(mask))
+    if not count:
+        return
+    extents = [np.flatnonzero(mask.any(axis=axes)) for axes in ((1, 2), (0, 2), (0, 1))]
+    low = [base + int(axis[0]) for base, axis in zip(start, extents)]
+    high = [base + int(axis[-1]) for base, axis in zip(start, extents)]
+    # C-order matches XYZ tuple order within a section. Merge its first 16 globally.
+    offsets = np.unravel_index(np.flatnonzero(mask)[:16], mask.shape)
+    samples = list(zip(*[(axis + base).tolist() for axis, base in zip(offsets, start)]))
+    key = kind, origin, culprit
+    if key not in groups:
+        groups[key] = dict(kind=kind, origin_layer=origin, culprit_layer=culprit, voxel_count=count,
+                           bbox=low + high, samples=samples)
+    else:
+        group = groups[key]
+        group['voxel_count'] += count
+        box = group['bbox']
+        group['bbox'] = list(map(min, low, box[:3])) + list(map(max, high, box[3:]))
+        group['samples'] = sorted(group['samples'] + samples)[:16]
+
+
 def conflicts(db, *, candidate=None, layer_pairs=()):
-    """A candidate (name, patch) replaces that layer only for this preview."""
-    events = {}
+    """Stream intersections per section. A candidate replaces its layer only for this preview."""
     if db is None:
         return {'events': [], 'registered_carve': 0}
-    protected = [n for n in nodes(db) if n['protection'] != 'writable']
-    if layer_pairs:
-        for origin, culprit in layer_pairs:
-            query = (
-                'SELECT min(cx),min(sy),min(cz),max(cx),max(sy),max(cz) FROM patches p '
-                'JOIN layers l ON l.version=p.version WHERE l.name=?'
-            )
-            box = db.execute(query, (origin,)).fetchone()
-            if box[0] is not None:
-                protected.append(
-                    dict(
-                        layer=origin,
-                        bbox=[n * 16 + (15 if i >= 3 else 0) for i, n in enumerate(box)],
-                        protection='locked',
-                        only=culprit,
-                    )
-                )
-    for node in protected:
-        origin = node['layer']
-        b = node['bbox']
-        query = (
-            'SELECT p.cx,p.sy,p.cz FROM patches p JOIN layers l ON l.version=p.version '
-            'WHERE l.name=? AND p.cx BETWEEN ? AND ? AND p.sy BETWEEN ? AND ? AND p.cz BETWEEN ? AND ?'
-        )
-        keys = {tuple(row) for row in db.execute(query, (origin, *(b[i] >> 4 for i in (0, 3, 1, 4, 2, 5))))}
-        if candidate and candidate[0] == origin:
-            keys = set(candidate[1].sections)
+    protected = defaultdict(list)
+    for node in nodes(db):
+        if node['protection'] != 'writable':
+            protected[node['layer']].append(node)
+    for origin, culprit in layer_pairs or ():
+        box = db.execute(
+            'SELECT min(cx),min(sy),min(cz),max(cx),max(sy),max(cz) FROM patches p '
+            'JOIN layers l ON l.version=p.version WHERE l.name=?', (origin,)
+        ).fetchone()
+        if box[0] is not None:
+            protected[origin].append(dict(bbox=[n * 16 + (15 if i >= 3 else 0) for i, n in enumerate(box)],
+                                          protection='locked', only=culprit))
+    if candidate and protected:
+        name, patch = candidate
+        # Unknown candidate solids compare unequal to every stored ID. UNSET remains a hole.
+        table = np.full(UNSET + 1, UNSET + 1, np.int32)
+        table[UNSET] = UNSET
+        for i, state in enumerate(patch.palette.states):
+            row = db.execute('SELECT id FROM palette WHERE state=?', (state,)).fetchone()
+            if row:
+                table[i] = row[0]
+
+    groups = {}
+    for origin, rules in protected.items():
+        if candidate and name == origin:
+            keys = patch.sections
+        else:
+            boxes = [rule['bbox'] for rule in rules]
+            limits = [(min(b[i] for b in boxes) >> 4, max(b[i + 3] for b in boxes) >> 4) for i in range(3)]
+            keys = db.execute(
+                'SELECT p.cx,p.sy,p.cz FROM patches p JOIN layers l ON l.version=p.version '
+                'WHERE l.name=? AND p.cx BETWEEN ? AND ? AND p.sy BETWEEN ? AND ? AND p.cz BETWEEN ? AND ?',
+                (origin, *limits[0], *limits[1], *limits[2]))
         for cx, sy, cz in keys:
-            start = (16 * cx, 16 * sy, 16 * cz)
-            clipped = tuple(max(b[i], start[i]) for i in range(3)) + tuple(
-                min(b[i + 3], start[i] + 15) for i in range(3)
-            )
-            if any(clipped[i] > clipped[i + 3] for i in range(3)):
+            start = cx * 16, sy * 16, cz * 16
+            local_rules = [(r, local) for r in rules if (local := _section_slice(r['bbox'], start)) is not None]
+            if not local_rules:
                 continue
-            local = tuple(slice(clipped[i] - start[i], clipped[i + 3] - start[i] + 1) for i in range(3))
-            stack = {name: ids for name, _, _, ids in layer_sections(db, cx, cz, sy)}
+            stack = {layer: ids for layer, _, _, ids in layer_sections(db, cx, cz, sy)}
             if candidate:
-                name, patch = candidate
                 stack.pop(name, None)
-                if (ids := patch.sections.get((cx, sy, cz))) is not None:
-                    # Compare using the persistent palette. Unknown states are new solids.
-                    table = np.full(65536, 65536, np.int32)
-                    table[UNSET] = UNSET
-                    for i, state in enumerate(patch.palette.states):
-                        row = db.execute('SELECT id FROM palette WHERE state=?', (state,)).fetchone()
-                        if row:
-                            table[i] = row[0]
+                ids = patch.sections.get((cx, sy, cz))
+                if ids is not None:
                     stack[name] = table[ids]
-            if origin not in stack:
-                continue
-            original = stack[origin][local]
-            for culprit, full in stack.items():
-                if culprit <= origin or node.get('only', culprit) != culprit:
+            original = stack[origin]
+            solid = (original != UNSET) & (original != 0)
+            for culprit, new in stack.items():
+                if culprit <= origin:
                     continue
-                new = full[local]
-                mask = (original != UNSET) & (original != 0) & (new != UNSET) & (new != original)
-                for offset in np.argwhere(mask):
-                    xyz = tuple(int(v) for v in offset + clipped[:3])
-                    carve = new[tuple(offset)] == 0
-                    allowed = node['protection'] == 'carve_only_registered' and (
-                        culprit in node.get('allowed_carvers', ())
-                        or any(intersects((*xyz, *xyz), box) for box in node.get('clearances', ()))
-                    )
-                    kind = (
-                        ('registered_carve' if allowed else 'unauthorized_carve')
-                        if carve
-                        else 'unauthorized_overwrite'
-                    )
-                    key = origin, culprit, xyz
-                    if kind != 'registered_carve' or key not in events:
-                        events[key] = kind
-    groups = defaultdict(list)
-    for (origin, culprit, xyz), kind in sorted(events.items()):
-        groups[kind, origin, culprit].append(xyz)
-    findings = []
-    for (kind, origin, culprit), cells in groups.items():
-        points = np.array(cells)
-        findings.append(
-            dict(
-                kind=kind,
-                origin_layer=origin,
-                culprit_layer=culprit,
-                voxel_count=len(cells),
-                bbox=[*points.min(0).tolist(), *points.max(0).tolist()],
-                samples=cells[:16],
-            )
-        )
+                changed = solid & (new != UNSET) & (new != original)
+                if not changed.any():
+                    continue
+                covered, forbidden = _protection_masks(local_rules, start, culprit)
+                changed &= covered
+                carve = changed & (new == 0)
+                _accumulate_conflict(groups, 'registered_carve', origin, culprit, start, carve & ~forbidden)
+                _accumulate_conflict(groups, 'unauthorized_carve', origin, culprit, start, carve & forbidden)
+                _accumulate_conflict(groups, 'unauthorized_overwrite', origin, culprit, start, changed & (new != 0))
+    findings = sorted(groups.values(), key=lambda g: (g['origin_layer'], g['culprit_layer'], g['samples'][0]))
     return dict(
         events=findings,
         registered_carve=sum(f['voxel_count'] for f in findings if f['kind'] == 'registered_carve'),
