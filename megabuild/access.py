@@ -6,7 +6,7 @@ from .anvil import MAX_Y
 from .evidence import CoverageSummary, SkyPolicy, _integer, node_airspace_spec, node_endpoint_spec
 from .geometry import box_bounds
 from .scene import resolve_instance_candidates
-from .walk import _WalkMaterials, find_endpoint_path, solid_block
+from .walk import _find_endpoint_path, _StartBudget, _WalkMaterials, solid_block
 
 
 def _roads(nodes):
@@ -22,10 +22,13 @@ def _surface(source, road, road_surfaces, solid, bounds=None):
     return _surface_cells(road, road_surfaces, is_solid, bounds)
 
 
-def _surface_cells(road, road_surfaces, is_solid, bounds=None):
+def _surface_cells(road, road_surfaces, is_solid, bounds=None, budget=None):
     """Explicit masks describe curved/graded decks. A road bbox describes a rectangular deck."""
     if road_surfaces is not None and road['id'] in road_surfaces:
-        for point in sorted(set(map(tuple, road_surfaces[road['id']]))):
+        points = road_surfaces[road['id']]
+        # Endpoint checks deduplicate their bounded starts across all roads.
+        points = map(tuple, budget.take(points)) if budget else sorted(set(map(tuple, points)))
+        for point in points:
             if (bounds is None or all(bounds[i] <= point[i] <= bounds[i + 3] for i in range(3))):
                 if is_solid(*point):
                     yield point
@@ -34,13 +37,18 @@ def _surface_cells(road, road_surfaces, is_solid, bounds=None):
     if bounds:
         x0, z0 = max(x0, bounds[0]), max(z0, bounds[2])
         x1, z1 = min(x1, bounds[3]), min(z1, bounds[5])
+    if z0 > z1:
+        return
     for x in range(x0, x1 + 1):
         for z in range(z0, z1 + 1):
-            for y in range(y1, y0 - 1, -1):
+            heights = range(y1, y0 - 1, -1)
+            for y in budget.take(heights) if budget else heights:
                 if is_solid(x, y, z):
                     if bounds is None or bounds[1] <= y <= bounds[4]:
                         yield x, y, z
                     break
+            if budget and budget.truncated:
+                return
 
 
 def _sections(columns, road, foot, spec):
@@ -133,10 +141,17 @@ def check_endpoint_access(source, nodes, bounds, *, road_surfaces=None, max_visi
         goals = spec.expected_endpoints or ports
         if goals and starts is None:
             materials = _WalkMaterials(source)
-            starts = {p for road in _roads(nodes)
-                      for p in _surface_cells(road, road_surfaces, materials.is_solid, bounds)}
-        results = [dict(endpoint=goal, **find_endpoint_path(materials, starts, goal, bounds, max_visited=max_visited))
-                   for goal in goals] if starts else []
+            budget = _StartBudget(max_visited)
+            starts = set()
+            for road in _roads(nodes):
+                starts.update(_surface_cells(road, road_surfaces, materials.is_solid, bounds, budget))
+                if budget.truncated:
+                    break
+        results = []
+        if goals and (starts or budget.truncated):
+            for goal in goals:
+                result = _find_endpoint_path(materials, starts, goal, bounds, max_visited, budget)
+                results.append(dict(endpoint=goal, **result))
         entry = dict(instance_id=node['id'], purpose=spec.purpose, missing_ports=int(not ports), endpoints=results)
         if results:
             statuses = {r['status'] for r in results}
