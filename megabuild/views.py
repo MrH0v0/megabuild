@@ -1,30 +1,76 @@
 """Clipped material, semantic and revision-difference projections."""
 
+from itertools import product
 import zlib
 
 import numpy as np
 from PIL import Image, ImageDraw
 
-from .audit import _Source
-from .renderer import _camera, native
+from .audit import _Source, _non_air_palette
+from .geometry import box_bounds
+from .renderer import _camera, _overlap_cells, native
 
 
-def occupied_bounds(world, box):
+def occupied_bounds(world, box, *, fallback_to_box=True):
     lo = hi = None
     for origin, ids, palette in _Source(world).sections(box):
-        points = (
-            np.argwhere(
-                np.asarray(
-                    [s not in ('minecraft:air', 'minecraft:cave_air', 'minecraft:void_air') for s in palette]
-                )[ids]
-            )
-            + origin
-        )
-        points = points[((points >= box[:3]) & (points <= box[3:])).all(1)]
-        if len(points):
-            lo = points.min(0) if lo is None else np.minimum(lo, points.min(0))
-            hi = points.max(0) if hi is None else np.maximum(hi, points.max(0))
-    return box if lo is None else np.concatenate((lo, hi)).tolist()
+        slices = _overlap_cells(origin, box)
+        occupied = _non_air_palette(tuple(palette))[ids[slices]]
+        if occupied.any():
+            axes = [np.flatnonzero(occupied.any(axis=other)) for other in ((1, 2), (0, 2), (0, 1))]
+            start = np.array(origin) + [s.start for s in slices]
+            lower, upper = start + [a[0] for a in axes], start + [a[-1] for a in axes]
+            lo = lower if lo is None else np.minimum(lo, lower)
+            hi = upper if hi is None else np.maximum(hi, upper)
+    if lo is None:
+        return box if fallback_to_box else None
+    return np.concatenate((lo, hi)).tolist()
+
+
+def target_bounds(target, nodes):
+    if isinstance(target, str):
+        for node in nodes:
+            if node['id'] == target:
+                return box_bounds(node['bbox'])
+        raise ValueError(f'Unknown view target {target!r}')
+    return box_bounds(target)
+
+
+def check_framing(camera, viewport, target_bounds, target_label=None):
+    """Project the outer faces of an inclusive block box into a half-open viewport."""
+    if target_bounds is None:
+        return None
+    width, height = viewport
+    if any(type(n) != int or n < 1 for n in viewport):
+        raise ValueError('Expected positive integer viewport width and height')
+    bounds = box_bounds(target_bounds)
+    eye, forward, right, up, spread, _ = _camera(camera)
+    focal = width / (2 * spread)
+    outside = []
+    clipped = set()
+    for corner in product(*[(lo, hi + 1) for lo, hi in zip(bounds[:3], bounds[3:])]):
+        offset = corner - eye
+        depth = offset @ forward
+        if depth <= 0:
+            sides, pixel = ['behind'], None
+        else:
+            # Pixel edges are integers; remove roundoff at exact viewport boundaries.
+            x = round(float(width / 2 + focal * (offset @ right) / depth), 12)
+            y = round(float(height / 2 - focal * (offset @ up) / depth), 12)
+            pixel = [x, y]
+            sides = [s for s, hit in (('top', y < 0), ('bottom', y >= height),
+                                      ('left', x < 0), ('right', x >= width)) if hit]
+        if sides:
+            clipped.update(sides)
+            outside.append(dict(world_xyz=list(corner), pixel=pixel, sides=sides))
+    if not outside:
+        return None
+    warning = dict(kind='framing_warning', target_bounds=list(bounds), out_of_frame_corners=outside,
+                   clipped_sides=[s for s in ('top', 'bottom', 'left', 'right', 'behind') if s in clipped],
+                   hint='建议使用 frame_target 或后撤机位避免主体被裁切')
+    if target_label is not None:
+        warning['target_label'] = target_label
+    return warning
 
 
 def auto_frame(bounds, width, height, azimuth=135, elevation=24, margin=0.12, fov=50):

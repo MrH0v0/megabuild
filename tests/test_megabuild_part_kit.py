@@ -6,10 +6,11 @@ import numpy as np
 import pytest
 
 from megabuild import mcp_server, scene
-from megabuild.anvil import AIR, UNSET, GeometryReader
+from megabuild.anvil import AIR, MAX_Y, MIN_Y, UNSET, GeometryReader, Palette
 from megabuild.geometry import VoxelPatch
 from megabuild.inspect import layer_sections
-from megabuild.part_kit import assemble_part, extract_part, trial_fit_part
+from megabuild.part_kit import assemble_part, extract_part, fit_from_dict, trial_fit_part
+from megabuild.prefab import voxel_recipe
 
 
 def stage(store, name, patch, nodes=(), **description):
@@ -34,6 +35,41 @@ def sparse_layer(store, name):
                     for x, y, z in np.argwhere(ids != UNSET):
                         cells[cx * 16 + x, sy * 16 + y, cz * 16 + z] = states[ids[x, y, z]]
         return cells
+
+
+@pytest.mark.parametrize('strategy,expected', [
+    ('overwrite', ['stone', 'tuff', 'calcite', 'bricks', 'bricks']),
+    ('keep_solid', ['bricks', 'tuff', 'calcite', 'bricks', 'bricks']),
+    ('carve_air', ['stone', 'tuff', 'calcite', 'air', 'bricks']),
+])
+@pytest.mark.parametrize('height', [MIN_Y, MAX_Y])
+def test_translated_write_and_merge_across_palettes(strategy, expected, height):
+    source = VoxelPatch(Palette(['tuff', 'stone', 'calcite']))
+    ids = np.array([2, 1, 3, 0, UNSET], dtype=np.uint16).reshape(5, 1, 1)
+    source.write((0, 7, 0), ids, 'carve_air')
+    for op in ('write', 'merge'):
+        target = VoxelPatch(Palette(['stone', 'tuff']))
+        target.put(14, height, -1, 'bricks')
+        target.paint((17, height, -1, 18, height, -1), 'bricks')
+        if op == 'write':
+            target.write((14, height, -1), ids, strategy, source_palette=source.palette)
+        else:
+            target.merge(source, offset=(14, height - 7, -1), strategy=strategy)
+        assert [target.state(x, height, -1) for x in range(14, 19)] == [
+            'minecraft:' + name for name in expected]
+
+
+def test_invalid_source_index_cannot_be_interpreted_in_larger_destination_palette():
+    source = VoxelPatch(Palette(['stone']))
+    source.put(0, 0, 0, 'stone')
+    source._section((1, 0, 0))[0, 0, 0] = 2
+    target = VoxelPatch(Palette(['stone', 'tuff']))
+    with pytest.raises(ValueError, match='outside its palette'):
+        target.write((15, 0, 0), np.array([1, 2], np.uint16).reshape(2, 1, 1),
+                     source_palette=source.palette)
+    with pytest.raises(ValueError, match='outside its palette'):
+        target.merge(source)
+    assert target.bounds() is None
 
 
 @pytest.fixture
@@ -125,6 +161,40 @@ def test_core_delta_preserves_sparse_layer_siblings_and_scene(slope):
     site = json.loads((slope.database.parent / 'site.json').read_text(encoding='utf-8'))
     assert site['terrain_layers']['20_parts'] == {'seed': 19}
     assert site['features']['20_parts'] == [{'kind': 'facade'}]
+
+
+def test_swapped_palette_ids_and_new_state_in_trial_and_published_world(slope):
+    kit = extract_part(slope, 'arc')
+    baseline = kit.export_patch().palette
+    stone, bricks = baseline.id('stone'), baseline.id('stone_bricks')
+    swapped = list(baseline.states)
+    swapped[stone], swapped[bricks] = swapped[bricks], swapped[stone]
+    edits = VoxelPatch(Palette(swapped))
+    assert edits.palette[stone] == baseline[bricks] and edits.palette[bricks] == baseline[stone]
+    edits.put(*kit.to_local((-4, 0, -3)), 'stone')  # Read-only terrain, unchanged.
+    edits.put(*kit.to_local((-5, 1, -3)), 'stone_bricks')
+    changes = {(-4, 2, -3): 'minecraft:calcite', (-3, 4, -2): AIR}
+    for xyz, state in changes.items():
+        edits.put(*kit.to_local(xyz), state)
+    packet = kit.to_dict()
+    portable = fit_from_dict(slope, packet, voxel_recipe(edits)['voxels'])
+    assert portable['passed'] and {tuple(row[:3]): row[3] for row in portable['delta']} == changes
+    before = sparse_layer(slope, '20_parts')
+    assert trial_fit_part(slope, kit, edits)['delta'] == changes
+    assert assemble_part(slope, kit, edits)['delta'] == changes
+    assert sparse_layer(slope, '20_parts') == before | changes
+    reader = GeometryReader(str(slope.world.world))
+    assert {p: reader.block(*p) for p in changes} == changes
+
+
+def test_invalid_edit_index_is_rejected_before_publication(slope):
+    kit = extract_part(slope, 'arc')
+    edits = VoxelPatch()
+    edits._section((0, 0, 0))[0, 1, 0] = len(edits.palette)
+    for operation in (trial_fit_part, assemble_part):
+        with pytest.raises(ValueError, match='outside its palette'):
+            operation(slope, kit, edits)
+    assert slope.check_published() == kit.base_revision
 
 
 @pytest.mark.parametrize(('reason', 'xyz', 'state'), [

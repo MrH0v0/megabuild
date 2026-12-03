@@ -12,7 +12,7 @@ from . import scene
 from .access import _roads, _surface, check_endpoint_access, check_roadway_airspace
 from .anvil import AIR, MAX_Y, MIN_Y, SECTION_SHAPE, UNSET, GeometryReader, canonical_state, worldfiles
 from .evidence import node_airspace_spec, node_endpoint_spec
-from .geometry import VoxelPatch, section_boxes
+from .geometry import VoxelPatch, _check_palette_indices, section_boxes
 from .inspect import layer_sections
 from .prefab import _coordinates, patch_from_voxels, voxel_recipe
 from .walk import solid_block
@@ -109,7 +109,7 @@ def _capture(store, db, revision, node_id, halo, road_surfaces):
     local_box = tuple(n - origin[i % 3] for i, n in enumerate(box))
     ids, states = GeometryReader(str(store.world.world)).box(*box)
     snapshot = VoxelPatch()
-    table = np.array([snapshot.palette.intern(s) for s in states], dtype=np.uint16)
+    table = np.array([snapshot.palette.id(s) for s in states], dtype=np.uint16)
     for key, local, clipped in section_boxes(local_box):
         source = tuple(slice(clipped[i] - local_box[i], clipped[i + 3] - local_box[i] + 1)
                        for i in range(3))
@@ -132,16 +132,20 @@ def _changes(kit, edited):
     snapshot = kit._snapshot
     states = {s: i for i, s in enumerate(snapshot.palette.states)}
     remap = np.full(UNSET + 1, -1, dtype=np.int32)
-    remap[:len(edited.palette)] = [states.get(s, -1) for s in edited.palette.states]
+    edited_states = [canonical_state(state) for state in edited.palette.states]
+    remap[:len(edited.palette)] = [states.get(s, -1) for s in edited_states]
     changes = {}
-    for key, ids in edited.sections.items():
+    for section in edited:
+        key = (section.cx, section.sy, section.cz)
+        ids = section.ids
+        _check_palette_indices(ids, edited.palette)
         mask = ids != UNSET
         if key in snapshot.sections:
             mask &= remap[ids] != snapshot.sections[key]
         start = kit.to_world(tuple(k * 16 for k in key))
         for offset in np.argwhere(mask):
             xyz = tuple(int(d) + v for d, v in zip(offset, start))
-            changes[xyz] = edited.palette[int(ids[tuple(offset)])]
+            changes[xyz] = edited_states[ids[tuple(offset)]]
     return changes
 
 

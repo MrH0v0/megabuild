@@ -29,6 +29,11 @@ def section_boxes(bounds):
         yield key, tuple(slice(a - b, c - b + 1) for a, b, c in zip(lo, start, hi)), lo + hi
 
 
+def _check_palette_indices(blocks, palette):
+    if np.any((blocks != UNSET) & (blocks >= len(palette))):
+        raise ValueError('Patch references a state outside its palette')
+
+
 class VoxelPatch:
     """Mutable sparse asset patch. Air explicitly cuts geometry and UNSET preserves it."""
 
@@ -72,30 +77,65 @@ class VoxelPatch:
                 np.copyto(self._section(key)[local], index, where=mask)
         return self
 
-    def write(self, origin, blocks, strategy='overwrite'):
-        """Apply one at-most-section-sized array using this patch's palette."""
+    def _state_table(self, source):
+        if source is None or source is self.palette:
+            return None
+        table = np.full(UNSET + 1, UNSET, dtype=np.uint16)
+        table[:len(source)] = [self.palette.id(state) for state in source.states]
+        return table
+
+    @staticmethod
+    def _check_strategy(strategy):
         if strategy not in ('overwrite', 'keep_solid', 'carve_air'):
             raise ValueError(f'Unknown patch conflict strategy {strategy!r}')
+
+    def write(self, origin, blocks, strategy='overwrite', *, source_palette=None):
+        """Apply one at-most-section-sized array, translating source state IDs if supplied."""
+        self._check_strategy(strategy)
         if blocks.ndim != 3 or blocks.dtype != np.uint16 or any(not 1 <= n <= 16 for n in blocks.shape):
             raise ValueError('Patch writes require a section-sized uint16 array')
         origin = tuple(origin)
         bounds = box_bounds((*origin, *(v + n - 1 for v, n in zip(origin, blocks.shape))))
         block_y(bounds[1])
         block_y(bounds[4])
+        _check_palette_indices(blocks, self.palette if source_palette is None else source_palette)
+        table = self._state_table(source_palette)
+        self._write_blocks(bounds, table[blocks] if table is not None else blocks, strategy)
+
+    def _write_blocks(self, bounds, blocks, strategy):
         for key, local, cropped in section_boxes(bounds):
             portion = blocks[tuple(slice(a - base, b - base + 1)
-                                   for a, b, base in zip(cropped[:3], cropped[3:], origin))]
+                                   for a, b, base in zip(cropped[:3], cropped[3:], bounds[:3]))]
             mask = portion != UNSET
             if strategy != 'carve_air':
                 mask &= portion != 0
             if not mask.any():
                 continue
-            if int(portion[mask].max()) >= len(self.palette):
-                raise ValueError('Patch references a state outside its palette')
             target = self._section(key)[local]
             if strategy == 'keep_solid':
                 mask &= (target == 0) | (target == UNSET)
             np.copyto(target, portion, where=mask)
+
+    def merge(self, other, *, offset=(0, 0, 0), strategy='overwrite'):
+        """Translate and combine explicit voxels using the same conflict rules as write."""
+        self._check_strategy(strategy)
+        dx, dy, dz = offset
+        writes = []
+        for section in other:
+            ids = section.ids
+            _check_palette_indices(ids, other.palette)
+            levels = np.flatnonzero((ids != UNSET).any(axis=(0, 2)))
+            if not levels.size:
+                continue
+            first, last = int(levels[0]), int(levels[-1])
+            x, y, z = section.cx * 16 + dx, section.sy * 16 + dy, section.cz * 16 + dz
+            bounds = box_bounds((x, block_y(y + first), z, x + 15, block_y(y + last), z + 15))
+            blocks = ids[:, first:last + 1, :]
+            writes.append((bounds, blocks.copy() if other is self else blocks))
+        table = self._state_table(other.palette)
+        for bounds, blocks in writes:
+            self._write_blocks(bounds, table[blocks] if table is not None else blocks, strategy)
+        return self
 
     def support(self, x, y, z):
         self.supports[x, z] = min(y, self.supports.get((x, z), y))

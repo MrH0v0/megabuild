@@ -3,10 +3,10 @@
 from collections import Counter
 
 from .anvil import MAX_Y
-from .evidence import CoverageSummary, SkyPolicy, node_airspace_spec, node_endpoint_spec
+from .evidence import CoverageSummary, SkyPolicy, _integer, node_airspace_spec, node_endpoint_spec
 from .geometry import box_bounds
 from .scene import resolve_instance_candidates
-from .walk import find_endpoint_path, solid_block
+from .walk import _WalkMaterials, find_endpoint_path, solid_block
 
 
 def _roads(nodes):
@@ -16,11 +16,18 @@ def _roads(nodes):
 
 
 def _surface(source, road, road_surfaces, solid, bounds=None):
+    def is_solid(x, y, z):
+        return solid(source.state(x, y, z))
+
+    return _surface_cells(road, road_surfaces, is_solid, bounds)
+
+
+def _surface_cells(road, road_surfaces, is_solid, bounds=None):
     """Explicit masks describe curved/graded decks. A road bbox describes a rectangular deck."""
     if road_surfaces is not None and road['id'] in road_surfaces:
         for point in sorted(set(map(tuple, road_surfaces[road['id']]))):
             if (bounds is None or all(bounds[i] <= point[i] <= bounds[i + 3] for i in range(3))):
-                if solid(source.state(*point)):
+                if is_solid(*point):
                     yield point
         return
     x0, y0, z0, x1, y1, z1 = road['bbox']
@@ -30,7 +37,7 @@ def _surface(source, road, road_surfaces, solid, bounds=None):
     for x in range(x0, x1 + 1):
         for z in range(z0, z1 + 1):
             for y in range(y1, y0 - 1, -1):
-                if solid(source.state(x, y, z)):
+                if is_solid(x, y, z):
                     if bounds is None or bounds[1] <= y <= bounds[4]:
                         yield x, y, z
                     break
@@ -60,6 +67,7 @@ def check_roadway_airspace(source, nodes, *, road_surfaces=None, solid=solid_blo
     nodes = list(nodes)
     violations = []
     checked = permitted = affected = 0
+
     for road in _roads(nodes):
         spec = node_airspace_spec(road)
         allows_unnamed_cover = not spec.allowed_instances and spec.sky_policy in (SkyPolicy.PORTICO, SkyPolicy.ARCHWAY)
@@ -103,13 +111,14 @@ def check_roadway_airspace(source, nodes, *, road_surfaces=None, solid=solid_blo
                 affected_cells=affected, violations=violations)
 
 
-def check_endpoint_access(source, nodes, bounds, *, road_surfaces=None):
+def check_endpoint_access(source, nodes, bounds, *, road_surfaces=None, max_visited=200000):
     """Search from registered road cells in the local box to each declared functional endpoint.
 
     A purpose-only declaration uses its walk ports as goals. At least one walk port
     is expected per functional instance. Missing declarations and measured outcomes
     are independent: geometry can still reach a declared goal without a named port.
     """
+    _integer(max_visited, 'max_visited', 1)
     bounds = box_bounds(bounds)
     nodes = list(nodes)
     starts = None
@@ -123,9 +132,10 @@ def check_endpoint_access(source, nodes, bounds, *, road_surfaces=None):
         missing += int(not ports)
         goals = spec.expected_endpoints or ports
         if goals and starts is None:
+            materials = _WalkMaterials(source)
             starts = {p for road in _roads(nodes)
-                      for p in _surface(source, road, road_surfaces, solid_block, bounds)}
-        results = [dict(endpoint=goal, **find_endpoint_path(source, starts, goal, bounds))
+                      for p in _surface_cells(road, road_surfaces, materials.is_solid, bounds)}
+        results = [dict(endpoint=goal, **find_endpoint_path(materials, starts, goal, bounds, max_visited=max_visited))
                    for goal in goals] if starts else []
         entry = dict(instance_id=node['id'], purpose=spec.purpose, missing_ports=int(not ports), endpoints=results)
         if results:

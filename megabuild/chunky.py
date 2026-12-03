@@ -54,7 +54,7 @@ def write_scene(world, bounds, camera, path, *, width, height, spp=32, light=Non
     reader = mc.WorldReader(str(world))
     chunks = sorted(reader._allocated_chunks(bounds[0], bounds[2], bounds[3], bounds[5]))
     scene = {
-        'name': 'scene', 'sdfVersion': 10, 'width': width, 'height': height,
+        'name': 'scene', 'sdfVersion': 9, 'width': width, 'height': height,
         'yClipMin': bounds[1], 'yClipMax': bounds[4] + 1, 'yMin': bounds[1], 'yMax': bounds[4] + 1,
         'world': {'path': str(world), 'dimension': 'minecraft:overworld'}, 'chunkList': chunks,
         'camera': {
@@ -86,6 +86,37 @@ def _launch_args(jar):
         raise ValueError('CHUNKY_JAR must point to the installed chunky-core JAR')
     libraries = sorted(jar.parent.glob('*.jar'))
     return ['-cp', os.pathsep.join(str(p) for p in libraries), 'se.llbit.chunky.main.Chunky']
+
+
+def _image_problem(path, width, height):
+    if not path.is_file():
+        return 'Chunky did not write a PNG'
+    try:
+        with path.open('rb') as stream, Image.open(stream) as result:
+            if result.format != 'PNG':
+                return 'Chunky output was not a PNG'
+            if result.size != (width, height):
+                return 'Chunky output did not match the requested dimensions'
+            result.verify()
+            # Pillow stops at the IEND header without checking its trailing CRC.
+            stream.seek(-12, os.SEEK_END)
+            if stream.read() != b'\x00\x00\x00\x00IEND\xaeB\x60\x82':
+                return 'Chunky PNG is missing its complete end chunk'
+        with Image.open(path) as result:
+            rgb = np.asarray(result.convert('RGB'), dtype=np.int16)
+    except (OSError, SyntaxError, ValueError) as exc:
+        return f'Invalid Chunky PNG: {exc}'
+    dx = np.abs(np.diff(rgb, axis=1)).max(axis=2)
+    dy = np.abs(np.diff(rgb, axis=0)).max(axis=2)
+    if np.count_nonzero(dx > 24) + np.count_nonzero(dy > 24) < max(12, width * height // 4000):
+        return 'Chunky PNG did not show foreground edges beyond the sky gradient'
+    return None
+
+
+def _snapshot_order(path, spp):
+    sample_count = re.search(r'(\d+)$', path.stem)
+    return (path.name == f'scene-{spp}.png', bool(sample_count and int(sample_count[1]) == spp),
+            path.stat().st_mtime_ns, path.name)
 
 
 def render_chunky(world, bounds, camera, output_dir, *, java, client_jar, width=1600, height=900,
@@ -132,19 +163,17 @@ def render_chunky(world, bounds, camera, output_dir, *, java, client_jar, width=
                            output)
             if rendered.returncode != 0:
                 return status(False, f'Chunky render returned code {rendered.returncode}')
+            snapshots = (output_dir / 'snapshots').glob('*.png')
+            for snapshot in sorted(snapshots, key=lambda p: _snapshot_order(p, spp), reverse=True):
+                if _image_problem(snapshot, width, height) is None:
+                    worldfiles.atomic_write(image, snapshot.read_bytes())
+                    return status(True, f'Path traced from snapshot {snapshot.name}')
             snapped = run([*common, '-snapshot', 'scene', str(image)], output)
             if snapped.returncode != 0:
                 return status(False, f'Chunky snapshot returned code {snapped.returncode}')
-        if not image.is_file():
-            return status(False, 'Chunky did not write a PNG')
-        with Image.open(image) as result:
-            if result.size != (width, height):
-                return status(False, 'Chunky output did not match the requested dimensions')
-            rgb = np.asarray(result.convert('RGB'), dtype=np.int16)
-        dx = np.abs(np.diff(rgb, axis=1)).max(axis=2)
-        dy = np.abs(np.diff(rgb, axis=0)).max(axis=2)
-        if np.count_nonzero(dx > 24) + np.count_nonzero(dy > 24) < max(12, width * height // 4000):
-            return status(False, 'Chunky PNG did not show foreground edges beyond the sky gradient')
+        problem = _image_problem(image, width, height)
+        if problem:
+            return status(False, problem)
     except subprocess.TimeoutExpired:
         return status(False, f'Chunky CLI timed out after {timeout:g} seconds')
     except (OSError, ValueError, KeyError, BadZipFile) as exc:
