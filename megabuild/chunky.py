@@ -16,8 +16,12 @@ from PIL import Image
 from .anvil import mc, worldfiles
 from .geometry import box_bounds
 from .renderer import _camera
+import mc as lab_mc  # lab.configure imports the same source under this top-level name.
 
 DEFAULT_EXPOSURE = 0.79
+JAVA_DISCOVERY_ERRORS = (RuntimeError, OSError, mc.SetupError, lab_mc.SetupError)
+_MAIN = 'se.llbit.chunky.main.Chunky'
+_MAIN_CLASS = _MAIN.replace('.', '/') + '.class'
 
 
 def validate_exposure(value):
@@ -35,11 +39,50 @@ class ChunkyStatus:
     scene: str | None = None
 
 
+def _manifest(archive):
+    try:
+        data = archive.read('META-INF/MANIFEST.MF').decode('utf-8', errors='replace')
+    except KeyError:
+        return {}
+    main = data.replace('\r\n', '\n').partition('\n\n')[0].replace('\n ', '')
+    return {key.lower(): value.strip() for key, _, value in
+            (line.partition(':') for line in main.splitlines())}
+
+
+def _is_core(path):
+    try:
+        with ZipFile(path) as archive:
+            return _MAIN_CLASS in archive.NameToInfo or _manifest(archive).get('main-class') == _MAIN
+    except (OSError, BadZipFile):
+        return False
+
+
+def _version(value):
+    match = re.match(r'(\d+)\.(\d+)(?:\.(\d+))?(?=$|[.+-])', value)
+    return tuple(int(part or 0) for part in match.groups()) if match else None
+
+
 def _jar_version(path):
-    match = re.search(r'chunky-core-(\d+)\.(\d+)(?:\.(\d+))?', Path(path).name)
-    if not match:
-        return None
-    return tuple(int(part or 0) for part in match.groups())
+    path = Path(path)
+    values = []
+    try:
+        with ZipFile(path) as archive:
+            manifest = _manifest(archive)
+            values.extend(manifest[k] for k in ('implementation-version', 'specification-version', 'bundle-version')
+                          if k in manifest)
+            # Shaded dependencies can have their own, unrelated Maven versions.
+            properties = ['se/llbit/chunky/main/Version.properties', 'Version.properties']
+            properties.extend(name for name in archive.NameToInfo
+                              if re.fullmatch(r'META-INF/maven/[^/]+/(?:chunky-core|chunky)/pom\.properties', name))
+            for name in properties:
+                if name in archive.NameToInfo:
+                    data = archive.read(name).decode('utf-8', errors='replace')
+                    values.extend(re.findall(r'(?m)^[ \t]*version[ \t]*[=:][ \t]*([^\s]+)', data))
+    except (OSError, BadZipFile):
+        pass
+    if values:
+        return next((v for value in values if (v := _version(value)) is not None), None)
+    return _version(path.stem.removeprefix('chunky-core-')) if path.name.startswith('chunky-core-') else None
 
 
 def discover(root=None):
@@ -51,10 +94,11 @@ def discover(root=None):
     candidates = []
     tools_dir = base / 'tools' / 'chunky'
     if tools_dir.is_dir():
-        candidates.extend(tools_dir.rglob('chunky-core-*.jar'))
+        candidates.extend(tools_dir.rglob('*.jar'))
     audit_dir = base / 'mcserver' / 'megabuild-audit'
     if audit_dir.is_dir():
-        candidates.extend(audit_dir.glob('chunky-setup-*/settings/lib/chunky-core-*.jar'))
+        candidates.extend(audit_dir.glob('chunky-setup-*/settings/lib/*.jar'))
+    candidates = [p for p in candidates if p.name.lower().startswith('chunky-core') or _is_core(p)]
     if not candidates:
         return None
     candidates.sort(key=lambda p: (_jar_version(p) or (0, 0, 0), p.name), reverse=True)
@@ -97,12 +141,11 @@ def write_scene(world, bounds, camera, path, *, width, height, spp=32, light=Non
 
 
 def _launch_args(jar):
-    with ZipFile(jar) as archive:
-        data = archive.read('META-INF/MANIFEST.MF').decode('utf-8')
-    if 'Main-Class: se.llbit.chunky.main.Chunky' not in data:
+    if not _is_core(jar):
         raise ValueError('CHUNKY_JAR must point to the installed chunky-core JAR')
-    libraries = sorted(jar.parent.glob('*.jar'))
-    return ['-cp', os.pathsep.join(str(p) for p in libraries), 'se.llbit.chunky.main.Chunky']
+    libraries = [jar, *(p for p in sorted(jar.parent.glob('*.jar'))
+                        if p != jar and not p.name.lower().startswith('chunky-core') and not _is_core(p))]
+    return ['-cp', os.pathsep.join(str(p) for p in libraries), _MAIN]
 
 
 def _image_problem(path, width, height):
@@ -140,11 +183,19 @@ def render_chunky(world, bounds, camera, output_dir, *, java, client_jar, width=
                   spp=32, timeout=None, memory=None, light=None, jar=None, exposure=DEFAULT_EXPOSURE):
     exposure = validate_exposure(exposure)
     jar = discover() if jar is None else Path(jar).resolve()
+    jar_version = _jar_version(jar) if jar is not None else None
+    if (jar is not None and (jar_version is None or jar_version < (2, 5))
+            and (Path(world) / 'dimensions/minecraft/overworld/region').is_dir()):
+        version = '.'.join(map(str, jar_version)) if jar_version else 'unknown version'
+        return ChunkyStatus(False, f'{jar.name} ({version}): Minecraft 26.3 worlds require Chunky 2.5+')
+    try:
+        java = java() if callable(java) else java
+    except JAVA_DISCOVERY_ERRORS as exc:
+        return ChunkyStatus(False, f'Java unavailable: {exc}')
+    if not java or not str(java).strip():
+        return ChunkyStatus(False, 'Java unavailable: no executable configured')
     if jar is None:
         return ChunkyStatus(False, 'chunky-core not found in CHUNKY_JAR or tools/chunky')
-    jar_version = _jar_version(jar)
-    if jar_version is not None and jar_version < (2, 5) and (Path(world) / 'dimensions' / 'minecraft' / 'overworld' / 'region').is_dir():
-        return ChunkyStatus(False, f'Chunky {jar.name} does not support Minecraft 26.3 worlds; install Chunky 2.5+ or set CHUNKY_JAR')
     sdf_version = 10 if jar_version is not None and jar_version >= (2, 5) else 9
     output_dir = Path(output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=False)
