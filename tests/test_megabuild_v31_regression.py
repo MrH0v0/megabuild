@@ -159,7 +159,7 @@ def test_chunky_final_reuses_snapshot_and_reports_same_crop(worksite, monkeypatc
     api.layer_commit(worksite.name, blockout=[dict(id='tower', kind='tower', bbox=TOWER)])
     core = worksite / 'chunky-core.jar'
     with ZipFile(core, 'w') as jar:
-        jar.writestr('META-INF/MANIFEST.MF', 'Main-Class: se.llbit.chunky.main.Chunky\n')
+        jar.writestr('META-INF/MANIFEST.MF', 'Main-Class: se.llbit.chunky.main.Chunky\nImplementation-Version: 2.5.0\n')
     monkeypatch.setenv('CHUNKY_JAR', str(core))
     monkeypatch.setattr(mcp_server, 'lab_config', lambda: SimpleNamespace(java=lambda: 'java', CLIENT_JAR=core))
     calls = []
