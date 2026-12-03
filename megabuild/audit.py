@@ -4,12 +4,14 @@ from __future__ import annotations
 from collections import Counter, defaultdict, OrderedDict
 from collections.abc import Sequence
 from functools import lru_cache
-from itertools import product
+from heapq import nsmallest
+from itertools import groupby, product
 import math
 
 import numpy as np
 
 from .anvil import AIR, MIN_Y, MAX_Y, UNSET, mc
+from .evidence import _integer
 from .urban import masked_land_use
 from .verify import delivery_evidence
 from .walk import land_use_summary, walk_graph
@@ -189,8 +191,10 @@ class _Source:
                     yield tuple(k * 16 for k in key), np.where(ids == UNSET, 0, ids), self.patch.palette.states
             return
         chunks = sorted(self.world._allocated_chunks(x0, z0, x1, z1), key=lambda p: (p[1], p[0]))
-        for origin, ids, palette in self.world._box_sections(*bounds, retain_chunks=False, chunks=chunks):
-            yield origin, ids, palette
+        sections = self.world._box_sections(*bounds, retain_chunks=False, chunks=chunks)
+        # NBT section list order is not guaranteed. Keep one chunk in ascending Y order.
+        for _, column in groupby(sections, key=lambda row: (row[0][0], row[0][2])):
+            yield from sorted(column, key=lambda row: row[0][1])
 
     def state(self, x, y, z):
         if self.patch is not None:
@@ -604,11 +608,96 @@ def _features(source, features, structural):
     return errors
 
 
+class _Overhangs:
+    """Carry 16x16 support heights up each chunk, retaining only eligible underside cells."""
+
+    def __init__(self, floor, min_depth, terrain, nodes, features):
+        self.floor, self.min_depth, self.terrain = floor, min_depth, terrain
+        self.tile = None
+        self.cells = {}
+        self.node_boxes = []
+        self.arch_columns = defaultdict(list)
+        for node in nodes:
+            shape = node.get('meta', {}).get('blockout_shape', node.get('blockout_shape', {}))
+            shape_type = shape.get('type', shape.get('kind')) if isinstance(shape, dict) else shape
+            if node['kind'] in ('bridge', 'arch'):
+                self.node_boxes.append(node['bbox'])
+            clearances = list(node.get('clearances', ()))
+            if shape_type in ('arch_void', 'negative_space'):
+                clearances.append(node['bbox'])
+            for x, y, z, x1, y1, z1 in clearances:
+                self.node_boxes.append((x, y, z, x1, y1 + 1, z1))
+        for feature in features:
+            if feature['kind'] == 'arch':
+                for (x, y, z), (_, y1, _) in feature.get('clearance_spans', ()):
+                    self.arch_columns[x >> 4, z >> 4].append((x, y, z, x, y1 + 1, z))
+                for x, y, z in feature.get('cells', ()):
+                    self.arch_columns[x >> 4, z >> 4].append((x, y, z, x, y + 1, z))
+
+    def add(self, occupied, origin):
+        ox, oy, oz = origin
+        if self.tile != (ox, oz):
+            self.tile = ox, oz
+            self.support = np.full((16, 16), self.floor - 1, dtype=np.int16)
+            self.exemptions = [b for b in self.node_boxes
+                               if b[0] <= ox + 15 and b[3] >= ox and b[2] <= oz + 15 and b[5] >= oz]
+            self.exemptions.extend(self.arch_columns.get((ox >> 4, oz >> 4), ()))
+        heights = np.arange(oy, oy + 16, dtype=np.int16)[None, :, None]
+        highest = np.maximum.accumulate(np.where(occupied, heights, self.support[:, None, :]), axis=1)
+        depth = heights - np.concatenate((self.support[:, None, :], highest[:, :-1, :]), axis=1) - 1
+        self.support = highest[:, -1, :].copy()
+        candidates = occupied & (depth >= self.min_depth)
+        if not candidates.any():
+            return
+        section = (*origin, ox + 15, oy + 15, oz + 15)
+        for box in self.exemptions:
+            common = _intersection(section, box)
+            if common:
+                candidates[tuple(slice(common[i] - o, common[i + 3] - o + 1)
+                                 for i, o in enumerate(origin))] = False
+        for x, y, z in zip(*np.nonzero(candidates)):
+            gap = int(depth[x, y, z])
+            point = ox + int(x), oy + int(y), oz + int(z)
+            if self.terrain is not None:
+                ground = self.terrain.ground_at(point[0], point[2])
+                if ground is not None:
+                    gap = min(gap, point[1] - ground - 1)
+            if gap >= self.min_depth:
+                self.cells[point] = gap
+
+    def clusters(self, min_area):
+        while self.cells:
+            seed, deepest = self.cells.popitem()
+            stack = [seed]
+            low, high = list(seed), list(seed)
+            area = 0
+            while stack:
+                point = stack.pop()
+                x, y, z = point
+                area += 1
+                for i, v in enumerate(point):
+                    low[i] = min(low[i], v)
+                    high[i] = max(high[i], v)
+                for nx, nz in ((x - 1, z), (x + 1, z), (x, z - 1), (x, z + 1)):
+                    for ny in (y - 1, y, y + 1):
+                        neighbor = nx, ny, nz
+                        gap = self.cells.pop(neighbor, None)
+                        if gap is not None:
+                            deepest = max(deepest, gap)
+                            stack.append(neighbor)
+            if area >= min_area:
+                yield area, deepest, low + high
+
+
 def audit(source, bounds, *, site=None, terrain=None, support_y=None, intents=(), features=None,
           connectivity=6, decorations=DECORATIONS, facade_span=24, nodes=(), overlaps=(), walk_mask=(), headroom=4,
-          road_surfaces=None, search_bounds=None, land_use_masks=None, visibility_reports=()):
+          road_surfaces=None, search_bounds=None, land_use_masks=None, visibility_reports=(),
+          min_cavity_depth=6, min_overhang_area=64, max_overhang_warnings=30):
     """Audit built geometry and proposed bounds. The source is never opened for writing."""
     bounds = box_bounds(bounds)
+    _integer(min_cavity_depth, 'min_cavity_depth', 1)
+    _integer(min_overhang_area, 'min_overhang_area', 1)
+    _integer(max_overhang_warnings, 'max_overhang_warnings', 0)
     if connectivity not in (6, 26):
         raise ValueError('Connectivity must be 6 or 26')
     if facade_span is not None and facade_span < 4:
@@ -638,6 +727,10 @@ def audit(source, bounds, *, site=None, terrain=None, support_y=None, intents=()
     occupied_bounds = None
     occupied_chunks = set()
     nodes = list(nodes)
+    if features is None:
+        features = source.patch.features if source.patch is not None else ()
+    features = list(features)
+    overhangs = _Overhangs(scan[1], min_cavity_depth, terrain, nodes, features) if max_overhang_warnings else None
     surfaces = {}
     top_types = {}
     for origin, ids, palette in source.sections(scan):
@@ -688,6 +781,8 @@ def audit(source, bounds, *, site=None, terrain=None, support_y=None, intents=()
         if occupied.any():
             n_structural += int(occupied.sum())
             groups.add(occupied, origin)
+            if overhangs is not None:
+                overhangs.add(occupied, origin)
         if facades is not None:
             facades.add(ids, origin, palette)
     if outside_groups is not None:
@@ -702,9 +797,6 @@ def audit(source, bounds, *, site=None, terrain=None, support_y=None, intents=()
         if not grounded:
             errors.append(_finding('floating_component', box, voxel_count=count,
                                    gap_to_ground=source.gap(foot, scan[1], terrain, structural)))
-    if features is None:
-        features = source.patch.features if source.patch is not None else ()
-    features = list(features)
     errors.extend(_features(source, features, structural))
     graph, route_errors = walk_graph(
         source, nodes, features, structural, _finding, mask=walk_mask, headroom=headroom
@@ -738,6 +830,11 @@ def audit(source, bounds, *, site=None, terrain=None, support_y=None, intents=()
                                        top_types, land_use_masks, road_surfaces)
     errors.sort(key=lambda finding: (finding['kind'], finding['bbox']))
     warnings = facades.findings(facade_span) if facades is not None else []
+    if overhangs is not None:
+        largest = nsmallest(max_overhang_warnings, overhangs.clusters(min_overhang_area),
+                            key=lambda c: (-c[0], -c[1], c[2]))
+        warnings.extend(_finding('unsupported_overhang', box, area=area, max_cavity_depth=depth)
+                        for area, depth, box in largest)
     coverage, exposed = facades.coverage(facade_span) if facades is not None else ({}, [])
     warnings.extend(exposed)
     if use['roof_share'] > 0.65 and use['public_realm_share'] < 0.15:

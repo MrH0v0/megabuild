@@ -78,12 +78,17 @@ class Probe:
 
         return check_endpoint_access(self, nodes(self.db), bounds or self.bounds, road_surfaces=road_surfaces)
 
-    def validate_camera(self, camera, viewport=None, camera_mode=None):
-        from .views import validate_camera
+    def validate_camera(self, camera, viewport=None, camera_mode=None, target=None):
+        from .scene import nodes
+        from .views import check_framing, occupied_bounds, target_bounds, validate_camera
 
         viewport = viewport or camera.get('viewport', (96, 54))
         validate_camera(self, camera, *viewport, camera_mode=camera_mode)
-        return dict(valid=True)
+        occupied = occupied_bounds(self.reader, self.bounds, fallback_to_box=False)
+        bounds = occupied if target is None else target_bounds(target, nodes(self.db))
+        warning = check_framing(camera, viewport, bounds if occupied is not None else None,
+                                target if isinstance(target, str) else None)
+        return dict(valid=True, framing_warning=warning)
 
     def inspect_pixel(self, camera, pixel, **options):
         from .visibility import inspect_pixel
