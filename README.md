@@ -16,7 +16,7 @@ An offline Minecraft city and monument workbench for AI agents.
 
 <sub>曦门圣城 Thalassa · MegaBuild 导出世界渲染</sub>
 
-[**宣传页**](https://mrh0v0.github.io/megabuild/) · [建造手册](docs/MEGABUILD-HANDOFF.md) · [快速上手](#快速上手) · [版本发布](https://github.com/MrH0v0/megabuild/releases/latest)
+[建造手册](docs/MEGABUILD-HANDOFF.md) · [快速上手](#快速上手) · [版本发布](https://github.com/MrH0v0/megabuild/releases/latest)
 
 </div>
 
@@ -55,6 +55,7 @@ python -m pip install -r requirements.txt
 
 - [MegaBuild v3.2.0 版本说明](docs/releases/v3.2.0.md)
 - [MegaBuild 建造手册与 MCP 工具速查](docs/MEGABUILD-HANDOFF.md)
+- [宣传页源码](docs/index.html)
 - [实时 Minecraft Builder MCP 手册](README.live.md) · [Русский](README.ru.md)
 - [上游 Minecraft Builder MCP](https://github.com/3-03/minecraft-builder-mcp) · [MIT License](LICENSE)
 
