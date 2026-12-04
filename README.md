@@ -1,221 +1,61 @@
 <div align="center">
 
-# Minecraft Builder MCP
+<img src="docs/megabuild-site/icon.png" width="60" height="60" alt="">
 
-**Let Claude or Codex build in your Minecraft world — live, while you watch.**
+# MegaBuild · 宏伟巨筑
 
-[![tests](https://github.com/3-03/minecraft-builder-mcp/actions/workflows/tests.yml/badge.svg)](https://github.com/3-03/minecraft-builder-mcp/actions/workflows/tests.yml)
-![Minecraft Java 26.x](https://img.shields.io/badge/Minecraft-Java%2026.x-62B47A)
-![MCP](https://img.shields.io/badge/MCP-stdio-7B61FF)
-![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB)
-![no deps](https://img.shields.io/badge/deps-numpy%20%2B%20Pillow-lightgrey)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+**把建筑蓝图变成可走进的 Minecraft 城市。**<br>
+An offline Minecraft city and monument workbench for AI agents.
 
-**English** · [Русский](README.ru.md)
+[![Release](https://img.shields.io/github/v/release/MrH0v0/megabuild?color=5879c6)](https://github.com/MrH0v0/megabuild/releases/latest)
+![Minecraft Java 26.3](https://img.shields.io/badge/Minecraft%20Java-26.3-397854)
+![MCP stdio](https://img.shields.io/badge/MCP-stdio-6d58a8)
+[![License: MIT](https://img.shields.io/badge/License-MIT-345577)](LICENSE)
 
-<img src="docs/demo.gif" width="760" alt="An AI builds a lighthouse through MCP, step by step">
+<img src="docs/megabuild-site/cover.jpg" width="1060" alt="曦门圣城的长桥、山间城郭与石砌主拱">
 
-<sub>Every frame above is a real MCP tool call on a real Minecraft 26.3 server.</sub>
+<sub>曦门圣城 Thalassa · MegaBuild 导出世界渲染</sub>
+
+[**宣传页**](https://mrh0v0.github.io/megabuild/) · [建造手册](docs/MEGABUILD-HANDOFF.md) · [快速上手](#快速上手) · [版本发布](https://github.com/MrH0v0/megabuild/releases/latest)
 
 </div>
 
----
+## 从参考图到可游玩存档
 
-You say *"build a lighthouse on that little island"* — the AI calls `fill` / `place_blocks`, the
-blocks appear in your game, the AI renders a picture to check its own work, and fixes what looks off.
-It can also **write minigames as datapacks** and hot-reload them while you play, then hand the world
-back to you for **Realms**.
+MegaBuild 为 AI Agent 提供一套离线建造流程，适合大城市、纪念建筑和随地形展开的工程。它把规划、施工、渲染和返工连到同一个能回读的 Minecraft 世界。
 
-- 🧱 **Builds fast** — server commands via RCON, thousands of blocks per call (not a bot placing blocks one by one)
-- 👀 **Sees the world** — reads blocks from the world files and renders textured previews so the AI can check its work
-- 🏗️ **Whole buildings in one call** — draw it as ASCII layers (`build_layers`); huge procedural terrain via scripts
-- 🎯 **Knows where you look** — "put it *here*" works: position, facing and the block under your crosshair
-- 🎮 **Writes minigames** — datapack functions with `/reload`, errors read back from the log
-- 🌍 **Realms-ready** — export the world to singleplayer, upload to Realms
-- 🔌 **Zero setup** — runs the server from your installed game, auto-detects Java and version; no downloads, no mods
-- 🤝 **Claude Code, Claude Desktop and Codex** — one `python install.py`
+| 阶段 | 可以做什么 |
+| --- | --- |
+| 定标与规划 | 把体素线框叠到参考图上检查尺度。参数化白模可提前留出道路、拱洞和净空。 |
+| 逐件施工 | 把单个构件取到局部坐标中编辑。试装检查保护范围、碰撞及支撑，通过后再并回活动图层。 |
+| 审图与返工 | 用街面视角、顶视图和剖面检查同一场景，从渲染像素追到方块、图层和候选构件。 |
+| 验收与导出 | 审计越界、浮空、道路净空和已登记的功能终点。原版服务端冷启并回读抽样方块后导出存档。 |
 
-## Bundled map: Sky Gardens
+## 曦门圣城 · Thalassa
 
-A procedurally generated floating-island lobby comes with the repo and loads on first start —
-a giant tree plaza with four themed islands linked by rope bridges, above a sea of clouds.
+工程示例的城址跨度为 **1,116 × 1,274 格**，导出存档包含 **123,987,749 个非空气方块**，分布于 **3,758 个含方块区块**。
 
-<img src="docs/hero.png" alt="Sky Gardens map overview">
+| [街面渲染](docs/megabuild-site/street.webp) | [顶面语义图](docs/megabuild-site/blueprint.webp) |
+| --- | --- |
+| <img src="docs/megabuild-site/street.webp" width="420" alt="登山长街的玩家视角"> | <img src="docs/megabuild-site/blueprint.webp" width="308" alt="同一座城的顶面语义图"> |
 
-<img src="docs/islands.png" alt="Cherry Grove, Frost Peak, Oasis and Volcano islands">
+## 快速上手
 
-<details>
-<summary>Lobby close-up</summary>
+准备 Python 3.10+ 和支持 stdio MCP 的客户端。
 
-<img src="docs/lobby.png" alt="Central lobby with the giant tree, waterfall and bridges">
-</details>
-
-## How it works
-
-```
- you: "build a bridge here"      AI calls a tool         this MCP server         Minecraft server
- ───────────────────────────▶   fill(...)        ───▶   (mcp_minecraft)  ─RCON─▶ on your computer
-                                                                                       │
- you see the bridge appear in-game (Multiplayer → localhost)  ◀─────────────────────────┘
+```sh
+git clone https://github.com/MrH0v0/megabuild.git
+cd megabuild
+python -m pip install -r requirements.txt
 ```
 
-- **MCP** (Model Context Protocol) gives the AI tools — "place blocks", "where is the player",
-  "render this area".
-- The **Minecraft server** is started from the game you already have installed (the client jar ships
-  the dedicated server). It listens on `127.0.0.1` only.
-- **RCON** is the server's remote console: the AI runs the same commands you would type in chat.
+在客户端登记名为 `megabuild` 的 stdio 服务。将工作目录设为仓库根目录，启动命令为 `python lab/lab.py mega-mcp`。连接后，用 `mega_world_init` 定义场地，再按[建造手册](docs/MEGABUILD-HANDOFF.md)完成定标、施工和验收。原版冷启需要 Minecraft Java 26.3 服务端 JAR 与 Java 25。
 
-## Requirements
+## 项目资料
 
-1. **Minecraft Java Edition** (official launcher). Launch the version you want **once** — that
-   downloads the game files and the right Java. The newest installed release is used by default
-   (Sky Gardens is made for **26.3**).
-2. **Python 3.10+** ([python.org](https://www.python.org/downloads/); on Windows tick *Add Python to PATH*).
-3. One of: **Claude Code**, **Claude Desktop**, or **Codex**.
+- [MegaBuild v3.2.0 版本说明](docs/releases/v3.2.0.md)
+- [MegaBuild 建造手册与 MCP 工具速查](docs/MEGABUILD-HANDOFF.md)
+- [实时 Minecraft Builder MCP 手册](README.live.md) · [Русский](README.ru.md)
+- [上游 Minecraft Builder MCP](https://github.com/3-03/minecraft-builder-mcp) · [MIT License](LICENSE)
 
-## Install
-
-```bash
-git clone https://github.com/3-03/minecraft-builder-mcp.git
-```
-
-```bash
-cd minecraft-builder-mcp
-```
-
-```bash
-python install.py
-```
-
-`install.py` installs numpy + Pillow and registers the `minecraft` MCP server in every client it finds:
-
-| Client | What happens |
-|---|---|
-| **Claude Code** | nothing needed — open Claude Code **in this folder**, `.mcp.json` is picked up; approve `minecraft` |
-| **Codex** | added to `~/.codex/config.toml` (with a longer tool timeout for the first server start) |
-| **Claude Desktop** | added to `claude_desktop_config.json` — restart the app |
-
-Config files are backed up first (`*.bak-<date>`). Only one client: `--codex` / `--claude-desktop`.
-Show the config without changing anything: `python install.py --print`. Moved the folder? Run it again.
-
-<details>
-<summary>Manual setup</summary>
-
-Codex:
-
-```bash
-codex mcp add minecraft --env PYTHONIOENCODING=utf-8 -- python /path/to/repo/mcp_minecraft/mcp_server.py
-```
-
-then add `tool_timeout_sec = 300` under `[mcp_servers.minecraft]` in `~/.codex/config.toml`.
-
-Claude Code, available in every project:
-
-```bash
-claude mcp add minecraft --scope user -- python /path/to/repo/mcp_minecraft/mcp_server.py
-```
-
-On macOS/Linux use `python3` if `python` is not found (also in `.mcp.json`).
-</details>
-
-## Use
-
-1. Ask: **"start the Minecraft server"**. On first start the Sky Gardens map is loaded.
-2. In Minecraft (same version): **Multiplayer → Direct Connection → `localhost`**.
-3. Talk to it:
-   - *"what am I looking at?"* / *"put a gazebo here"*
-   - *"make a 40×40 PvP arena south of the island"*
-   - *"show me a picture of the whole map"*
-   - *"make a minigame: first to reach the flag on the volcano wins"*
-
-   You can also type in the in-game chat — the AI reads it.
-4. Done? *"export the world"* → it appears in singleplayer → **Realms → Configure → Replace world**.
-
-## Tools
-
-| Tool | What it does |
-|---|---|
-| `server_start` · `server_stop` · `server_status` | run the local server; status also diagnoses setup (version, Java) |
-| `run_command` · `run_commands` | any server command |
-| `fill` | fill a box of any size (auto-split, chunks auto-loaded); `hollow` / `outline` / `keep` / `replace` |
-| `build_layers` | a whole structure in one call, drawn as ASCII layers + legend |
-| `place_blocks` | individual blocks with states (`oak_stairs[facing=north]`, `lantern[hanging=true]`…) |
-| `clone` | copy a build |
-| `get_blocks` · `get_block` | read blocks: summary, ASCII layers, or a list |
-| `render` | textured isometric (or top-down) PNG of an area — the AI's eyes |
-| `player_info` | position, facing, dimension and the block under the crosshair |
-| `read_chat` · `say` | in-game chat |
-| `world_list` · `world_import` · `world_export` | move worlds between singleplayer, bundled maps and the server |
-| `datapack_write` | write datapack files and `/reload` — minigame logic, live |
-| `server_log` | server log |
-
-Fences, walls and panes are connected automatically and leaves never decay unless asked to.
-
-## Big procedural builds
-
-Use [durable placement jobs](docs/BUILD-JOBS.md) when a build needs cancellation, checkpoints or recovery after an MCP restart.
-
-Tool calls are perfect for buildings. For organic terrain — islands, mountains, forests — an agent with a
-shell (Claude Code, Codex) writes a generator script and streams the result to the live server with
-`mc.place_array`: runs of blocks become `/fill`, so thousands of blocks land in about a second.
-
-```python
-import sys; sys.path.insert(0, 'mcp_minecraft'); import mc
-mc.place_array(x0, y0, z0, ids, ['air', 'stone', 'grass_block', 'oak_leaves'])  # ids: numpy [x, y, z]
-```
-
-Try it: `python examples/floating_island.py` drops a floating island with a tree in front of you.
-The bundled map itself was made the same way, offline — see [`mapgen/`](mapgen/README.md).
-
-## Troubleshooting
-
-Ask *"check the Minecraft server status"* — `server_status` shows the detected version, Java path and what's wrong.
-
-| Problem | Fix |
-|---|---|
-| "No Minecraft version found" / "libraries missing" | launch that version once from the launcher |
-| "Java N not found" | same; or install Java N and set `JAVA` |
-| custom `.minecraft` location | set `MC_DIR` |
-| want a specific version | set `MC_VERSION`, e.g. `26.3` |
-| port 25565 busy | change `server-port` in `mcserver/server.properties` |
-
-Environment variables can go in the `"env"` block of `.mcp.json` / your client config.
-
-## FAQ
-
-**Does it work in singleplayer?** Not for live building: the singleplayer built-in server has no RCON.
-The local server feels the same (only you, creative, your world) — and `world_export` turns it back
-into a singleplayer world.
-
-**Can friends join?** The server only listens on `127.0.0.1`. To let friends in, use a tunnel such as
-[playit.gg](https://playit.gg) pointed at `127.0.0.1:25565` (keeps RCON private), turn on a whitelist and,
-if everyone owns the game, set `online-mode=true`. Never expose the RCON port (25575).
-
-**Why not a bot like Mineflayer?** Bots place blocks one by one like a player and lag behind new
-game versions. Server commands are instant and work on the newest version.
-
-## Project layout
-
-```
-mcp_minecraft/   the MCP server: mcp_server.py (tools), mc.py (server, RCON, world reader, place_array),
-                 isorender.py (textured renderer)
-examples/        scripts for big builds on the live server
-maps/            bundled maps (.zip), listed by world_list
-mapgen/          procedural generator of Sky Gardens (numpy) — see mapgen/README.md
-docs/            README images; make_images.py / make_demo.py regenerate them
-tests/           unit tests (no Minecraft needed)
-mcserver/        created on first start: world, logs, backups, RCON password (git-ignored)
-```
-
-## Safety notes
-
-- The server binds to `127.0.0.1`; `online-mode=false` so any launcher account can join locally.
-- The RCON password is random per install and stays in `mcserver/server.properties`.
-- First start writes `mcserver/eula.txt` = agreeing to the [Minecraft EULA](https://aka.ms/MinecraftEULA)
-  (the same one you accepted for the game) — the server won't start without it.
-- Stop the server before importing or exporting a world. An import validates the new copy before backing up the previous world. Export never overwrites your own saves.
-- Realms can't be controlled directly (no RCON) — build locally, then upload.
-
-## License
-
-[MIT](LICENSE). Not an official Minecraft product; not approved by or associated with Mojang or Microsoft.
+MegaBuild 是开源社区项目，与 Mojang 或 Microsoft 无官方关联。

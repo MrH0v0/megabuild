@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="MegaBuild 是面向 AI Agent 的 Minecraft Java 26.3 离线建造工作台。从参考图、白模和逐件施工，到渲染、审计与可游玩存档。">
+  <meta name="theme-color" content="#0b1020">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://mrh0v0.github.io/megabuild/">
+  <meta property="og:title" content="MegaBuild · 宏伟巨筑">
+  <meta property="og:description" content="把建筑蓝图变成可走进的 Minecraft 城市。">
+  <meta property="og:image" content="https://raw.githubusercontent.com/MrH0v0/megabuild/main/docs/megabuild-site/cover.jpg">
+  <title>MegaBuild · 宏伟巨筑</title>
+  <link rel="icon" href="megabuild-site/icon.png" type="image/png">
+  <link rel="stylesheet" href="megabuild-site/site.css">
+  <script src="megabuild-site/site.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">跳到正文</a>
+  <header class="masthead">
+    <div class="wrap navbar">
+      <a class="brand" href="#top" aria-label="MegaBuild 首页">
+        <img src="megabuild-site/icon.png" width="34" height="34" alt="">
+        <span>MegaBuild</span>
+      </a>
+      <nav aria-label="主导航">
+        <a href="#showcase">建造成果</a>
+        <a href="#workflow">建造流程</a>
+        <a href="#start">快速上手</a>
+      </nav>
+      <a class="repo-link" href="https://github.com/MrH0v0/megabuild">GitHub</a>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero" id="top" aria-labelledby="hero-title">
+      <div class="wrap">
+        <div class="hero-grid">
+          <div class="hero-copy">
+            <p class="eyebrow">MINECRAFT JAVA 26.3 <span aria-hidden="true"></span> OFFLINE MCP</p>
+            <h1 id="hero-title">把建筑蓝图，<br><strong>变成可走进的城。</strong></h1>
+            <p class="hero-intro">MegaBuild 宏伟巨筑是面向 AI Agent 的 Minecraft 建造工作台。从参考图定标、白模规划到局部返工和实景检查，最后交付能在游戏中打开的世界。</p>
+            <div class="actions">
+              <a class="button primary" href="#showcase">探索曦门圣城</a>
+              <a class="button secondary" href="https://github.com/MrH0v0/megabuild/releases/latest">获取最新版本</a>
+            </div>
+          </div>
+
+          <figure class="hero-media">
+            <div class="hero-image">
+              <img src="megabuild-site/thalassa.webp" width="1060" height="740" alt="曦门圣城俯瞰图，长桥通往依山分层的城郭，最高处是巨型石拱" fetchpriority="high">
+              <span class="corner top-left" aria-hidden="true"></span><span class="corner bottom-right" aria-hidden="true"></span>
+            </div>
+            <figcaption><strong>THALASSA</strong><span>曦门圣城 · 存档渲染</span></figcaption>
+          </figure>
+        </div>
+
+        <dl class="city-facts" aria-label="曦门圣城建造记录">
+          <div><dd>1,116 × 1,274</dd><dt>城址跨度 · X × Z 格</dt></div>
+          <div><dd>1.24 亿</dd><dt>非空气方块 · 约数</dt></div>
+          <div><dd>3,758</dd><dt>包含方块的区块</dt></div>
+        </dl>
+      </div>
+    </section>
+
+    <section class="wrap section" id="showcase" aria-labelledby="showcase-title">
+      <div class="section-heading">
+        <div>
+          <p class="eyebrow">THALASSA · 曦门圣城</p>
+          <h2 id="showcase-title">同一座城，三个视角</h2>
+        </div>
+        <p>从天际线到玩家眼位，再回到规划图。三张图来自同一个导出世界。</p>
+      </div>
+      <div class="showcase" data-gallery>
+        <div class="gallery-controls" aria-label="选择建造视图" hidden>
+          <button type="button" data-view="street" aria-pressed="true">街面</button>
+          <button type="button" data-view="aerial" aria-pressed="false">全景</button>
+          <button type="button" data-view="blueprint" aria-pressed="false">语义图</button>
+        </div>
+        <figure class="gallery-view" data-panel="street">
+          <a class="gallery-image" href="megabuild-site/street.webp" aria-label="打开登山长街大图"><img src="megabuild-site/street.webp" width="960" height="800" loading="lazy" alt="从长街仰望曦门圣城的石砌立面与山顶主拱"></a>
+          <figcaption><strong>登山长街</strong><span>沿玩家视角看主轴、石阶与门洞，可以检查它们在街面上如何衔接。</span></figcaption>
+        </figure>
+        <figure class="gallery-view" data-panel="aerial">
+          <a class="gallery-image" href="megabuild-site/thalassa.webp" aria-label="打开曦门圣城全景大图"><img src="megabuild-site/thalassa.webp" width="1060" height="740" loading="lazy" alt="完整呈现桥梁、外城和山顶大拱的圣城全景"></a>
+          <figcaption><strong>圣城全景</strong><span>长桥接入外城，街区随台地层层上升，山顶大拱标出全城中轴。</span></figcaption>
+        </figure>
+        <figure class="gallery-view" data-panel="blueprint">
+          <a class="gallery-image diagram" href="megabuild-site/blueprint.webp" aria-label="打开语义图大图"><img src="megabuild-site/blueprint.webp" width="968" height="1100" loading="lazy" alt="曦门圣城的顶面语义图，按不同颜色显示地表类型与道路布置"></a>
+          <figcaption><strong>顶面语义图</strong><span>以颜色区分地表类型，方便核对城墙、道路和街区的布局。</span></figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section class="section workflow" id="workflow" aria-labelledby="workflow-title">
+      <div class="wrap">
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow">从参考图到存档</p>
+            <h2 id="workflow-title">大场景也能逐件改</h2>
+          </div>
+          <p>先把尺度和空间关系定下来，再分层施工。发现问题时，可以定位到方块或构件，单独返修。</p>
+        </div>
+        <ol class="workflow-list">
+          <li><h3>定标与白模</h3><p>把线框叠到参考图上，核对实际格数和视角。先预留道路、拱洞与净空。</p></li>
+          <li><h3>逐件施工</h3><p>提取单个构件，在局部坐标里编辑。先试装检查碰撞和支撑，通过后再并回世界。</p></li>
+          <li><h3>渲染与定位</h3><p>切换街面视角、顶视图或剖面。点查画面中的方块位置、写入图层及可能的构件归属。</p></li>
+          <li><h3>审计与导出</h3><p>检查浮空、越界、道路净空与已登记的通行路线。通过原版服务端冷启后导出可游玩存档。</p></li>
+        </ol>
+      </div>
+    </section>
+
+    <section class="wrap section start" id="start" aria-labelledby="start-title">
+      <div>
+        <p class="eyebrow">GET STARTED</p>
+        <h2 id="start-title">开始自己的工程</h2>
+        <p>准备 Python 3.10+ 和支持 stdio MCP 的客户端。从仓库根目录启动服务，给它一个场地的边界坐标，就可以开始规划。</p>
+        <p>原版冷启和存档验收需要 Minecraft Java 26.3 服务端 JAR 与 Java 25。</p>
+        <div class="actions">
+          <a class="button primary" href="https://github.com/MrH0v0/megabuild/blob/main/docs/MEGABUILD-HANDOFF.md">阅读工作台手册</a>
+          <a class="button secondary" href="https://github.com/MrH0v0/megabuild">浏览源码</a>
+        </div>
+      </div>
+      <div class="command-panel">
+        <div class="command-header"><span>终端</span><button type="button" id="copy-commands" hidden>复制命令</button></div>
+        <pre><code id="commands">git clone https://github.com/MrH0v0/megabuild.git
+cd megabuild
+python -m pip install -r requirements.txt
+python lab/lab.py mega-mcp</code></pre>
+        <p id="copy-status" role="status"></p>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <a class="brand" href="#top"><img src="megabuild-site/icon.png" width="30" height="30" alt="">MegaBuild</a>
+      <p>MIT 开源项目，与 Mojang 或 Microsoft 无官方关联。</p>
+      <div><a href="https://github.com/MrH0v0/megabuild/blob/main/LICENSE">MIT License</a><a href="https://github.com/MrH0v0/megabuild/releases">版本发布</a></div>
+    </div>
+  </footer>
+</body>
+</html>

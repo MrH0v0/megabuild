@@ -9,7 +9,7 @@
 ![MCP](https://img.shields.io/badge/MCP-stdio-7B61FF)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-[English](README.md) · **Русский**
+[English](README.live.md) · **Русский** · [MegaBuild](README.md)
 
 <img src="docs/demo.gif" width="760" alt="ИИ строит маяк через MCP">
 
