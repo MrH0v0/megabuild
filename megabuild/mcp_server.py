@@ -453,10 +453,17 @@ class MegaBuild:
             nodes = scene.nodes(db)
             ranked = None
             target = None
+            envelope = None
             if frame_target is not None:
                 target = views.target_bounds(frame_target, nodes)
+                if _inside(target, box):
+                    envelope = views.occupied_envelope(world, target)
             elif view == 'perspective' or auto_frame:
-                target = views.occupied_bounds(world, box, fallback_to_box=False)
+                envelope = views.occupied_envelope(world, box)
+                if envelope is not None:
+                    lo = envelope.min(axis=0).astype(int)
+                    hi = envelope.max(axis=0).astype(int) - 1
+                    target = [*lo.tolist(), *hi.tolist()]
             if candidates is not None:
                 probe = inspect.Probe(world, db, declared)
                 ranked = probe.rank_camera_candidates(frame_target or box, candidates, viewport=(width, height),
@@ -467,7 +474,8 @@ class MegaBuild:
             elif frame_target is not None or auto_frame:
                 if target is not None and not _inside(target, box):
                     raise ValueError('Frame target outside render bounds')
-                camera = views.auto_frame(target or box,width,height,azimuth,elevation,margin,(camera or {}).get('fov',50))
+                camera = views.auto_frame(target or box, width, height, azimuth, elevation, margin,
+                                          (camera or {}).get('fov', 50), points=envelope)
             camera = camera or camera_suite(box)['southeast']
             if camera_mode is not None and ranked is None:
                 camera = dict(camera, camera_mode=camera_mode)
@@ -475,8 +483,9 @@ class MegaBuild:
                 views.validate_camera(inspect.Probe(world,db,declared), camera,width,height)
             if view == 'perspective':
                 warning = views.check_framing(camera, (width, height), target,
-                                              frame_target if isinstance(frame_target, str) else None)
-                if warning and frame_target is not None and views.occupied_bounds(world, box, fallback_to_box=False) is None:
+                                              frame_target if isinstance(frame_target, str) else None,
+                                              points=envelope)
+                if warning and frame_target is not None and envelope is None and views.occupied_bounds(world, box, fallback_to_box=False) is None:
                     warning = None
             locked = None
             if published and view == 'perspective':
@@ -496,7 +505,7 @@ class MegaBuild:
                     chunky = render_chunky(world, box, camera, out, java=java, client_jar=client_jar,
                                            width=width, height=height, spp=spp, light=light, exposure=exposure)
             index_start = time.perf_counter()
-            if view.startswith('section_') or view == 'plan' or mode != 'material':
+            if view.startswith('section_') or mode != 'material':
                 index_seconds = 0
                 previous_audit = folder / 'audit.json'
                 findings = _read(previous_audit) if mode == 'semantic' and previous_audit.is_file() else {}
@@ -531,14 +540,15 @@ class MegaBuild:
                 else:
                     renderer = cached[1]
                 index_seconds = time.perf_counter() - index_start
+                elevation_view = 'top' if view == 'plan' else view
                 if quality=='preview':
-                    picture, info['sample_pixels'] = renderer.preview(view,camera,width=width,height=height)
+                    picture, info['sample_pixels'] = renderer.preview(elevation_view, camera, width=width, height=height)
                 elif view == 'perspective' and quality == 'final':
                     picture, info = final_render(renderer, camera, width=width, height=height, chunky=chunky)
                 elif view == 'perspective':
                     picture = renderer.perspective(camera, width=width, height=height)
                 else:
-                    picture = renderer.elevation(view, width=width, height=height, ssaa=ssaa)
+                    picture = renderer.elevation(elevation_view, width=width, height=height, ssaa=ssaa)
         path = folder / 'renders' / f'{name}.png'
         path.parent.mkdir(exist_ok=True)
         buffer = io.BytesIO()

@@ -9,7 +9,7 @@ from . import renderer
 from .evidence import VisibilityReport, attribute_instance
 from .scene import DIRECTIONS, nodes
 from .verify import component_parent
-from .views import check_framing, lock_camera, target_bounds
+from .views import check_framing, lock_camera, occupied_envelope, target_bounds
 
 
 MAX_INSTANCE_MAP_PIXELS = 65536
@@ -273,8 +273,9 @@ def inspect_view_target(probe, camera, target, *, road_direction=None, include_i
                 ratio = (b[4] - b[1] + 1) / (bounds[4] - bounds[1] + 1)
                 ratios.setdefault(node['id'] + '.height_to_target_height', ratio)
     result = geometry.measure(camera, bounds, ratios)
+    envelope = occupied_envelope(probe.reader, bounds) if geometry.scene.populated else None
     result['framing_warning'] = check_framing(camera, camera['viewport'], bounds if geometry.scene.populated else None,
-                                              target if isinstance(target, str) else None)
+                                              target if isinstance(target, str) else None, points=envelope)
     pixel = result['sample_pixel']
     sample = geometry.pixel(camera, pixel, road_direction) if pixel is not None else None
     if sample:

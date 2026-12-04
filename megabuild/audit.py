@@ -541,10 +541,14 @@ class _Facades:
                     dist, blocks = depth[area], material[area]
                     focal = int(np.median(dist[mask]))
                     kind = 'blank_facade'
-                    if ((dist == focal) & mask).mean() < 0.97 or np.unique(blocks[mask]).size > 2:
+                    if ((dist == focal) & mask).mean() < 0.97 or np.unique(blocks[mask]).size > 3:
                         vertical = (dist[1:] == dist[:-1]) & (blocks[1:] == blocks[:-1])
                         horizontal = (dist[:, 1:] != dist[:, :-1]) | (blocks[:, 1:] != blocks[:, :-1])
-                        if vertical.mean() < 0.91 or not 0.10 <= horizontal.mean() <= 0.65:
+                        vertical_barcode = vertical.mean() >= 0.91 and 0.10 <= horizontal.mean() <= 0.65
+                        horiz_same = (dist[:, 1:] == dist[:, :-1]) & (blocks[:, 1:] == blocks[:, :-1])
+                        vert_change = (dist[1:] != dist[:-1]) | (blocks[1:] != blocks[:-1])
+                        horizontal_barcode = horiz_same.mean() >= 0.91 and vert_change.mean() >= 0.10
+                        if not (vertical_barcode or horizontal_barcode):
                             continue
                         kind = 'barcode_facade'
                     orth = 2 - axis
