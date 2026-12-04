@@ -90,10 +90,14 @@ def delivery_evidence(source, nodes, bounds, road_surfaces, visibility_reports):
         hit = violation['samples'][0]
         defects.append(('roadway_airspace', (*hit, *hit), violation))
     for entry in endpoints['instances']:
-        for reason in ('missing_ports', 'unreachable'):
-            if (reason == 'missing_ports' and entry['missing_ports']) or entry['status'] == reason:
-                defects.append(('endpoint_reachability', boxes[entry['instance_id']],
-                                dict(instance_id=entry['instance_id'], reason=reason)))
+        if entry['missing_ports']:
+            defects.append(('endpoint_reachability', boxes[entry['instance_id']],
+                            dict(instance_id=entry['instance_id'], reason='missing_ports')))
+        if entry['status'] in ('unreachable', 'untested'):
+            detail = dict(instance_id=entry['instance_id'], reason=entry['status'])
+            if entry.get('reason'):
+                detail['detail'] = entry['reason']
+            defects.append(('endpoint_reachability', boxes[entry['instance_id']], detail))
     metrics = []
     for report in visibility_reports:
         metric = normalize_visibility_report(report['visibility']).to_dict()

@@ -83,14 +83,24 @@ class Probe:
 
     def validate_camera(self, camera, viewport=None, camera_mode=None, target=None):
         from .scene import nodes
-        from .views import check_framing, occupied_bounds, target_bounds, validate_camera
+        from .views import check_framing, occupied_envelope, target_bounds, validate_camera
 
         viewport = viewport or camera.get('viewport', (96, 54))
         validate_camera(self, camera, *viewport, camera_mode=camera_mode)
-        occupied = occupied_bounds(self.reader, self.bounds, fallback_to_box=False)
-        bounds = occupied if target is None else target_bounds(target, nodes(self.db))
-        warning = check_framing(camera, viewport, bounds if occupied is not None else None,
-                                target if isinstance(target, str) else None)
+        if target is None:
+            envelope = occupied_envelope(self.reader, self.bounds)
+            bounds = (
+                [*envelope.min(axis=0).tolist(), *(envelope.max(axis=0) - 1).tolist()]
+                if envelope is not None
+                else None
+            )
+        else:
+            bounds = target_bounds(target, nodes(self.db))
+            envelope = occupied_envelope(self.reader, bounds)
+            if envelope is None and occupied_envelope(self.reader, self.bounds) is None:
+                bounds = None
+        warning = check_framing(camera, viewport, bounds,
+                                target if isinstance(target, str) else None, points=envelope)
         return dict(valid=True, framing_warning=warning)
 
     def inspect_pixel(self, camera, pixel, **options):

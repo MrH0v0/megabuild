@@ -27,6 +27,45 @@ def occupied_bounds(world, box, *, fallback_to_box=True):
     return np.concatenate((lo, hi)).tolist()
 
 
+def occupied_envelope(world, box):
+    """Return tight outer block-corner points grouped by 4-block Y bands."""
+    layers = {}
+    for origin, ids, palette in _Source(world).sections(box):
+        slices = _overlap_cells(origin, box)
+        occupied = _non_air_palette(tuple(palette))[ids[slices]]
+        if not occupied.any():
+            continue
+        start = np.array(origin) + [s.start for s in slices]
+        y_len = occupied.shape[1]
+        for y0 in range(0, y_len, 4):
+            sub = occupied[:, y0:min(y_len, y0 + 4), :]
+            if not sub.any():
+                continue
+            axes = [np.flatnonzero(sub.any(axis=other)) for other in ((1, 2), (0, 2), (0, 1))]
+            base = start + np.array([0, y0, 0])
+            lower, upper = base + [a[0] for a in axes], base + [a[-1] for a in axes]
+            band = int(lower[1]) >> 2
+            if band in layers:
+                lo, hi = layers[band]
+                layers[band] = (np.minimum(lo, lower), np.maximum(hi, upper))
+            else:
+                layers[band] = (lower, upper)
+    if not layers:
+        return None
+    merged = []
+    for _, (lo, hi) in sorted(layers.items()):
+        if merged and merged[-1][0][0] == lo[0] and merged[-1][0][2] == lo[2] and merged[-1][1][0] == hi[0] and merged[-1][1][2] == hi[2]:
+            merged[-1] = (merged[-1][0], np.maximum(merged[-1][1], hi))
+        else:
+            merged.append((lo, hi))
+    points = [
+        [int(hi[0] + 1 if i & 1 else lo[0]), int(hi[1] + 1 if i & 2 else lo[1]), int(hi[2] + 1 if i & 4 else lo[2])]
+        for lo, hi in merged
+        for i in range(8)
+    ]
+    return np.unique(np.asarray(points, dtype=int), axis=0)
+
+
 def target_bounds(target, nodes):
     if isinstance(target, str):
         for node in nodes:
@@ -36,7 +75,7 @@ def target_bounds(target, nodes):
     return box_bounds(target)
 
 
-def check_framing(camera, viewport, target_bounds, target_label=None):
+def check_framing(camera, viewport, target_bounds, target_label=None, *, points=None):
     """Project the outer faces of an inclusive block box into a half-open viewport."""
     if target_bounds is None:
         return None
@@ -48,8 +87,13 @@ def check_framing(camera, viewport, target_bounds, target_label=None):
     focal = width / (2 * spread)
     outside = []
     clipped = set()
-    for corner in product(*[(lo, hi + 1) for lo, hi in zip(bounds[:3], bounds[3:])]):
-        offset = corner - eye
+    corners = (
+        [tuple(int(v) for v in pt) for pt in points]
+        if points is not None and len(points)
+        else list(product(*[(lo, hi + 1) for lo, hi in zip(bounds[:3], bounds[3:])]))
+    )
+    for corner in corners:
+        offset = np.asarray(corner, dtype=float) - eye
         depth = offset @ forward
         if depth <= 0:
             sides, pixel = ['behind'], None
@@ -73,16 +117,28 @@ def check_framing(camera, viewport, target_bounds, target_label=None):
     return warning
 
 
-def auto_frame(bounds, width, height, azimuth=135, elevation=24, margin=0.12, fov=50):
+def auto_frame(bounds, width, height, azimuth=135, elevation=24, margin=0.12, fov=50, *, points=None):
     if not 0 <= margin < 0.5:
         raise ValueError('Camera margin must lie in [0,.5)')
-    lo, hi = np.array(bounds[:3]), np.array(bounds[3:]) + 1
-    center = (lo + hi) * 0.5
     az, el = np.radians((azimuth, elevation))
     outward = np.array((np.cos(el) * np.cos(az), np.sin(el), np.cos(el) * np.sin(az)))
-    cam = dict(eye=(center + outward).tolist(), target=center.tolist(), fov=fov)
-    _, forward, right, up, spread, _ = _camera(cam)
-    corners = np.array([np.where(i, hi, lo) for i in np.ndindex(2, 2, 2)]) - center
+    if points is not None and len(points):
+        pts = np.asarray(points, dtype=float)
+        lo, hi = pts.min(axis=0), pts.max(axis=0)
+        center = (lo + hi) * 0.5
+        cam = dict(eye=(center + outward).tolist(), target=center.tolist(), fov=fov)
+        _, forward, right, up, spread, _ = _camera(cam)
+        rel = pts - center
+        r_proj, u_proj = rel @ right, rel @ up
+        center = center + right * (0.5 * (r_proj.min() + r_proj.max())) + up * (0.5 * (u_proj.min() + u_proj.max()))
+        cam['target'] = center.tolist()
+        corners = pts - center
+    else:
+        lo, hi = np.array(bounds[:3]), np.array(bounds[3:]) + 1
+        center = (lo + hi) * 0.5
+        cam = dict(eye=(center + outward).tolist(), target=center.tolist(), fov=fov)
+        _, forward, right, up, spread, _ = _camera(cam)
+        corners = np.array([np.where(i, hi, lo) for i in np.ndindex(2, 2, 2)]) - center
     required = np.maximum(abs(corners @ right), abs(corners @ up) * width / height) / (
         spread * (1 - 2 * margin)
     )

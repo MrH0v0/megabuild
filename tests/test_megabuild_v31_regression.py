@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from zipfile import ZipFile
 
 from PIL import Image
+import numpy as np
 import pytest
 
 from megabuild import chunky, mcp_server, views
@@ -182,3 +183,61 @@ def test_chunky_final_reuses_snapshot_and_reports_same_crop(worksite, monkeypatc
     expected = api.probe(worksite.name, 'validate_camera', camera=report['locked_camera'], target=TOWER)
     assert 'top' in expected['framing_warning']['clipped_sides']
     assert report['framing_warning'] == expected['framing_warning']
+
+
+def test_plan_material_uses_shaded_elevation_and_blockcolors_cover_lapis_diorite(worksite):
+    from mcp_minecraft import blockcolors
+
+    for name in ('lapis_block', 'polished_diorite', 'diorite_wall', 'granite', 'bone_block'):
+        assert blockcolors.color(name) != (200, 0, 200)
+    api = mcp_server.MegaBuild()
+    patch = VoxelPatch().paint((0, 0, 0, 7, 0, 7), 'polished_diorite').paint((2, 1, 2, 5, 4, 5), 'lapis_block')
+    mcp_server._store(worksite).commit_site(
+        worksite / 'site.json', mcp_server._json, name='plan_test', sections=patch, palette=patch.palette,
+        terrain=None, features=[], rollback=None, nodes=[])
+    report, png = api.render(worksite.name, name='plan-mat', view='plan', mode='material', quality='final',
+                             width=64, height=64)
+    assert report['ssaa'] == 2 and png.is_file()
+    pixels = np.asarray(Image.open(png).convert('RGB'))
+    # Material plan renders through the sky-lit elevation renderer, not the dark diagnostic background (32, 39, 48).
+    assert tuple(int(c) for c in pixels[0, 0]) != (32, 39, 48)
+    assert not ((pixels[:, :, 0] == 200) & (pixels[:, :, 1] == 0) & (pixels[:, :, 2] == 200)).any()
+
+
+def test_conical_auto_frame_pulls_closer_than_aabb_and_agrees_with_probes(worksite):
+    api = mcp_server.MegaBuild()
+    full_box = [-8, 0, -8, 16, 20, 16]
+    patch = (VoxelPatch()
+             .paint((-8, 0, -8, 16, 2, 16), 'stone')
+             .paint((2, 3, 2, 6, 20, 6), 'smooth_quartz'))
+    mcp_server._store(worksite).commit_site(
+        worksite / 'site.json', mcp_server._json, name='cone_test', sections=patch, palette=patch.palette,
+        terrain=None, features=[], rollback=None,
+        nodes=[dict(id='citadel', kind='landmark', bbox=full_box)])
+    aabb_cam = views.auto_frame(full_box, 120, 60, 90, 24, 0.12, 50)
+    report, _ = api.render(worksite.name, name='cone', quality='preview', width=120, height=60,
+                           frame_target='citadel', azimuth=90, elevation=24, margin=0.12)
+    assert report['framing_warning'] is None
+    center = np.array([4.5, 10.5, 4.5])
+    assert np.linalg.norm(np.array(report['camera']['eye']) - center) < np.linalg.norm(np.array(aabb_cam['eye']) - center)
+    for op in ('validate_camera', 'inspect_view_target'):
+        assert api.probe(worksite.name, op, camera=report['locked_camera'], target='citadel')['framing_warning'] is None
+
+
+def test_untested_functional_endpoint_fails_delivery_audit():
+    hall = dict(id='palace', kind='building', bbox=[0, 0, 0, 3, 4, 3], purpose='palace approach',
+                ports={'entry': dict(xyz=[0, 0, 0])}, expected_endpoints=[[2, 0, 2]])
+    patch = VoxelPatch().paint(hall['bbox'], 'smooth_quartz')
+    report = audit(patch, [-2, 0, -2, 5, 8, 5], nodes=[hall], facade_span=None)
+    assert not report['passed']
+    assert report['endpoint_reachability']['coverage']['tested_instances'] == 0
+    assert any(e['kind'] == 'endpoint_reachability' and e['reason'] == 'untested' for e in report['errors'])
+
+
+def test_horizontal_zebra_striped_windowless_wall_is_flagged():
+    patch = VoxelPatch()
+    blocks = ('smooth_quartz', 'quartz_bricks', 'smooth_sandstone', 'calcite')
+    for y in range(28):
+        patch.paint((0, y, 0, 27, y, 0), blocks[y % 4])
+    report = audit(patch, (0, 0, -2, 27, 28, 2), facade_span=12)
+    assert any(w['kind'] in ('blank_facade', 'barcode_facade') and w['view'] == 'south' for w in report['warnings'])
